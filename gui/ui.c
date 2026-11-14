@@ -83,6 +83,7 @@ static AcSlot original_snapshot;
 /* —— 主页面倒计时角标：拍摄运行时叠加在取景层（WebView 主界面之上） —— */
 static AcRect bounds_of(void *object);
 static void *make_text(void *parent,AcRect rect,const char *text,uint32_t color);
+static void *find(void *type);
 static void *countdown,*countdown_text,*countdown_layer;
 static int countdown_shown=-999;   /* 当前显示的剩余秒（去重刷新） */
 
@@ -92,7 +93,12 @@ static long now_us(void) {
     return ts.tv_sec*1000000L+ts.tv_nsec/1000;
 }
 static void drop_countdown(void) {
-    if(countdown){ew.unlock(countdown);countdown=NULL;}
+    if(countdown){
+        /* 正常停止：从挂载层移除；层已重建（父指针悬空）则只解锁交给 GC */
+        void *lv=find(ew.liveview_class);
+        if(lv && lv==countdown_layer)ew.remove(lv,countdown);
+        ew.unlock(countdown);countdown=NULL;
+    }
     countdown_text=NULL;countdown_shown=-999;
 }
 static void make_countdown(void *parent) {

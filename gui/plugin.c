@@ -108,6 +108,7 @@ static void *report_worker(void *unused) {
     snprintf(target,sizeof(target),"%s/status.json",state_dir);
     snprintf(control,sizeof(control),"%s/command",state_dir);
     static char last_status[768];int last_len=-1;
+    int status_fail=0;
     mkdir(ML_DAEMON_DIR,0777);
     for(;;) {
         /* 1) GUI 侧状态报告（试跑/验证工具读） */
@@ -185,9 +186,12 @@ static void *report_worker(void *unused) {
             if(req==1)send_daemon("start\n");   /* 无参：daemon 用其持久化 interval */
             else send_daemon("stop\n");
         }
-        /* 5) 轮询 daemon 状态（running/frames/interval/enabled） */
+        /* 5) 轮询 daemon 状态（running/frames/interval/enabled）；
+              连续读失败 >3s（daemon 死亡）→ 状态归零，角标不残留 */
         char dbuf[256];
-        if(read_small(ML_DAEMON_DIR "/status.json",dbuf,sizeof(dbuf))>0) {
+        int nread=read_small(ML_DAEMON_DIR "/status.json",dbuf,sizeof(dbuf));
+        if(nread>0) {
+            status_fail=0;
             int running=0,frames=0,interval=0,enabled=0;
             if(!parse_status(dbuf,"running",&running) && !parse_status(dbuf,"frames",&frames)
                && !parse_status(dbuf,"interval",&interval)) {
@@ -207,7 +211,13 @@ static void *report_worker(void *unused) {
                     atomic_store(&ml_status.shoot_next_us,0);
                 if(!req)atomic_store(&ml_status.shoot_busy,0);
             }
-        } else if(!req) atomic_store(&ml_status.shoot_busy,0);
+        } else {
+            if(++status_fail>6) {   /* 6×500ms 无 status → daemon 不在了，状态归零 */
+                atomic_store(&ml_status.shoot_running,0);
+                atomic_store(&ml_status.shoot_next_us,0);
+            }
+            if(!req)atomic_store(&ml_status.shoot_busy,0);
+        }
         usleep(500000);
     }
     return NULL;

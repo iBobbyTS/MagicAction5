@@ -225,6 +225,7 @@ def main():
         json.dump(cfg, open(CFG_DIR + "/config.json", "w"))
 
     log("daemon start, interval=%d enabled=%d" % (interval, enabled))
+    write_status(False, 0, interval, "就绪", enabled)   # 清残留：重启后立即归零
     state = {"enabled": enabled, "running": False}
     threading.Thread(target=key_monitor, args=(state,), daemon=True).start()
     while True:
