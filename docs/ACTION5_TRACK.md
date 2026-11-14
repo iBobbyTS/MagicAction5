@@ -261,6 +261,20 @@ OsmoApp → MenuLayer → ImageSetting::ImageSettingPage      ← 懒创建（�
 **📖 复现指南：[ACTION5_REPRODUCTION.md](./ACTION5_REPRODUCTION.md)**（全过程+命令+方法+踩坑，
 从解锁到 GUI 面板的独立复现文档）
 
+### 开关切换 + 真实启停 + 状态持久化（2026-11-14 深夜二期，用户验收通过）
+- **daemon 为唯一状态权威**：param 按钮只是它的一个视图——点击发 start_request
+  （GUI 线程）→ worker 写 `/run/magiclapse/cmd`（`start` 无参 → daemon 用 config.json
+  持久间隔）→ worker 500ms 轮询 daemon status.json → tick 刷新按钮文字/颜色。
+  「持久化」因此无需额外存储：面板重开、**gui 重启（daemon 继续拍）**后按钮自动
+  显示真实 running 态（实测重启期间 frames 继续增长、恢复后 running=1 同步）
+- 按钮三态显示：busy 黄「启动中…/停止中…」→ running 绿「开」/ 灰「关」
+- 实测矩阵：点击→拍摄启动（frames 按 3s 节拍）✓ 停止 ✓ 面板重开恢复显示 ✓
+  gui 重启中拍摄不断、状态恢复 ✓ busy 防重复点击 ✓
+- **原生限制（自动化反复确认）**：拍摄进行中相机锁定参数面板入口——停止走设置
+  「间隔拍摄」大面板（挂 liveview 层，拍摄中常驻）
+- 踩坑：相机系统时钟比真实慢约 70 分钟（文件名时间戳=相机钟），核对照片按
+  mtime/序号，别按文件名时间
+
 ### 回滚（恢复原厂 UI，一条命令级）
 ```
 cp /data/local/tmp/disp0_plugins_config.json.bak /etc/disp0_plugins_config.json

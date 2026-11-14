@@ -209,7 +209,7 @@ static void *make_text(void *parent,AcRect rect,const char *text,uint32_t color)
    照片/延时模式 3 个真按钮（2×2 网格），右下空位 (532,228,692,336) 插入仿制条目；
    视频模式 6 个满格时隐藏。 */
 static void *param_pannel,*param_btn,*param_value_text;
-static int param_on;
+static int param_shown=-1;   /* 参数按钮当前显示的 running 态（-1 未知） */
 
 static int count_class_children(void *group,void *type) {
     int n=0;void *child=NULL;
@@ -221,10 +221,14 @@ static void param_slot(void *self,void *sender) {
     (void)sender;
     if(self!=param_btn)return;
     atomic_fetch_add(&ml_status.param_clicks,1);
-    param_on=!param_on;
+    /* 真实启停：daemon 为状态权威，本 slot 只发请求并乐观显示「…中」；
+       worker 轮询 daemon status 后由 tick 刷新为真实态 */
+    if(atomic_load(&ml_status.shoot_busy))return;
+    int on=atomic_load(&ml_status.shoot_running);
+    atomic_store(&ml_status.start_request,on?2:1);
     if(param_value_text) {
-        ew.text_string(param_value_text,string(param_on?"开":"关"));
-        ew.text_color(param_value_text,param_on?0xff43d17a:0xff9a9a9a);
+        ew.text_string(param_value_text,string(on?"停止中":"启动中"));
+        ew.text_color(param_value_text,0xffe0a53a);
     }
 }
 /* 槽位随页面布局：横屏(712×400) 右下格；竖屏(400×712) 第 4 行。
@@ -254,7 +258,11 @@ static void make_param_button(void *pannel) {
     ew.bounds(fill,(AcRect){3,3,w-3,h-3});
     ew.rectangle_color(fill,0xff232327);
     ew.add(param_btn,fill,0);
-    param_value_text=make_text(param_btn,(AcRect){16,58,w-16,h-8},"关",0xff9a9a9a);
+    /* 初值 = daemon 真实状态（面板重开/gui 重启后自动恢复正确显示） */
+    int running=atomic_load(&ml_status.shoot_running);
+    param_value_text=make_text(param_btn,(AcRect){16,58,w-16,h-8},
+                               running?"开":"关",running?0xff43d17a:0xff9a9a9a);
+    param_shown=running;
     make_text(param_btn,(AcRect){16,10,w-16,54},"间隔拍摄",0xffffffff);
     /* 点击：内嵌 SimpleTouchHandler + 直写事件槽（HandleEvent 经 EwSignal 调
        handler+0xa0 / +0xc0 的 slot——EW 工程编译期绑定的属性，运行时可写） */
@@ -268,11 +276,12 @@ static void make_param_button(void *pannel) {
     int top=0;void *c=NULL;
     while((c=ew.next_view(pannel,c,0)))top++;
     ew.add(pannel,param_btn,top);
-    param_on=0;
+
 }
 static void drop_param_button(void) {
     if(param_btn){ew.unlock(param_btn);param_btn=NULL;}
     param_value_text=NULL;
+    param_shown=-1;
     atomic_store(&ml_status.param_visible,0);
 }
 static int view_in_group(void *group,void *view) {
@@ -674,5 +683,15 @@ void ml_ui_tick(void *context,int32_t *changed) {
             if(changed)*changed=1;
         }
     } else if(!panel) shown_running=-1;
+    /* 参数面板小按钮：daemon running 态变化时刷新（busy 期间保留「…中」） */
+    if(param_value_text && !atomic_load(&ml_status.shoot_busy)) {
+        int running=atomic_load(&ml_status.shoot_running);
+        if(running!=param_shown) {
+            ew.text_string(param_value_text,string(running?"开":"关"));
+            ew.text_color(param_value_text,running?0xff43d17a:0xff9a9a9a);
+            param_shown=running;
+            if(changed)*changed=1;
+        }
+    }
     if(dump_pending)dump_tree();
 }

@@ -168,10 +168,8 @@ static void *report_worker(void *unused) {
         int req=atomic_exchange(&ml_status.start_request,0);
         if(req==1 || req==2) {
             atomic_store(&ml_status.shoot_busy,1);
-            char c[32];
-            if(req==1){int s=ml_intervals[atomic_load(&ml_status.interval_idx)];
-                       int l=snprintf(c,sizeof(c),"start %d\n",s);send_daemon(c);(void)l;}
-            else {send_daemon("stop\n");}
+            if(req==1)send_daemon("start\n");   /* 无参：daemon 用其持久化 interval */
+            else send_daemon("stop\n");
         }
         /* 5) 轮询 daemon 状态 */
         char dbuf[256];
