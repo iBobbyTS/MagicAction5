@@ -341,6 +341,39 @@ cp /data/local/tmp/disp0_plugins_config.json.bak /etc/disp0_plugins_config.json
 systemctl restart gui.service && systemctl disable --now magiclapse.service
 ```
 
+## 14. 选项仅普通拍照模式显示——档位门控（2026-11-14 五期，用户验收通过）
+
+需求：「间隔拍摄」选项只在**普通拍照模式**的参数面板出现，其他模式（延时/视频/慢动作
+等）一律隐藏。
+
+### 关键判断：面板结构无法区分照片/延时
+照片与延时模式的参数面板**完全同构**——同样 3 个 DynamicTextBtn（曝光/白平衡/格式）、
+同样槽位、同样 ProSwitchButton，EW 树层面无任何可判特征。必须拿**系统档位**信号：
+`camera_get_mode_profile`（daemon 已有该 binder 通道，`PHOTO_NORMAL` 实测 = 5，
+见 capability.json `DUSS_MSG_MODE_PROFILE_*` 枚举；照片/延时/视频/慢动作各是不同值，
+本轮实测轨迹 5→1→40→52→2→5 与手动切档一一对应）。
+
+### 实现（已部署）
+- **daemon**：空闲也保持 camera 连接（stop 不再 close——多客户端本就与原生共存），
+  每 0.5s 轮询档位；status.json 新增 `"profile"`（5=普通拍照，-1=连接失效/未知），
+  档位变化写日志（`profile A -> B`，验收对账就靠它）；连接断开静默重连（2s 节流，
+  连接失败不刷状态文案）；空闲状态写入节拍 1s→0.5s
+- **GUI**：worker 解析 profile → `ml_status.photo_mode`（==5 才 1）；`inspect_param`
+  显示条件改为 `面板可见 && 真按钮 0<n≤4 && photo_mode`。daemon 不在/档位未知 →
+  隐藏（保守）。gui status.json 新增诊断字段 `photo`
+- 切档 → 按钮显隐全链路延迟 ≤ ~1.5s（daemon 轮询+写状态 0.5s + worker 读 0.5s）
+
+### 顺带修复的两个预存 bug
+1. **gui 重启静默关配置**：`enable_request` 零初始化=0 是合法值（关），worker 启动即
+   向 daemon 发一条 `enable 0`，把用户持久化的 enabled 清掉（本次部署日志抓到现行）。
+   修复：attach 时哨兵初始化为 -1
+2. **deploy.sh 只 `enable --now`**：不会重启已在运行的 daemon → 推了新代码跑的还是旧
+   进程。修复：改 `systemctl restart`
+
+### 验收（用户 2026-11-14 「全部符合」+「已经确认照片模式选项恢复」）
+① 照片模式显示 ② 延时隐藏 ③ 视频隐藏 ④ 切回照片恢复；daemon 日志轨迹
+`5→1→40→52→2→5` 与操作序列吻合，终态 `profile:5, photo:1, param:1`。
+
 ## 5. 经验与坑
 
 - 相机默认自动关机会杀 ADB——已设「从不」（2026-11-14）

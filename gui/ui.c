@@ -395,7 +395,9 @@ static void inspect_param(void) {
        但整页移除时按钮随页消失，此处统一管理显示条件） */
     int pvisible=(int_at(pannel,0x40)&1)!=0;
     int n=count_class_children(pannel,ew.dtbtn_class);
-    int want=pvisible && n>0 && n<=4;
+    /* 仅普通拍照档（daemon 报 topmode==5）：照片/延时面板条目相同（曝光/白平衡/格式），
+       结构无法区分，档位由 daemon 经 status.json 下发；视频 6 满格亦隐藏防重叠 */
+    int want=pvisible && n>0 && n<=4 && atomic_load(&ml_status.photo_mode);
     if(want && !param_btn) {
         make_param_button(pannel);
     }

@@ -44,8 +44,9 @@ typedef struct {
     _Atomic int start_request;    /* GUI 线程置位：1=start 2=stop，worker 清零 */
     _Atomic int interval_request; /* GUI 线程置位秒值，worker 写入 cmd 后清零 */
     /* 参数面板（ImageSettingPannel）里的试验选项 */
-    _Atomic int param_visible;    /* 假按钮当前显示（照片/延时模式且面板按钮≤4） */
+    _Atomic int param_visible;    /* 假按钮当前显示（照片档且面板按钮≤4） */
     _Atomic int param_clicks;     /* 假按钮点击计数 */
+    _Atomic int photo_mode;       /* daemon 上报 topmode==5（普通拍照档）；0=其他模式/未知 → 隐藏选项 */
     /* 快门接管（配置语义：enabled 时原生快门启停间隔拍摄） */
     _Atomic int enable_cfg;       /* daemon 上报的配置开关 */
     _Atomic int enable_request;   /* GUI 线程置位 1/0，worker 写 cmd 后清零 */

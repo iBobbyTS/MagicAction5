@@ -118,7 +118,7 @@ static void *report_worker(void *unused) {
             "\"panel\":%d,\"menu\":%d,\"clicks\":%d,\"entries\":%d,\"closes\":%d,\"menu_loads\":%d,"
             "\"native_items\":%d,\"w\":%d,\"h\":%d,\"control\":%d,\"touch_hits\":%d,\"cmd_result\":%d,"
             "\"error\":%d,\"running\":%d,\"frames\":%d,\"interval\":%d,\"interval_idx\":%d,"
-            "\"param\":%d,\"pclicks\":%d,\"shutter\":%d,\"enabled\":%d,\"nextus\":%ld}\n",
+            "\"param\":%d,\"pclicks\":%d,\"shutter\":%d,\"enabled\":%d,\"nextus\":%ld,\"photo\":%d}\n",
             (long)getpid(),atomic_load(&attached),atomic_load(&ml_status.callback_ticks),
             atomic_load(&ml_status.ew_update_cycle),atomic_load(&ml_status.callback_tid),
             atomic_load(&ml_status.root_ready),atomic_load(&ml_status.panel_visible),
@@ -132,7 +132,7 @@ static void *report_worker(void *unused) {
             atomic_load(&ml_status.shoot_interval),atomic_load(&ml_status.interval_idx),
             atomic_load(&ml_status.param_visible),atomic_load(&ml_status.param_clicks),
             atomic_load(&ml_status.shutter_hooked),atomic_load(&ml_status.enable_cfg),
-            atomic_load(&ml_status.shoot_next_us));
+            atomic_load(&ml_status.shoot_next_us),atomic_load(&ml_status.photo_mode));
         if(n>0 && (n!=last_len || memcmp(buffer,last_status,(size_t)n))) {
             if(write_file_atomic(target,buffer,n)==0){memcpy(last_status,buffer,(size_t)n);last_len=n;}
         }
@@ -200,6 +200,12 @@ static void *report_worker(void *unused) {
                 atomic_store(&ml_status.shoot_interval,interval);
                 if(parse_status(dbuf,"enabled",&enabled)==0)
                     atomic_store(&ml_status.enable_cfg,enabled?1:0);
+                /* 档位门控：仅普通拍照档（profile==5）显示参数面板选项 */
+                int profile=-1;
+                if(parse_status(dbuf,"profile",&profile)==0)
+                    atomic_store(&ml_status.photo_mode,profile==5);
+                else
+                    atomic_store(&ml_status.photo_mode,0);
                 long next_us=0;
                 if(parse_status_float_us(dbuf,"next_in",&next_us)==0 && next_us>0) {
                     /* daemon 相对秒 → 本地时钟绝对时刻（两进程 monotonic 基准差 ~休眠累计） */
@@ -215,6 +221,7 @@ static void *report_worker(void *unused) {
             if(++status_fail>6) {   /* 6×500ms 无 status → daemon 不在了，状态归零 */
                 atomic_store(&ml_status.shoot_running,0);
                 atomic_store(&ml_status.shoot_next_us,0);
+                atomic_store(&ml_status.photo_mode,0);
             }
             if(!req)atomic_store(&ml_status.shoot_busy,0);
         }
@@ -261,6 +268,9 @@ static void attach_extension(void) {
         fprintf(stderr,"magiclapse-gui: user event slot occupied; using original plugin\n");return;
     }
     menu_mode=1;
+    /* 哨兵初始化：enable_request=0 是合法值（关），不置 -1 的话每次 gui 重启
+       worker 都会向 daemon 发一条 "enable 0"，静默关掉持久化配置 */
+    atomic_store(&ml_status.enable_request,-1);
     if(ml_ui_prepare()) {atomic_store(&ml_status.error,2);menu_mode=0;return;}
     pthread_t worker;
     if(pthread_create(&worker,NULL,report_worker,NULL))return;

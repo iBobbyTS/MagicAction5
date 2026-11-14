@@ -12,8 +12,8 @@ echo "== 2/4 push files"
 adb -s "$SER" push ../gui/libmagiclapse_gui.so /data/magiclapse/libmagiclapse_gui.so
 adb -s "$SER" push ../daemon/magiclapse.py        /data/magiclapse/magiclapse.py
 adb -s "$SER" push ../daemon/magiclapse.service   /etc/systemd/system/magiclapse.service
-echo "== 3/4 enable daemon"
-adb -s "$SER" shell "systemctl daemon-reload && systemctl enable --now magiclapse.service"
+echo "== 3/4 restart daemon"
+adb -s "$SER" shell "systemctl daemon-reload && systemctl enable magiclapse.service >/dev/null 2>&1 || true; systemctl restart magiclapse.service"
 echo "== 4/4 restart gui (loads plugin)"
 adb -s "$SER" shell "systemctl restart gui.service"
 sleep 6

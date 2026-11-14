@@ -3,7 +3,8 @@
 
 协议（/run/magiclapse/）:
   cmd          ← GUI 写（原子改名）: "start <秒>" / "stop" / "interval <秒>"
-  status.json  → {"running":.., "frames":.., "interval":.., "state":"..."}
+  status.json  → {"running":.., "frames":.., "interval":.., "profile":.., "state":"..."}
+                 profile=当前 topmode 档位（5=普通拍照，daemon 常驻轮询；GUI 据此只在该档显示面板选项）
 配置持久化: /data/magiclapse/config.json {"interval": 秒}
 日志: /data/magiclapse/magiclapse.log
 """
@@ -80,16 +81,18 @@ class Camera:
             except Exception: pass
         self.manager = self.device = None
 
-    def _profile(self):
+    def profile(self):
+        """读当前 topmode 档位（5=普通拍照）。rc!=0 → 连接已失效，断开待重连。"""
         v = C.c_int(-9)
         if self.lib.camera_get_mode_profile(self.device, C.byref(v)) != 0:
+            self.close()
             return None
         return v.value
 
     def prepare(self):
         """切照片档 + JPEG&RAW + LARGE 4:3，全部读回验证。"""
         lib, d = self.lib, self.device
-        prof = self._profile()
+        prof = self.profile()
         if prof is None:
             self.close(); return False, "读模式失败"
         if prof != PHOTO_MODE:
@@ -97,7 +100,7 @@ class Camera:
             if rc != 0:
                 return False, "切拍照模式失败 rc=%d" % rc
             time.sleep(1.5)
-            if self._profile() != PHOTO_MODE:
+            if self.profile() != PHOTO_MODE:
                 return False, "模式未生效"
         f = C.c_int(FMT_JPEG_RAW)
         for attempt in range(3):   # 相机状态机忙时 set 可能被吞，重试
@@ -139,12 +142,12 @@ class Camera:
         return busy, -1
 
 
-def write_status(running, frames, interval, state, enabled, next_at=0.0):
+def write_status(running, frames, interval, state, enabled, next_at=0.0, profile=-1):
     tmp = RUN + "/status.tmp"
     data = json.dumps({"running": int(running), "frames": frames,
                        "interval": interval, "enabled": int(enabled),
                        "next_in": round(next_at - time.monotonic(), 3) if running and next_at else 0.0,
-                       "state": state})
+                       "profile": profile, "state": state})
     try:
         with open(tmp, "w") as f:
             f.write(data)
@@ -219,13 +222,16 @@ def main():
     next_deadline = 0.0
     last_status = 0.0
     next_at = 0.0
+    profile = -1          # 当前 topmode 档位（5=普通拍照）；-1=未知（GUI 侧隐藏选项）
+    last_profile_poll = 0.0
+    last_connect_try = 0.0
 
     def save_cfg():
         cfg["interval"], cfg["enabled"] = interval, int(enabled)
         json.dump(cfg, open(CFG_DIR + "/config.json", "w"))
 
     log("daemon start, interval=%d enabled=%d" % (interval, enabled))
-    write_status(False, 0, interval, "就绪", enabled)   # 清残留：重启后立即归零
+    write_status(False, 0, interval, "就绪", enabled, 0.0, profile)   # 清残留：重启后立即归零
     state = {"enabled": enabled, "running": False}
     threading.Thread(target=key_monitor, args=(state,), daemon=True).start()
     while True:
@@ -251,12 +257,12 @@ def main():
             # 录制键触发：原生已拍下第一张（旁路不拦），间隔拍摄从下一节拍开始
             if not running:
                 if not cam.connect():
-                    cam.close(); write_status(False, frames, interval, "camera连接失败", enabled)
+                    cam.close(); write_status(False, frames, interval, "camera连接失败", enabled, 0.0, profile)
                     time.sleep(1); continue
                 ok, why = cam.prepare()
                 if not ok:
                     log("prepare fail: %s" % why)
-                    write_status(False, frames, interval, why, enabled)
+                    write_status(False, frames, interval, why, enabled, 0.0, profile)
                     continue
                 running = True; frames = 1; state["running"] = True
                 next_deadline = time.monotonic() + interval
@@ -271,12 +277,12 @@ def main():
                 pass
             if not running:
                 if not cam.connect():
-                    cam.close(); write_status(False, frames, interval, "camera连接失败", enabled)
+                    cam.close(); write_status(False, frames, interval, "camera连接失败", enabled, 0.0, profile)
                     time.sleep(1); continue
                 ok, why = cam.prepare()
                 if not ok:
                     log("prepare fail: %s" % why)
-                    write_status(False, frames, interval, why, enabled)
+                    write_status(False, frames, interval, why, enabled, 0.0, profile)
                     continue
                 running = True; frames = 0; state["running"] = True
                 next_deadline = time.monotonic() + 0.5
@@ -286,12 +292,23 @@ def main():
             if running:
                 running = False; state["running"] = False
                 log("stop frames=%d" % frames)
-            cam.close()
+            # 不再断开 camera：保持连接供档位轮询（多客户端本就共存，见 docs §11）
+        if not cam.device and now - last_connect_try >= 2.0:
+            last_connect_try = now
+            cam.connect()      # 空闲常态连接：开机/服务重启窗口静默重试
+        if cam.device and now - last_profile_poll >= 0.5:
+            last_profile_poll = now
+            p = cam.profile()
+            if p is None:
+                profile = -1   # 读失败（连接断）→ 未知，下轮重连
+            elif p != profile:
+                log("profile %s -> %s" % (profile, p))
+                profile = p
         if running:
             if now >= next_deadline:
                 if not cam.connect():
                     cam.close(); running = False; state["running"] = False
-                    write_status(False, frames, interval, "camera连接失败", enabled)
+                    write_status(False, frames, interval, "camera连接失败", enabled, 0.0, profile)
                     continue
                 cs = cam.capture_state()
                 if cs != 0:
@@ -304,15 +321,15 @@ def main():
                         if next_deadline < time.monotonic():
                             next_deadline = time.monotonic() + interval
                         next_at = next_deadline
-                        write_status(running, frames, interval, "拍摄中", enabled, next_at)
+                        write_status(running, frames, interval, "拍摄中", enabled, next_at, profile)
                         last_status = time.monotonic()
                     else:
                         log("shoot fail rc=%s state=%s" % (rc, cam.capture_state()))
                         next_deadline = time.monotonic() + 2.0
-        if time.monotonic() - last_status >= (0.25 if running else 1.0):
+        if time.monotonic() - last_status >= (0.25 if running else 0.5):
             write_status(running, frames, interval,
                          "拍摄中" if running else ("已停止" if frames else "就绪"),
-                         enabled, next_at)
+                         enabled, next_at, profile)
             last_status = time.monotonic()
         time.sleep(0.1 if running else 0.25)
 
