@@ -100,10 +100,15 @@ class Camera:
             if self._profile() != PHOTO_MODE:
                 return False, "模式未生效"
         f = C.c_int(FMT_JPEG_RAW)
-        lib.camera_set_picture_storage_format(d, C.byref(f))
-        g = C.c_int(-9)
-        lib.camera_get_picture_storage_format(d, C.byref(g))
-        if g.value != FMT_JPEG_RAW:
+        for attempt in range(3):   # 相机状态机忙时 set 可能被吞，重试
+            lib.camera_set_picture_storage_format(d, C.byref(f))
+            time.sleep(0.6)
+            g = C.c_int(-9)
+            lib.camera_get_picture_storage_format(d, C.byref(g))
+            if g.value == FMT_JPEG_RAW:
+                break
+            log("set format attempt %d readback=%s" % (attempt, g.value))
+        else:
             return False, "照片格式设置失败=%s" % g.value
         buf = (C.c_ubyte * 32)()
         if lib.camera_get_picture_format(d, buf) == 0:
@@ -134,10 +139,11 @@ class Camera:
         return busy, -1
 
 
-def write_status(running, frames, interval, state, enabled):
+def write_status(running, frames, interval, state, enabled, next_at=0.0):
     tmp = RUN + "/status.tmp"
     data = json.dumps({"running": int(running), "frames": frames,
                        "interval": interval, "enabled": int(enabled),
+                       "next_in": round(next_at - time.monotonic(), 3) if running and next_at else 0.0,
                        "state": state})
     try:
         with open(tmp, "w") as f:
@@ -212,6 +218,7 @@ def main():
     frames = 0
     next_deadline = 0.0
     last_status = 0.0
+    next_at = 0.0
 
     def save_cfg():
         cfg["interval"], cfg["enabled"] = interval, int(enabled)
@@ -252,6 +259,7 @@ def main():
                     continue
                 running = True; frames = 1; state["running"] = True
                 next_deadline = time.monotonic() + interval
+                next_at = next_deadline
                 log("startdelay interval=%d (first shot by native)" % interval)
         elif cmd.startswith("start"):
             try:
@@ -271,6 +279,7 @@ def main():
                     continue
                 running = True; frames = 0; state["running"] = True
                 next_deadline = time.monotonic() + 0.5
+                next_at = next_deadline
                 log("start interval=%d" % interval)
         elif cmd == "stop":
             if running:
@@ -293,13 +302,16 @@ def main():
                         next_deadline += interval
                         if next_deadline < time.monotonic():
                             next_deadline = time.monotonic() + interval
+                        next_at = next_deadline
+                        write_status(running, frames, interval, "拍摄中", enabled, next_at)
+                        last_status = time.monotonic()
                     else:
                         log("shoot fail rc=%s state=%s" % (rc, cam.capture_state()))
                         next_deadline = time.monotonic() + 2.0
-        if time.monotonic() - last_status >= 1.0:
+        if time.monotonic() - last_status >= (0.25 if running else 1.0):
             write_status(running, frames, interval,
                          "拍摄中" if running else ("已停止" if frames else "就绪"),
-                         enabled)
+                         enabled, next_at)
             last_status = time.monotonic()
         time.sleep(0.1 if running else 0.25)
 

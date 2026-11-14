@@ -50,6 +50,8 @@ typedef struct {
     _Atomic int enable_cfg;       /* daemon 上报的配置开关 */
     _Atomic int enable_request;   /* GUI 线程置位 1/0，worker 写 cmd 后清零 */
     _Atomic int shutter_hooked;   /* 快门 slot 已置换 */
+    /* 倒计时角标：daemon 下一拍 monotonic 时刻（微秒，与 clock_gettime 同基准） */
+    _Atomic long shoot_next_us;
 } MlStatus;
 
 extern MlStatus ml_status;

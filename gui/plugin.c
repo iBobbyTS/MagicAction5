@@ -76,6 +76,16 @@ static int parse_status(const char *body,const char *key,int *out) {
     return 0;
 }
 
+/* float 版（next_at，monotonic 秒）→ 微秒 */
+static int parse_status_float_us(const char *body,const char *key,long *out) {
+    char pat[48];
+    snprintf(pat,sizeof(pat),"\"%s\":",key);
+    const char *p=strstr(body,pat);
+    if(!p)return -1;
+    *out=(long)(strtod(p+strlen(pat),NULL)*1000000.0);
+    return 0;
+}
+
 static int read_small(const char *path,char *buf,int cap) {
     int fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
     if(fd<0)return -1;
@@ -107,7 +117,7 @@ static void *report_worker(void *unused) {
             "\"panel\":%d,\"menu\":%d,\"clicks\":%d,\"entries\":%d,\"closes\":%d,\"menu_loads\":%d,"
             "\"native_items\":%d,\"w\":%d,\"h\":%d,\"control\":%d,\"touch_hits\":%d,\"cmd_result\":%d,"
             "\"error\":%d,\"running\":%d,\"frames\":%d,\"interval\":%d,\"interval_idx\":%d,"
-            "\"param\":%d,\"pclicks\":%d,\"shutter\":%d,\"enabled\":%d}\n",
+            "\"param\":%d,\"pclicks\":%d,\"shutter\":%d,\"enabled\":%d,\"nextus\":%ld}\n",
             (long)getpid(),atomic_load(&attached),atomic_load(&ml_status.callback_ticks),
             atomic_load(&ml_status.ew_update_cycle),atomic_load(&ml_status.callback_tid),
             atomic_load(&ml_status.root_ready),atomic_load(&ml_status.panel_visible),
@@ -120,7 +130,8 @@ static void *report_worker(void *unused) {
             atomic_load(&ml_status.shoot_running),atomic_load(&ml_status.shoot_frames),
             atomic_load(&ml_status.shoot_interval),atomic_load(&ml_status.interval_idx),
             atomic_load(&ml_status.param_visible),atomic_load(&ml_status.param_clicks),
-            atomic_load(&ml_status.shutter_hooked),atomic_load(&ml_status.enable_cfg));
+            atomic_load(&ml_status.shutter_hooked),atomic_load(&ml_status.enable_cfg),
+            atomic_load(&ml_status.shoot_next_us));
         if(n>0 && (n!=last_len || memcmp(buffer,last_status,(size_t)n))) {
             if(write_file_atomic(target,buffer,n)==0){memcpy(last_status,buffer,(size_t)n);last_len=n;}
         }
@@ -185,6 +196,15 @@ static void *report_worker(void *unused) {
                 atomic_store(&ml_status.shoot_interval,interval);
                 if(parse_status(dbuf,"enabled",&enabled)==0)
                     atomic_store(&ml_status.enable_cfg,enabled?1:0);
+                long next_us=0;
+                if(parse_status_float_us(dbuf,"next_in",&next_us)==0 && next_us>0) {
+                    /* daemon 相对秒 → 本地时钟绝对时刻（两进程 monotonic 基准差 ~休眠累计） */
+                    struct timespec ts;
+                    clock_gettime(CLOCK_MONOTONIC,&ts);
+                    atomic_store(&ml_status.shoot_next_us,
+                        (long)ts.tv_sec*1000000+ts.tv_nsec/1000+next_us);
+                } else if(next_us<=0)
+                    atomic_store(&ml_status.shoot_next_us,0);
                 if(!req)atomic_store(&ml_status.shoot_busy,0);
             }
         } else if(!req) atomic_store(&ml_status.shoot_busy,0);

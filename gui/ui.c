@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 enum {
     VIEW_PARENT=0x30, VIEW_BOUNDS=0x50,
@@ -74,10 +75,42 @@ static struct {int active;uint32_t start,duration;AcPoint from,to;} gesture;
 static size_t debug_used;
 char ml_tap_target[96];
 
-/* —— 原生快门接管：enabled 配置时快门启停间隔拍摄，否则透传原生行为 —— */
+/* 原生快门接管：enabled 配置时快门启停间隔拍摄，否则透传原生行为 —— */
 static void *shutter_page;         /* hook 所在的 CameraCtrlPage（兼作 slot.object 校验） */
 static size_t shutter_slot_off;    /* snapshot slot 在页面对象内的偏移 */
 static AcSlot original_snapshot;
+
+/* —— 主页面倒计时角标：拍摄运行时叠加在取景层（WebView 主界面之上） —— */
+static AcRect bounds_of(void *object);
+static void *make_text(void *parent,AcRect rect,const char *text,uint32_t color);
+static void *countdown,*countdown_text,*countdown_layer;
+static int countdown_shown=-999;   /* 当前显示的剩余秒（去重刷新） */
+
+static long now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC,&ts);
+    return ts.tv_sec*1000000L+ts.tv_nsec/1000;
+}
+static void drop_countdown(void) {
+    if(countdown){ew.unlock(countdown);countdown=NULL;}
+    countdown_text=NULL;countdown_shown=-999;
+}
+static void make_countdown(void *parent) {
+    AcRect r=bounds_of(parent);
+    int width=r.x2-r.x1,height=r.y2-r.y1;
+    countdown=ew.new_object(ew.group_class,NULL);
+    ew.lock(countdown);
+    ew.bounds(countdown,(AcRect){0,0,width,height});
+    void *bg=ew.new_object(ew.rectangle_class,NULL);
+    ew.bounds(bg,(AcRect){width-168,68,width-8,124});
+    ew.rectangle_color(bg,0x80101010);   /* 半透明黑底 */
+    ew.add(countdown,bg,0);
+    countdown_text=make_text(countdown,(AcRect){width-160,76,width-16,116},
+                             "…",0xff43d17a);
+    ew.add(parent,countdown,0);
+    countdown_layer=parent;
+    countdown_shown=-999;
+}
 
 static void snapshot_hook(void *self,void *sender) {
     if(self==shutter_page && atomic_load(&ml_status.enable_cfg)
@@ -669,6 +702,11 @@ void ml_ui_tick(void *context,int32_t *changed) {
         atomic_store(&ml_status.root_width,r.x2-r.x1);
         atomic_store(&ml_status.root_height,r.y2-r.y1);
         inspect_menu(page,control);inspect_param();last_scan=now;
+        /* 倒计时角标生命周期：拍摄中创建/跟随 liveview 层重建，停止即撤 */
+        if(atomic_load(&ml_status.shoot_running)) {
+            if(countdown && liveview && countdown_layer!=liveview)drop_countdown();
+            if(!countdown && liveview)make_countdown(liveview);
+        } else if(countdown)drop_countdown();
     }
     if(gesture.active) {
         uint32_t elapsed=now-gesture.start;
@@ -740,6 +778,20 @@ void ml_ui_tick(void *context,int32_t *changed) {
             if(changed)*changed=1;
         }
     } else if(!panel) shown_running=-1;
+    /* 倒计时角标文本：本地时钟对 daemon next_at 每帧倒数 */
+    if(countdown_text) {
+        long next=atomic_load(&ml_status.shoot_next_us);
+        int remain=next?(int)((next-now_us()+999999)/1000000):0;
+        if(remain<0)remain=0;
+        if(remain!=countdown_shown) {
+            char buf[32];
+            if(remain>1)snprintf(buf,sizeof(buf),"下一张 %ds",remain);
+            else snprintf(buf,sizeof(buf),"拍摄中…");
+            ew.text_string(countdown_text,string(buf));
+            countdown_shown=remain;
+            if(changed)*changed=1;
+        }
+    }
     /* 参数面板小按钮：跟随 daemon（拍摄中/配置开/关）三态刷新 */
     if(param_value_text) {
         int state=param_display_state();

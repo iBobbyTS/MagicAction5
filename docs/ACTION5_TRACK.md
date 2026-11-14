@@ -307,6 +307,34 @@ OsmoApp → MenuLayer → ImageSetting::ImageSettingPage      ← 懒创建（�
 - python `struct.Struct` 无 `.data` 属性（unpack_from 应直接用方法）——监听线程静默
   空转报错，按键事件全丢；先看日志再怀疑硬件
 
+## 13. 主页面倒计时角标（2026-11-14 深夜四期，用户验收通过）
+
+需求：拍摄时在主页面（取景界面）显示到下一张的倒计时。
+
+### 实现（已部署）
+- **叠加而非改 WebView**：主取景 UI 是 WebView（§12 发现），改其内容不可行；改为在
+  **LiveviewLayer 叠原生 EW 角标**（半透明黑条 0x80101010 + 绿字），位于右上
+  (width-168,68,width-8,124)，拍摄运行时创建/停止即撤，跟随 liveview 层重建
+- **倒计时链路**：daemon status.json 增 `next_in`（距下一拍秒数，**相对值**——两进程
+  CLOCK_MONOTONIC 基准在休眠后存在偏差，绝对时间戳不可用）；running 时 0.25s 高频写
+  （每拍后立即写）；GUI worker 500ms 轮询读到后 `本地now + next_in` 换算绝对时刻，
+  tick 每帧本地倒数
+- **显示节拍**：`下一张 10s → 2s` → `拍摄中…`（最后 1 秒并入 + 写盘 ~1.9s ≈ 3s）→ 新一轮
+- status.json 新增诊断字段 `nextus`（worker 换算后的微秒时刻）
+
+### 本轮三个 bug 的教训（全是显示数值错误类）
+1. **`static int now_us()` 返回类型**：monotonic 微秒 ~6.4e9 溢出 int32 → 倒计时显示
+   4304 这种大数——**两进程时钟基准差是错觉，先查自己的类型截断**
+2. 相对基准转换前的第一版用绝对 `next_at`，被上一条 bug 掩盖成「基准差 4304s」
+3. 写盘期间 daemon 周期写出负值/微小正值 next_in → 屏幕在「拍摄中」/「下一张 1s」
+   间闪烁——最后 1 秒并入「拍摄中…」后节拍流畅
+
+### 运维注意（本轮实际发生）
+- **照片格式被原生切走 → 启动失败**：用户在参数面板把格式切成纯 JPEG 后
+  `camera_set_picture_storage_format(2)` 恒 -1003（重试 3 次无用，与顺序/尺寸无关）；
+  恢复 = 用户在参数面板把格式切回 RAW+JPEG。daemon 已带 3 次重试 + 明确失败文案
+- prepare 失败时 daemon 写 state 文案到 status.json，GUI 大面板可见
+
 ### 回滚（恢复原厂 UI，一条命令级）
 ```
 cp /data/local/tmp/disp0_plugins_config.json.bak /etc/disp0_plugins_config.json
