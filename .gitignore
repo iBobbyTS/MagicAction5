@@ -1,0 +1,19 @@
+# AI 会话工作区（工具链/二进制/备份，永不入库）
+.agent-work/
+
+# 编译产物
+gui/libmagiclapse_gui.so
+*.o
+*.so
+
+# 系统文件
+.DS_Store
+
+# 外部抓取数据（博客评论等，与项目无关）
+artalk.json
+
+# 会话工具配置
+.zcodeignore
+
+# 大体积交接输出（Track B 交接另有归档）
+outputs/

@@ -1,0 +1,248 @@
+/* magiclapse GUI 插件 — 包装原厂图像加载插件获得 GUI 进程内执行权，
+   在原生设置列表插入「间隔拍摄」入口并渲染控制面板。
+   机制与指纹闸继承自 action-control 已验证原型（同一后屏 GUI 二进制）。 */
+#define _GNU_SOURCE
+#include "magiclapse.h"
+#include "sha256.h"
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#ifndef ML_REAL_IMAGE_PLUGIN
+#define ML_REAL_IMAGE_PLUGIN "/usr/lib/libgui_image_loader.so"
+#endif
+#define ML_DAEMON_DIR "/run/magiclapse"
+
+MlStatus ml_status;
+char ml_ui_debug[65536];
+_Atomic int ml_ui_debug_ready;
+const int ml_intervals[]={2,3,5,10,15,30,60,120,300,600};
+const int ml_interval_count=(int)(sizeof(ml_intervals)/sizeof(ml_intervals[0]));
+
+static pthread_once_t real_once=PTHREAD_ONCE_INIT, attach_once=PTHREAD_ONCE_INIT;
+static int (*real_create)(const char *,void **);
+static void *real_library,*ew_context;
+static const uint32_t *ew_update_cycle;
+static int menu_mode;
+static char state_dir[256];
+static _Atomic int attached;
+
+static void load_original(void) {
+    real_library=dlopen(ML_REAL_IMAGE_PLUGIN,RTLD_NOW|RTLD_LOCAL|RTLD_NODELETE);
+    if(real_library)real_create=(int (*)(const char *,void **))dlsym(real_library,"gui_image_loader_create");
+    if(!real_create)fprintf(stderr,"magiclapse-gui: original image plugin unavailable: %s\n",dlerror());
+}
+
+static void user_event(void *unused,int32_t *changed) {
+    (void)unused;
+    atomic_fetch_add_explicit(&ml_status.callback_ticks,1,memory_order_relaxed);
+    if(ew_update_cycle)atomic_store(&ml_status.ew_update_cycle,*ew_update_cycle);
+    long tid=syscall(SYS_gettid);
+    long expected=0;
+    atomic_compare_exchange_strong(&ml_status.callback_tid,&expected,tid);
+    if(expected && expected!=tid){atomic_store(&ml_status.error,4);return;}
+    void *root=NULL;
+    memcpy(&root,ew_context,sizeof(root));
+    atomic_store(&ml_status.root_ready,root!=NULL);
+    if(root && menu_mode)ml_ui_tick(ew_context,changed);
+}
+
+/* —— 文件小工具：原子写（临时+改名）、读小文件 —— */
+static int write_file_atomic(const char *path,const char *data,int len) {
+    char tmp[320];
+    snprintf(tmp,sizeof(tmp),"%s.tmp",path);
+    int fd=open(tmp,O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW,0600);
+    if(fd<0)return -1;
+    ssize_t w=write(fd,data,(size_t)len);
+    close(fd);
+    if(w!=len){unlink(tmp);return -1;}
+    return rename(tmp,path);
+}
+
+/* 解析 daemon status.json 中的整数键（最小化解析，键序由 daemon 固定） */
+static int parse_status(const char *body,const char *key,int *out) {
+    char pat[48];
+    snprintf(pat,sizeof(pat),"\"%s\":",key);
+    const char *p=strstr(body,pat);
+    if(!p)return -1;
+    p+=strlen(pat);
+    *out=(int)strtol(p,(char **)NULL,10);
+    return 0;
+}
+
+static int read_small(const char *path,char *buf,int cap) {
+    int fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    if(fd<0)return -1;
+    ssize_t n=read(fd,buf,(size_t)(cap-1));
+    close(fd);
+    if(n<=0)return -1;
+    buf[n]=0;
+    return (int)n;
+}
+
+static void send_daemon(const char *cmd) {
+    char path[320];
+    snprintf(path,sizeof(path),"%s/cmd",ML_DAEMON_DIR);
+    write_file_atomic(path,cmd,(int)strlen(cmd));
+}
+
+static void *report_worker(void *unused) {
+    (void)unused;
+    char target[320],control[320];
+    snprintf(target,sizeof(target),"%s/status.json",state_dir);
+    snprintf(control,sizeof(control),"%s/command",state_dir);
+    static char last_status[768];int last_len=-1;
+    mkdir(ML_DAEMON_DIR,0777);
+    for(;;) {
+        /* 1) GUI 侧状态报告（试跑/验证工具读） */
+        char buffer[768];
+        int n=snprintf(buffer,sizeof(buffer),
+            "{\"pid\":%ld,\"attached\":%d,\"ticks\":%lu,\"cycle\":%u,\"tid\":%ld,\"root_ready\":%d,"
+            "\"panel\":%d,\"menu\":%d,\"clicks\":%d,\"entries\":%d,\"closes\":%d,\"menu_loads\":%d,"
+            "\"native_items\":%d,\"w\":%d,\"h\":%d,\"control\":%d,\"touch_hits\":%d,\"cmd_result\":%d,"
+            "\"error\":%d,\"running\":%d,\"frames\":%d,\"interval\":%d,\"interval_idx\":%d,"
+            "\"param\":%d,\"pclicks\":%d}\n",
+            (long)getpid(),atomic_load(&attached),atomic_load(&ml_status.callback_ticks),
+            atomic_load(&ml_status.ew_update_cycle),atomic_load(&ml_status.callback_tid),
+            atomic_load(&ml_status.root_ready),atomic_load(&ml_status.panel_visible),
+            atomic_load(&ml_status.menu_attached),atomic_load(&ml_status.clicks),
+            atomic_load(&ml_status.entries),atomic_load(&ml_status.closes),
+            atomic_load(&ml_status.menu_loads),atomic_load(&ml_status.native_items),
+            atomic_load(&ml_status.root_width),atomic_load(&ml_status.root_height),
+            atomic_load(&ml_status.control_found),atomic_load(&ml_status.touch_hits),
+            atomic_load(&ml_status.command_result),atomic_load(&ml_status.error),
+            atomic_load(&ml_status.shoot_running),atomic_load(&ml_status.shoot_frames),
+            atomic_load(&ml_status.shoot_interval),atomic_load(&ml_status.interval_idx),
+            atomic_load(&ml_status.param_visible),atomic_load(&ml_status.param_clicks));
+        if(n>0 && (n!=last_len || memcmp(buffer,last_status,(size_t)n))) {
+            if(write_file_atomic(target,buffer,n)==0){memcpy(last_status,buffer,(size_t)n);last_len=n;}
+        }
+        /* 2) 树转储请求 */
+        if(atomic_load(&ml_ui_debug_ready)) {
+            char path[320];
+            snprintf(path,sizeof(path),"%s/tree.txt",state_dir);
+            int fd=open(path,O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW,0600);
+            if(fd>=0){(void)write(fd,ml_ui_debug,strlen(ml_ui_debug));close(fd);}
+            atomic_store(&ml_ui_debug_ready,0);
+        }
+        /* 3) 验证 harness 命令（panel/close/settings/entry/dump/tap/swipe） */
+        int fd=atomic_load(&ml_status.command)?-1:open(control,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+        if(fd>=0) {
+            char command[96]={0};
+            ssize_t count=read(fd,command,sizeof(command)-1);close(fd);
+            if(count>0) {
+                int x1,y1,x2,y2,end=0;
+                if(!strcmp(command,"panel\n"))atomic_store(&ml_status.command,1);
+                else if(!strcmp(command,"close\n"))atomic_store(&ml_status.command,2);
+                else if(!strcmp(command,"settings\n"))atomic_store(&ml_status.command,3);
+                else if(!strcmp(command,"entry\n"))atomic_store(&ml_status.command,6);
+                else if(!strcmp(command,"dump\n"))atomic_store(&ml_status.command,7);
+                else if(!strcmp(command,"showparam\n"))atomic_store(&ml_status.command,8);
+                else if(!strcmp(command,"hideparam\n"))atomic_store(&ml_status.command,9);
+                else if(!strcmp(command,"noaod\n"))atomic_store(&ml_status.command,11);
+                else if(!strcmp(command,"resumeaod\n"))atomic_store(&ml_status.command,12);
+                else if(sscanf(command,"tap %d %d%n",&x1,&y1,&end)==2 && !strcmp(command+end,"\n")
+                        && x1>=0 && y1>=0 && x1<2048 && y1<2048) {
+                    atomic_store(&ml_status.point_from,(uint64_t)(uint32_t)x1|((uint64_t)(uint32_t)y1<<32));
+                    atomic_store(&ml_status.point_to,atomic_load(&ml_status.point_from));
+                    atomic_store(&ml_status.command,4);
+                }
+                else if(sscanf(command,"swipe %d %d %d %d%n",&x1,&y1,&x2,&y2,&end)==4 && !strcmp(command+end,"\n")
+                        && x1>=0 && y1>=0 && x2>=0 && y2>=0 && x1<2048 && y1<2048 && x2<2048 && y2<2048) {
+                    atomic_store(&ml_status.point_from,(uint64_t)(uint32_t)x1|((uint64_t)(uint32_t)y1<<32));
+                    atomic_store(&ml_status.point_to,(uint64_t)(uint32_t)x2|((uint64_t)(uint32_t)y2<<32));
+                    atomic_store(&ml_status.command,5);
+                }
+                unlink(control);
+            }
+        }
+        /* 4) 面板请求 → daemon 命令（启停/间隔） */
+        int ival=atomic_exchange(&ml_status.interval_request,0);
+        if(ival>0){char c[32];int l=snprintf(c,sizeof(c),"interval %d\n",ival);send_daemon(c);(void)l;}
+        int req=atomic_exchange(&ml_status.start_request,0);
+        if(req==1 || req==2) {
+            atomic_store(&ml_status.shoot_busy,1);
+            char c[32];
+            if(req==1){int s=ml_intervals[atomic_load(&ml_status.interval_idx)];
+                       int l=snprintf(c,sizeof(c),"start %d\n",s);send_daemon(c);(void)l;}
+            else {send_daemon("stop\n");}
+        }
+        /* 5) 轮询 daemon 状态 */
+        char dbuf[256];
+        if(read_small(ML_DAEMON_DIR "/status.json",dbuf,sizeof(dbuf))>0) {
+            int running=0,frames=0,interval=0;
+            if(!parse_status(dbuf,"running",&running) && !parse_status(dbuf,"frames",&frames)
+               && !parse_status(dbuf,"interval",&interval)) {
+                atomic_store(&ml_status.shoot_running,running?1:0);
+                atomic_store(&ml_status.shoot_frames,frames);
+                atomic_store(&ml_status.shoot_interval,interval);
+                if(!req)atomic_store(&ml_status.shoot_busy,0);
+            }
+        } else if(!req) atomic_store(&ml_status.shoot_busy,0);
+        usleep(500000);
+    }
+    return NULL;
+}
+
+static const char *param_mode,*param_state;
+static void parse_params(const char *p) {
+    static char mbuf[16],sbuf[256];
+    if(!p)return;
+    const char *m=strstr(p,"ac_mode=");
+    if(m){m+=8;size_t i=0;while(m[i]&&m[i]!=';'&&i<sizeof(mbuf)-1){mbuf[i]=m[i];i++;}mbuf[i]=0;param_mode=mbuf;}
+    const char *s=strstr(p,"ac_state=");
+    if(s){s+=9;size_t i=0;while(s[i]&&s[i]!=';'&&i<sizeof(sbuf)-1){sbuf[i]=s[i];i++;}sbuf[i]=0;param_state=sbuf;}
+}
+
+static void attach_extension(void) {
+    const char *mode=param_mode?param_mode:getenv("MAGICLAPSE_GUI_MODE");
+    const char *directory=param_state?param_state:getenv("MAGICLAPSE_GUI_STATE");
+    if(!mode || strcmp(mode,"menu"))return;
+    if(!directory || strncmp(directory,"/run/magiclapse-gui",19) || strlen(directory)>=sizeof(state_dir))return;
+    mkdir(directory,0700);
+    chmod(directory,0700);
+    struct stat st;
+    if(lstat(directory,&st) || !S_ISDIR(st.st_mode) || st.st_uid!=0 || (st.st_mode&0022))return;
+    memcpy(state_dir,directory,strlen(directory)+1);
+    char digest[65];
+    if(ac_sha256_file("/proc/self/exe",digest) || strcmp(digest,"30eb933b1c2315984e150885124d277c13c1cef3194ba6c08cb3d4d1f6656db1")) {
+        fprintf(stderr,"magiclapse-gui: unsupported rear GUI fingerprint; using original plugin\n");return;
+    }
+    void *(*get_service)(void)=(void *(*)(void))dlsym(RTLD_DEFAULT,"get_gui_service_handle");
+    void (*register_event)(void *,AcUserEvent,void *,int32_t *)=(void (*)(void *,AcUserEvent,void *,int32_t *))dlsym(RTLD_DEFAULT,"EwGuiRegisterUserEvent");
+    if(!get_service || !register_event)return;
+    ew_update_cycle=(const uint32_t *)dlsym(RTLD_DEFAULT,"EwUpdateCycle");
+    if(!ew_update_cycle)return;
+    void *service=get_service();
+    if(!service)return;
+    memcpy(&ew_context,service,sizeof(ew_context));
+    if(!ew_context)return;
+    void *slots[3];memcpy(slots,(char *)ew_context+0x70,sizeof(slots));
+    if(slots[0]||slots[1]||slots[2]) {
+        fprintf(stderr,"magiclapse-gui: user event slot occupied; using original plugin\n");return;
+    }
+    menu_mode=1;
+    if(ml_ui_prepare()) {atomic_store(&ml_status.error,2);menu_mode=0;return;}
+    pthread_t worker;
+    if(pthread_create(&worker,NULL,report_worker,NULL))return;
+    pthread_detach(worker);
+    atomic_thread_fence(memory_order_release);
+    register_event(ew_context,user_event,NULL,NULL);
+    atomic_store(&attached,1);
+    fprintf(stderr,"magiclapse-gui: registered menu callback\n");
+}
+
+__attribute__((visibility("default")))
+int gui_image_loader_create(const char *parameters,void **out_interface) {
+    pthread_once(&real_once,load_original);
+    if(!real_create){if(out_interface)*out_interface=NULL;return -1001;}
+    int result=real_create(parameters,out_interface);
+    if(!result && out_interface && *out_interface) {parse_params(parameters);pthread_once(&attach_once,attach_extension);}
+    return result;
+}

@@ -1,0 +1,274 @@
+# Action 5 Pro（AC204）轨道 A 实验记录（living doc）
+
+> 计划见 [research.md](./research.md)；解锁过程完整记录在
+> `.agent-work/tmp/action5-edl/RUNBOOK.md`（2026-11-14 一次成功，全链路回读校验）。
+> 本文件记录解锁之后的设备侦察与功能开发。相机 ADB 序列号 `123456789ABCDEF`。
+
+## 1. 当前任务：延时模式增加「仅 RAW（不出视频）」格式（2026-11-14 用户设定）
+
+UI 现状：延时格式只有 [视频, 视频+JPEG, 视频+RAW]。目标：加一个「仅 RAW」——只存 RAW 序列，不编码不出视频。
+
+## 2. 已确立的机制（全部实测/反汇编验证）
+
+### 2.1 设置体系三层结构
+
+```
+capability.json (/system/etc)      → 定义每个设置的可选值白名单（UI 菜单来源）
+dji_current_camera_*.json (/data/camera/)  → 当前值（config store 运行时状态）
+DUSS 消息总线 (@/duss/mb/0x1c00/0x1d00/0x1d07/0x1f00 等本地 socket)  → GUI/Mimo 的 SET 通道
+```
+
+- Binder 客户端 `libdcam_camera_service_client.so` 只有 getter
+  （`camera_get_lapse_param`、`camera_get_picture_storage_format`、`camera_get_lapse_generate_video_time`…），
+  **没有格式类 setter**——SET 全走 DUSS
+- 设置服务：`dji_camera3.service`（相机）、`dji_config_store.service`（配置）、`gui.service`（主 GUI）
+- 内核 Linux 5.15.123-ab602 aarch64（Android clang 构建），Android/Linux 混装用户空间
+
+### 2.2 延时格式枚举（关键破解，2026-11-14）
+
+`libdcam_duss_protocol_util.so!timelapse_storage_format_map2code`（0x166c0）
+strcmp 链 → 完整枚举 0–5（ELF 虚拟地址读串严格验证）：
+
+| 值 | 枚举名 | UI |
+|---|---|---|
+| 0 | TIMELAPSE_STORAGE_FORMAT_VIDEO | ✅ 视频 |
+| **1** | **TIMELAPSE_STORAGE_FORMAT_JPEG** | ❌ 隐藏（**仅JPEG、无视频**）|
+| 2 | FORMATT_JPEG_AND_VIDEO（DJI 拼写错误）| ✅ 视频+JPEG |
+| 3 | RAW_AND_VIDEO | ✅ 视频+RAW |
+| 4 | JLS_AND_VIDEO | ❌ 隐藏 |
+| 5 | JPEG_RAW_VIDEO | ❌ 隐藏 |
+
+**引擎没有「仅RAW」原生值**；1 号是唯一的"不出视频"档（JPEG）。
+但 timelapse 引擎库（libdcam_cs_topmode_timelapse.so）有自己的 `p_storage_format`
+getter/setter（`_cs_topmode_timelapse_get_p_storage_format`、
+`topmode_on_event_p_storage_format_set`(U)、`_timelapse_liveview_on_event_set_p_storage_format`，
+用户设置键 `US_V_STORAGE_FMT`）→ **"要不要视频"与"stills 是什么格式"可能是两个旋钮**，
+组合 format=1 + stills=RAW 可能拼出「仅RAW无视频」（待实验）。
+
+### 2.3 capability 编码（camcap 值域字节串）
+
+`camcap_timelapse_storage_format = 40000001 04 0003 0002 03`：
+`[u32 topic=0x01000040][u8 ?][u16le 数量][u8×数量 可选值]`。
+普通模式 `{0,2,3}`、放大镜模式 `{0,2}`（无RAW）——印证解码。
+`camcap_timelapse_duration`（topic 0x0100003c）9 档 = 0/300/600/1200/1800/3600/7200/10800/18000 秒。
+
+### 2.4 文件系统
+
+- `/` = /dev/sda8 **ext4 ro**（含 /system）→ root 下 remount,rw 可行（待验证），
+  capability.json 白名单可改 → **UI 原生加选项**路线成立
+- /overlay(sda14)、/data、/persist 独立挂载
+
+### 2.5 资产（全部在 `.agent-work/tmp/action5-recon/`）
+
+- `system-etc/`：capability.json、dji_default_camera_ov50h40_us.json(808K)、agent.json、
+  plugins.conf、dji.json、cst_cases.json（config store 测试用例集）
+- `data-camera/camera/`：dji_current_camera_ov50h40_us.json(336K) 等全部 current 状态
+- `libs/`：libdcam_duss_protocol_util.so、libdcam_cs_topmode_timelapse.so、
+  libdcam_cs_topmode_lapse_video.so、libdcam_capability.so、
+  libdcam_camera_service_client.so、libdcam_cs_topmode_common_still.so
+
+## 3. 路线图（风险升序）
+
+| 路线 | 做法 | 风险 |
+|---|---|---|
+| R1 运行时 SET | root 直连 @/duss/mb socket 发隐藏值（迁移 4P 的 DUML 知识，4P 延时格式 SET=0x02/0x6C）| 最低：不改任何文件，可读回恢复 |
+| R2 capability 白名单 | remount rw → capability.json 加值 → UI 原生出选项 | 中：改 /system 文件（先备份，OTA 可能覆盖）|
+| R3 组合 RAW-only | format=1 + timelapse stills=RAW（若两旋钮独立）| 同 R1，需实验证明耦合关系 |
+| ~~R4 引擎补丁~~ | 改 libdcam 二进制 | 违反 research.md 原则，不做 |
+
+## 4. 实验结果（2026-11-14 下午，全部真机）
+
+### E-obs ✅ 完成
+UI 切换三档，`timelapse_param[0]` 精确对应：视频=00、+JPEG=02、+RAW=03；
+`p_storage_format` 全程不变（=01，延时模式下不联动）；尾字节 0x05/0x14 为派生的存储系数。
+
+### Binder 通道 ✅ 打通（替代了原计划 E-duss）
+- 客户端库导出 ~150 个 `camera_set_*`，含 `camera_set_lapse_param`（之前被 head 截断误导）
+- 结构体（getter 实测，64B 缓冲）：`[04 00 版本头][fmt@2][0x0064@3..4][零@5..15][系数@16..17][0x64@18..19]`
+- `lapse_set.py`（在 `.agent-work/tmp/action5-recon/`）：set_rc=0、读回生效、config store 即时同步
+- **⚠️ UI 触碰会覆盖 Binder 值**（用户点了一下格式栏，值被拉回合法档）
+- mode_profile 实测：延时=2（补全 action-control 表：photo=5 video=1）
+
+### E-set1 ❌ 假设证伪（关键负结果）
+fmt=1（仅JPEG无视频）设置被引擎接受（rc=0、系数自动 0x14→0x05）、全程保持，
+但实拍产物 = **MP4+LRF，零 JPG** —— 拍摄管线对 fmt=1 沉默回退到纯视频。
+枚举 1/4/5 号值只在协议层（map2code）存在，Action 5 的延时引擎未实现。
+（注意：尚未区分「未实现」vs「capability 拦截」——R2 实验可一锤定音，见路线 C）
+
+### 其它已回答
+- 内置媒体路径：`/mnt/media_rw/emulated/DCIM/DJI_001/`（48GB 分区 sda13），root adb 直接拉取 ✅
+- factory mode 持续有效（engineering/secure_debug=1/uid=0）
+- 每次延时产物：`DJI_时间_编号_D_A00.MP4/.LRF` + MISC/THM 的 `.THM/.SCR`
+
+## 6. 程序化控制闭环 ✅（2026-11-14，不再需要人工按快门）
+
+| 操作 | API | 实测 |
+|---|---|---|
+| 延时启动 | `camera_start_capture`（快门语义；`start_recording` 在延时档返回 -1015）| rc=0，状态机 capture=2 → record=1/capture=1 |
+| 延时停止 | `camera_stop_shooting` | rc=0，回到 record=3/capture=0 |
+| 普通录像 | `camera_start/stop_recording`（action-control 已验证）| 延时档不适用 |
+| 格式设置 | `camera_set_lapse_param`（结构体 fmt@字节2）| 即时同步 config store |
+
+工具（`.agent-work/tmp/action5-recon/`，设备 `/data/local/tmp/` 同名）：
+`lapse_probe.py`（只读）、`lapse_set.py <fmt>`、`shoot_control.py test|start|stop`。
+自动化验证流程 = set fmt → shoot test → 查 `/mnt/media_rw/emulated/DCIM/DJI_001/`。
+
+## 7. 当前主攻：GUI 选项插入（用户定向 2026-11-14：不做 web 控制台）
+
+### 机制确认 ✅（2026-11-14）
+- DJI GUI = Weston + Embedded Wizard（EW），经 `/etc/disp0_plugins_config.json`
+  的 `gui_image_loader_create` 条目加载图像插件 `.so`
+- **action-control 的路线已全链路验证**：包装该插件获得 GUI 进程内执行 →
+  `EwGuiRegisterUserEvent` 在 `ew_gui_thread` 操作 EW 对象 → 原生设置列表末尾加
+  菜单项（P2_Option bit1=主文字 bit4=右箭头）→ 自建原生面板（按钮/中文/触摸/
+  二维码），显示验证用 DMA+DRM 图层读取工具离线核验
+- **本机 `/usr/bin/dji_gui_on_disp0` SHA-256 = `30eb933b…56db1`，与 action-control
+  验证指纹完全一致**——他们的插件代码、字段偏移、工具链对本机原样适用
+- 部署：改 `/etc/disp0_plugins_config.json` 的 plugin 指针 + 重启 gui.service；
+  回滚 = 恢复配置重启（他们的 installer 已实现 restore）
+- 历史坑：一次显示冻结（触发点未定位）→ 他们建了 gui_trial_guard + 显示核验防线，
+  沿用
+
+### 下一步（GUI 工程线）
+1. 通读 action-control `native/gui/{plugin.c,ui.c}` + `tools/build-gui-plugin.mjs`（Zig 构建）
+2. 设计 MagicTimelapse 面板：间隔/时长/格式(RAW)/开始/停止/状态
+3. 后端接已验证的 Binder API（Photo 模式 intervalometer = RAW 序列无视频）
+4. 先 probe 模式试验，后持久安装；全程用他们的显示验证工具留证
+5. 开工前按仓库规则确认是否走 $sectioned-feature-development（跨 GUI/daemon/ABI 多层）
+
+## 9. ✅ 里程碑：40MP RAW 间隔拍摄达成（2026-11-14，零系统修改）
+
+### 最终形态（已实机验收）
+- **模式**：Photo（mode_profile=5），advance 子模式，p_storage_format=2（JPEG+RAW），LARGE 4:3
+- **产物**：每帧 DNG **7296×5472=39.9MP 全幅**（80.3MB）+ JPG 副产物（2.8MB，3.5%，可事后删除）
+- **节拍**：2.0–2.5s 稳定精准；物理地板 ≈1.7s/帧；低于地板时相机**优雅自限不丢帧**（10/10、6/6、6/6 三轮全交付）
+- **调度**：绝对时钟 deadline（time.monotonic），busy 跳过不补拍
+- **工具**：`.agent-work/tmp/action5-recon/photo_tool.py`（设备 `/data/local/tmp/`）
+  - `fmt <n>` 设照片格式｜`cap` 单拍测时｜`seq <n> <interval_s>` 定时序列
+- **系统改动**：**零**（capability 实验已回滚，哈希 `b736a0e5…` 与原厂一致）
+
+### 本轮实验结论（全部实测）
+| 项 | 结果 |
+|---|---|
+| 枚举 RAW=16 | `DUSS_MSG_P_STORAGE_FMT_RAW` 存在于协议层（17 值全表：JPEG=1 RNJ=2 RAW=16 TIFF/HEIC/BRAW…）|
+| fmt 16 直设 | ❌ -1003：服务端校验拒绝 |
+| capability.json 加 RAW + 重启 | ❌ 仍拒（该文件重启不重载）|
+| config store 缓存直接改（停服编辑 current 树 camcap hex）| ❌ 仍拒——**校验编译在服务二进制里**，与能力文件无关；已全部回滚 |
+| `camcap_photo_timer_interval`（照片档）| 是自拍倒计时（与 camcap_countdown 同值域），**非间隔拍摄**；真间隔引擎只在延时模式（19 档 max255）|
+| `picture_format` 结构体 | offset8=size（03=M 04=LARGE）、offset9=aspect（00=4:3 01=16:9）|
+| 40MP RAW 写入时序 | capture→文件稳定 ≈1.9s（busy 2ms，写盘 ~1.9s）|
+
+### JPG 副产物清理（可选）
+```bash
+# 序列结束后删除延时产生的 JPG（DNG 保留）——按本次新增文件名匹配，不误删
+adb shell 'cd /mnt/media_rw/emulated/DCIM/DJI_001 && ls -t | head -N ...'  # 或在 photo_tool.py seq 里加 --no-jpg
+```
+（photo_tool.py 可直接扩展 delete_jpg 选项）
+
+### 相机当前状态
+Photo 模式、JPEG+RAW、LARGE 4:3；测试产物 ~30 组文件在 DCIM（约 1.7GB，可在相册删除）；
+工具脚本在 /data/local/tmp/（photo_tool/lapse_set/shoot_control/rec_control/lapse_probe）。
+
+## 10. ✅ 里程碑：原生 GUI 面板交付（2026-11-14 晚）
+
+### 功能（全部自动化实测通过）
+相机屏原生「设置」列表末尾出现 **「间隔拍摄」** 入口 → 打开面板：
+- **间隔 −/+ 阶梯**：2/3/5/10/15/30/60/120/300/600 秒，拍摄中可调（下一帧生效）
+- **拍摄开关**：开→daemon 自动切照片模式+JPEG&RAW+LARGE 4:3 并按间隔拍 40MP RAW；关→停止
+- **状态行**：拍摄中·已拍 N 张 / 已停止 / 就绪（500ms 刷新）
+- **返回**；面板挂 liveview 层，**跨模式转场自动重建驻留**（拍摄期间一直在屏）
+
+### 架构（全部已部署）
+```
+/data/magiclapse/libmagiclapse_gui.so   GUI 插件（包装 gui_image_loader；指纹闸 30eb933b）
+/data/magiclapse/magiclapse.py          daemon（systemd: magiclapse.service，开机自启）
+/etc/disp0_plugins_config.json          plugin 指向我们的 .so（备份: /data/local/tmp/*.bak）
+/run/magiclapse/{cmd,status.json}       GUI↔daemon 文件协议
+/run/magiclapse-gui/{status.json,command,tree.txt}  插件状态+自动化验证通道
+```
+源码+构建：`gui/`（zig cc 交叉编译，`gui/build.sh`；历史位置 .agent-work/tmp/action5-recon/gui-src/）
+截图证据：`evidence/panel-screenshot.png`（历史位置 .agent-work/tmp/action5-recon/）
+
+### 验证记录（自动化 tap + DMA 抓屏，未用真手指）
+菜单注入（32+1 项）、面板打开、开关启动（5s×3 帧节拍精准）、转场驻留、
+**拍摄中调间隔 5→10 即时生效**、停止（frames=4）、返回关闭（closes=1）。
+踩坑记录：AOD 息屏会污染抓屏（setprop persist.dji.gst_frwk.debug 0x40000 禁待机）；
+面板初版挂设置页被模式切换连坐 → 改挂 liveview + 存活性检测自动重建。
+
+### 待办 / 已知边界
+- [x] **用户真手指验收：通过（2026-11-14 15:45，「确实有效了」）**
+- [ ] 截图坐标系与场景坐标系存在旋转变换，像素级布局微调待用户反馈
+- OTA 升级：GUI 二进制指纹变化 → 插件自禁用（安全回退原厂图像插件）；升级后需重适配
+- daemon 删除 JPG 副产物选项（可选，3.5% 开销）
+
+## 11. 参数面板（右侧参数按钮）选项插入 —— 原型达成（2026-11-14 深夜）
+
+用户需求：把「间隔拍摄」放进主页面右侧参数按钮打开的参数面板
+（照片/延时模式条目：曝光、白平衡、格式；视频：曝光、白平衡、色彩、影调、增稳场景、图像调节），
+第一步先插入一个**无实际效果**的小选项验证可行性。
+
+### 面板结构（全部逆向实测，GUI 二进制 30eb933b…）
+```
+OsmoApp → MenuLayer → ImageSetting::ImageSettingPage      ← 懒创建（首次打开才实例化）
+                        ImageSetting::ImageSettingPannel   ← 面板本体（0x2400+ 大对象）
+                          Menu::RoundRectangleComponent    ← 滑入背景板 (336,0,1119,400)
+                          ImageSetting::DynamicTextBtn × N ← 条目按钮 160×108 两列网格
+                            RoundRect + AdvancedText(标题) + AdvancedText(当前值)
+                          ImageSetting::ProSwitchButton    ← 右上 Pro 开关
+```
+- 条目数随模式：照片 3 / 延时 3（2×2 网格取前 3，**右下空位**）、视频 6（满格 2×3）
+- 按钮 = CoreOutline 自动排列；`refreshBtns`（每次 ShowThisPage 必调）先 Remove 其内部
+  指针数组（Pannel+0x1f0，计数 +0x2468，上限 16）里的按钮再由 traveImageSet/traveAudioSet 重建
+- `HideThisPage` 仅 SetEnabled/Visible(0)；但面板真正关闭是整页从树移除（懒创建对称销毁）
+- 触摸：页面级 SimpleTouchHandler **retarget** 机制——接管全部触摸，点击转给页面认识的
+  按钮数组，不认识的点击蒸发（外部视图收不到）；滑动 = 关面板手势
+- `DynamicTextBtn_OnSetChoiceOption` → 写 +0x170（当前值索引）
+
+### 插入方案（已部署，自动验证通过）
+- 仿制条目（Core::Group + 双 Rectangle 边框/底 + 两行 Text）挂 **Pannel 内部**，占右下空位
+  (532,228,692,336)——挂内部的好处：面板显隐/销毁全跟随，refreshBtns 不清外部子节点
+- 显示条件：Pannel 可见 && 真按钮数 0<n≤4（照片/延时显示；视频 6 满格自动隐藏，防重叠）
+- **双布局适配**：UI 随相机姿态横竖切换——横屏 712×400 两列网格（槽位 532,228,692,336）、
+  竖屏 400×712 单列（槽位 108,500,380,616），按 Pannel bounds 长宽比自动选择；
+  refreshLayout 重排/对象池复用地址 → 每 tick 校正 bounds + 子链存活检查自动重挂
+- **子对象必须用相对坐标**（EW 子视图坐标相对父视图原点）——初版写成场景绝对坐标导致
+  背景文字全部画出界被裁剪，按钮空壳不可见（树转储只打印 group 节点，已扩展为全子对象）
+- **开关切换能力**（2026-11-14 深夜追加）：按钮内嵌 CoreSimpleTouchHandler（四角=按钮
+  四边），把事件槽**直写进 handler 对象 +0xc0 偏移**（`HandleEvent` 经 `EwSignal` 调
+  handler+0x70/+0xa0/+0xc0 三个槽字段——EW 编译期绑定的属性，运行时可写）。点击 →
+  slot → param_btn 值文字「关/开」切换+颜色变化。绕过了页面 retarget 只认自家按钮的
+  限制。**实测 3 连 tap = pclicks 3，单次触发精确**（+0xa0 是 press、+0xc0 是
+  release/主事件，两个都写会双计）
+- 验证矩阵（树转储）：照片 3+1 ✓ / 视频 6 隐藏 ✓ / 回照片恢复 ✓ / 面板开合跟随 ✓ /
+  用户视觉验收通过（2026-11-14 深夜「已确认按钮出现」）
+
+### 本轮试错（重要负面结果，防止重走）
+1. **ListItem 热区在 MenuLayer/Pannel 上下文不触发**（settings 列表同款机制在参数面板
+   失效）——页面 retarget 只认自己管理的按钮；挂 MsgLayer/加 blocker 都无效
+2. **真 DynamicTextBtn 插入**（EwNewObjectIndirect new + 填 AdvancedText 文字）：插入成功
+   但触发页面重排 → **面板立即自动关闭**，不可用
+3. **evdev 注入**：/dev/input/event6/8（fts 触摸屏，Protocol A：X/Y+TOUCH_MAJOR，无
+   SLOT/TRACKING_ID）；事件结构 `<qqHHI` 紧凑 24 字节（`qqHiI` 对齐 28 字节会被静默丢弃）。
+   注入广播成功但唤不醒 AOD（AOD 退出或需真实输入源）
+4. **AOD/息屏污染**：相机 standby → GUI 进 AOD → 合成触摸全被吃 + DMA 抓屏全黑。
+   插件新命令 `noaod`（SetVisible(AodPage,0)）可临时藏 AOD 层，但息屏背光仍黑，
+   视觉验证需真手指唤醒
+
+### 新增插件命令（/run/magiclapse-gui/command）
+`showparam` / `hideparam`（面板 ShowThisPage/HideThisPage，需页面已懒创建）、
+`noaod` / `resumeaod`（藏/恢复 AOD 层）、status.json 新字段 `param`/`pclicks`
+
+**📖 复现指南：[ACTION5_REPRODUCTION.md](./ACTION5_REPRODUCTION.md)**（全过程+命令+方法+踩坑，
+从解锁到 GUI 面板的独立复现文档）
+
+### 回滚（恢复原厂 UI，一条命令级）
+```
+cp /data/local/tmp/disp0_plugins_config.json.bak /etc/disp0_plugins_config.json
+systemctl restart gui.service && systemctl disable --now magiclapse.service
+```
+
+## 5. 经验与坑
+
+- 相机默认自动关机会杀 ADB——已设「从不」（2026-11-14）
+- `nm -D` 看导出：客户端库 getter 命名 `camera_get_*`，无 `camera_set_*` 格式类
+- map2code 的 strcmp 链顺序 ≠ 枚举数值顺序，必须回读 rodata 字符串地址严格对应

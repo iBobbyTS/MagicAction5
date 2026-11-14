@@ -1,0 +1,231 @@
+#!/usr/bin/python3
+"""MagicLapse daemon — 40MP RAW 间隔拍摄引擎（Binder 直调，systemd 常驻）。
+
+协议（/run/magiclapse/）:
+  cmd          ← GUI 写（原子改名）: "start <秒>" / "stop" / "interval <秒>"
+  status.json  → {"running":.., "frames":.., "interval":.., "state":"..."}
+配置持久化: /data/magiclapse/config.json {"interval": 秒}
+日志: /data/magiclapse/magiclapse.log
+"""
+import ctypes as C
+import hashlib
+import json
+import os
+import time
+
+LIB = "/usr/lib/libdcam_camera_service_client.so"
+LIB_SHA = "98731a8252ee1d1e557af05e3369d33192b9c25142e97513c774f47c16bf27fa"
+RUN = "/run/magiclapse"
+CFG_DIR = "/data/magiclapse"
+PHOTO_MODE = 5
+FMT_JPEG_RAW = 2
+
+
+class P(C.Structure):
+    _fields_ = [("user_data", C.c_void_p), ("on_disconnect", C.c_void_p)]
+
+
+def log(msg):
+    try:
+        with open(CFG_DIR + "/magiclapse.log", "a") as f:
+            f.write(time.strftime("[%H:%M:%S] ") + msg + "\n")
+    except OSError:
+        pass
+
+
+class Camera:
+    def __init__(self):
+        self.lib = None
+        self.manager = None
+        self.device = None
+
+    def connect(self):
+        if self.device:
+            return True
+        if hashlib.sha256(open(LIB, "rb").read()).hexdigest() != LIB_SHA:
+            log("lib hash mismatch"); return False
+        lib = C.CDLL(LIB, mode=os.RTLD_NOW | os.RTLD_LOCAL)
+        for n, a in {
+            "camera_manager_create": [C.POINTER(P), C.POINTER(C.c_void_p)],
+            "camera_manager_destroy": [C.c_void_p],
+            "camera_manager_get_camera_amount": [C.c_void_p, C.POINTER(C.c_int)],
+            "camera_manager_connect_camera": [C.c_void_p, C.c_int, C.POINTER(C.c_void_p)],
+            "camera_get_mode_profile": [C.c_void_p, C.POINTER(C.c_int)],
+            "camera_set_mode_profile": [C.c_void_p, C.c_int],
+            "camera_get_picture_storage_format": [C.c_void_p, C.POINTER(C.c_int)],
+            "camera_set_picture_storage_format": [C.c_void_p, C.POINTER(C.c_int)],
+            "camera_get_picture_format": [C.c_void_p, C.POINTER(C.c_ubyte)],
+            "camera_set_picture_format": [C.c_void_p, C.POINTER(C.c_ubyte)],
+            "camera_get_capture_state": [C.c_void_p, C.POINTER(C.c_int)],
+            "camera_start_capture": [C.c_void_p],
+        }.items():
+            f = getattr(lib, n); f.argtypes = a; f.restype = C.c_int
+        p = P(); m = C.c_void_p(); d = C.c_void_p()
+        if lib.camera_manager_create(C.byref(p), C.byref(m)) != 0 or not m.value:
+            return False
+        amt = C.c_int(-1)
+        if lib.camera_manager_get_camera_amount(m, C.byref(amt)) != 0 or amt.value != 1:
+            lib.camera_manager_destroy(m); return False
+        if lib.camera_manager_connect_camera(m, 0, C.byref(d)) != 0 or not d.value:
+            lib.camera_manager_destroy(m); return False
+        self.lib, self.manager, self.device = lib, m, d
+        return True
+
+    def close(self):
+        if self.manager:
+            try: self.lib.camera_manager_destroy(self.manager)
+            except Exception: pass
+        self.manager = self.device = None
+
+    def _profile(self):
+        v = C.c_int(-9)
+        if self.lib.camera_get_mode_profile(self.device, C.byref(v)) != 0:
+            return None
+        return v.value
+
+    def prepare(self):
+        """切照片档 + JPEG&RAW + LARGE 4:3，全部读回验证。"""
+        lib, d = self.lib, self.device
+        prof = self._profile()
+        if prof is None:
+            self.close(); return False, "读模式失败"
+        if prof != PHOTO_MODE:
+            rc = lib.camera_set_mode_profile(d, PHOTO_MODE)
+            if rc != 0:
+                return False, "切拍照模式失败 rc=%d" % rc
+            time.sleep(1.5)
+            if self._profile() != PHOTO_MODE:
+                return False, "模式未生效"
+        f = C.c_int(FMT_JPEG_RAW)
+        lib.camera_set_picture_storage_format(d, C.byref(f))
+        g = C.c_int(-9)
+        lib.camera_get_picture_storage_format(d, C.byref(g))
+        if g.value != FMT_JPEG_RAW:
+            return False, "照片格式设置失败=%s" % g.value
+        buf = (C.c_ubyte * 32)()
+        if lib.camera_get_picture_format(d, buf) == 0:
+            cur = bytearray(buf)
+            if cur[8] != 0x04 or cur[9] != 0x00:  # LARGE + 4:3
+                cur[8], cur[9] = 0x04, 0x00
+                lib.camera_set_picture_format(d, (C.c_ubyte * 32).from_buffer_copy(bytes(cur)))
+        return True, "ok"
+
+    def capture_state(self):
+        v = C.c_int(-9)
+        self.lib.camera_get_capture_state(self.device, C.byref(v))
+        return v.value
+
+    def shoot_once(self, timeout=15.0):
+        t0 = time.monotonic()
+        rc = self.lib.camera_start_capture(self.device)
+        if rc != 0:
+            return False, rc
+        busy = False
+        while time.monotonic() - t0 < timeout:
+            cs = self.capture_state()
+            if cs != 0:
+                busy = True
+            if cs == 0 and busy:
+                return True, 0
+            time.sleep(0.05)
+        return busy, -1
+
+
+def write_status(running, frames, interval, state):
+    tmp = RUN + "/status.tmp"
+    data = json.dumps({"running": int(running), "frames": frames,
+                       "interval": interval, "state": state})
+    try:
+        with open(tmp, "w") as f:
+            f.write(data)
+        os.rename(tmp, RUN + "/status.json")
+    except OSError:
+        pass
+
+
+def read_cmd():
+    try:
+        with open(RUN + "/cmd") as f:
+            raw = f.read().strip()
+        os.unlink(RUN + "/cmd")
+        return raw
+    except OSError:
+        return ""
+
+
+def main():
+    os.makedirs(RUN, exist_ok=True)
+    os.makedirs(CFG_DIR, exist_ok=True)
+    interval = 5
+    try:
+        interval = json.load(open(CFG_DIR + "/config.json")).get("interval", 5)
+    except Exception:
+        pass
+    cam = Camera()
+    running = False
+    frames = 0
+    next_deadline = 0.0
+    last_status = 0.0
+    log("daemon start, interval=%d" % interval)
+    while True:
+        now = time.monotonic()
+        cmd = read_cmd()
+        if cmd.startswith("interval "):
+            try:
+                v = int(cmd.split()[1])
+                if 1 <= v <= 3600:
+                    interval = v
+                    json.dump({"interval": interval}, open(CFG_DIR + "/config.json", "w"))
+            except ValueError:
+                pass
+        elif cmd.startswith("start"):
+            try:
+                v = int(cmd.split()[1])
+                if 1 <= v <= 3600:
+                    interval = v
+            except (ValueError, IndexError):
+                pass
+            if not running:
+                if not cam.connect():
+                    cam.close(); write_status(False, frames, interval, "camera连接失败")
+                    time.sleep(1); continue
+                ok, why = cam.prepare()
+                if not ok:
+                    log("prepare fail: %s" % why)
+                    write_status(False, frames, interval, why)
+                    continue
+                running = True; frames = 0
+                next_deadline = time.monotonic() + 0.5
+                log("start interval=%d" % interval)
+        elif cmd == "stop":
+            if running:
+                running = False
+                log("stop frames=%d" % frames)
+            cam.close()
+        if running:
+            if now >= next_deadline:
+                if not cam.connect():
+                    cam.close(); running = False
+                    write_status(False, frames, interval, "camera连接失败")
+                    continue
+                cs = cam.capture_state()
+                if cs != 0:
+                    next_deadline = now + 0.5  # 忙：半秒后重试，不补拍
+                else:
+                    ok, rc = cam.shoot_once()
+                    if ok:
+                        frames += 1
+                        next_deadline += interval
+                        if next_deadline < time.monotonic():
+                            next_deadline = time.monotonic() + interval
+                    else:
+                        log("shoot fail rc=%s state=%s" % (rc, cam.capture_state()))
+                        next_deadline = time.monotonic() + 2.0
+        if time.monotonic() - last_status >= 1.0:
+            write_status(running, frames, interval,
+                         "拍摄中" if running else ("已停止" if frames else "就绪"))
+            last_status = time.monotonic()
+        time.sleep(0.1 if running else 0.25)
+
+
+main()
