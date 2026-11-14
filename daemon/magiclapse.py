@@ -11,6 +11,9 @@ import ctypes as C
 import hashlib
 import json
 import os
+import select
+import struct
+import threading
 import time
 
 LIB = "/usr/lib/libdcam_camera_service_client.so"
@@ -131,10 +134,11 @@ class Camera:
         return busy, -1
 
 
-def write_status(running, frames, interval, state):
+def write_status(running, frames, interval, state, enabled):
     tmp = RUN + "/status.tmp"
     data = json.dumps({"running": int(running), "frames": frames,
-                       "interval": interval, "state": state})
+                       "interval": interval, "enabled": int(enabled),
+                       "state": state})
     try:
         with open(tmp, "w") as f:
             f.write(data)
@@ -153,20 +157,69 @@ def read_cmd():
         return ""
 
 
+def key_monitor(state):
+    """常驻按键监听：录制键(event0 KEY_RECORD=0x163)启停间隔拍摄。
+    enabled=1 时接管（按下沿）；enabled=0 完全忽略（原生行为不受影响）。
+    通过 /run/magiclapse/cmd 自发自收，与 GUI 命令同路。"""
+    ev_fmt = struct.Struct("<qqHHI")
+    fds = {}
+    for i in range(10):
+        p = "/dev/input/event%d" % i
+        try:
+            fds[os.open(p, os.O_RDONLY | os.O_NONBLOCK)] = p
+        except OSError:
+            pass
+    log("key monitor on %d devices" % len(fds))
+    last_press = 0.0
+    while True:
+        try:
+            rl, _, _ = select.select(list(fds), [], [], 1.0)
+            now = time.time()
+            for fd in rl:
+                data = os.read(fd, ev_fmt.size * 16)
+                for off in range(0, len(data), ev_fmt.size):
+                    _, _, ty, code, val = ev_fmt.unpack_from(data, off)
+                    if ty != 1 or val != 1:   # EV_KEY 且按下
+                        continue
+                    with open(CFG_DIR + "/keys.log", "a") as f:
+                        f.write("%.3f %s code=%#x\n" % (now, fds[fd], code))
+                    if code == 0x163 and fds[fd].endswith("event0") \
+                       and state["enabled"] and now - last_press > 1.0:
+                        last_press = now
+                        cmd = "stop" if state["running"] else "startdelay"
+                        tmp = RUN + "/cmd.tmp"
+                        with open(tmp, "w") as f:
+                            f.write(cmd)
+                        os.rename(tmp, RUN + "/cmd")
+                        log("KEY_RECORD -> %s" % cmd)
+        except Exception as e:
+            log("key monitor err: %s" % e)
+            time.sleep(1)
+
+
 def main():
     os.makedirs(RUN, exist_ok=True)
     os.makedirs(CFG_DIR, exist_ok=True)
-    interval = 5
+    cfg = {"interval": 5, "enabled": 0}
     try:
-        interval = json.load(open(CFG_DIR + "/config.json")).get("interval", 5)
+        cfg.update(json.load(open(CFG_DIR + "/config.json")))
     except Exception:
         pass
+    interval = cfg["interval"]
+    enabled = bool(cfg["enabled"])   # 配置开关：原生快门接管间隔拍摄
     cam = Camera()
     running = False
     frames = 0
     next_deadline = 0.0
     last_status = 0.0
-    log("daemon start, interval=%d" % interval)
+
+    def save_cfg():
+        cfg["interval"], cfg["enabled"] = interval, int(enabled)
+        json.dump(cfg, open(CFG_DIR + "/config.json", "w"))
+
+    log("daemon start, interval=%d enabled=%d" % (interval, enabled))
+    state = {"enabled": enabled, "running": False}
+    threading.Thread(target=key_monitor, args=(state,), daemon=True).start()
     while True:
         now = time.monotonic()
         cmd = read_cmd()
@@ -175,9 +228,31 @@ def main():
                 v = int(cmd.split()[1])
                 if 1 <= v <= 3600:
                     interval = v
-                    json.dump({"interval": interval}, open(CFG_DIR + "/config.json", "w"))
+                    save_cfg()
             except ValueError:
                 pass
+        elif cmd.startswith("enable"):
+            try:
+                enabled = int(cmd.split()[1]) != 0
+            except (ValueError, IndexError):
+                enabled = not enabled
+            state["enabled"] = enabled
+            save_cfg()
+            log("enable=%d" % enabled)
+        elif cmd == "startdelay":
+            # 录制键触发：原生已拍下第一张（旁路不拦），间隔拍摄从下一节拍开始
+            if not running:
+                if not cam.connect():
+                    cam.close(); write_status(False, frames, interval, "camera连接失败", enabled)
+                    time.sleep(1); continue
+                ok, why = cam.prepare()
+                if not ok:
+                    log("prepare fail: %s" % why)
+                    write_status(False, frames, interval, why, enabled)
+                    continue
+                running = True; frames = 1; state["running"] = True
+                next_deadline = time.monotonic() + interval
+                log("startdelay interval=%d (first shot by native)" % interval)
         elif cmd.startswith("start"):
             try:
                 v = int(cmd.split()[1])
@@ -187,26 +262,26 @@ def main():
                 pass
             if not running:
                 if not cam.connect():
-                    cam.close(); write_status(False, frames, interval, "camera连接失败")
+                    cam.close(); write_status(False, frames, interval, "camera连接失败", enabled)
                     time.sleep(1); continue
                 ok, why = cam.prepare()
                 if not ok:
                     log("prepare fail: %s" % why)
-                    write_status(False, frames, interval, why)
+                    write_status(False, frames, interval, why, enabled)
                     continue
-                running = True; frames = 0
+                running = True; frames = 0; state["running"] = True
                 next_deadline = time.monotonic() + 0.5
                 log("start interval=%d" % interval)
         elif cmd == "stop":
             if running:
-                running = False
+                running = False; state["running"] = False
                 log("stop frames=%d" % frames)
             cam.close()
         if running:
             if now >= next_deadline:
                 if not cam.connect():
-                    cam.close(); running = False
-                    write_status(False, frames, interval, "camera连接失败")
+                    cam.close(); running = False; state["running"] = False
+                    write_status(False, frames, interval, "camera连接失败", enabled)
                     continue
                 cs = cam.capture_state()
                 if cs != 0:
@@ -223,7 +298,8 @@ def main():
                         next_deadline = time.monotonic() + 2.0
         if time.monotonic() - last_status >= 1.0:
             write_status(running, frames, interval,
-                         "拍摄中" if running else ("已停止" if frames else "就绪"))
+                         "拍摄中" if running else ("已停止" if frames else "就绪"),
+                         enabled)
             last_status = time.monotonic()
         time.sleep(0.1 if running else 0.25)
 

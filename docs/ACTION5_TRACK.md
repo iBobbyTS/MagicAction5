@@ -275,6 +275,38 @@ OsmoApp → MenuLayer → ImageSetting::ImageSettingPage      ← 懒创建（�
 - 踩坑：相机系统时钟比真实慢约 70 分钟（文件名时间戳=相机钟），核对照片按
   mtime/序号，别按文件名时间
 
+## 12. 配置语义 + 原生录制键接管（2026-11-14 深夜三期，用户验收通过）
+
+需求：参数面板开关改为**配置**（非工作状态），启停由**机身录制键**操作。
+
+### 架构（已部署）
+- **配置**：`config.json` 增 `enabled`；daemon `enable <0/1>` 命令 + status.json 上报；
+  param 按钮点击只切配置（`enable_request` → worker → cmd），三态显示：
+  拍摄中(绿) > 配置开(绿) > 关(灰)
+- **录制键接管（evdev 旁路，不拦原生）**：daemon 常驻 `key_monitor` 线程监听
+  `/dev/input/event0` **KEY_RECORD(0x163)** 按下沿；`enabled=1` 时经 `/run/magiclapse/cmd`
+  自发自收启停；`enabled=0` 完全忽略（原生行为不变）。1 秒防抖。
+- **首拍语义（`startdelay`）**：录制键触发的 start **首拍延迟一个 interval**——按键时
+  原生立刻拍的那张算第 1 张（frames=1 起），间隔拍摄从下一节拍接续。GUI 开关路径
+  仍是立即首拍。**已知并接受的副作用**：停止那次按键原生也会多拍一张（用户拍板保留）。
+
+### 关键发现（本轮最大认知修正）
+- **主取景 UI 是 WebView**（DjiWebView2:: 命名空间，DjiWebView2::Image/Frame 渲染取景
+  与按钮列），`MenuLayer` 仅在菜单类页面（参数面板/设置）出现；
+  **CameraCtrlPage 在本固件不显示** → `OnPressSnapshot` slot 置换 hook 永不触发
+  （代码保留在 gui/ui.c，若未来界面出现则自动生效）
+- 录制键 = gpio-keys `/dev/input/event0` code **0x163 (KEY_RECORD)**——由 daemon
+  keys.log 学习器实测捕获（`/data/magiclapse/keys.log` 记录全部 EV_KEY 按下沿）
+- AOD/息屏快拍：黑屏按录制键由固件直接拍照（不经过 GUI），亮屏按键走 WebView 原生
+- evdev 事件结构：紧凑 `<qqHHI` 24 字节；**evdev 注入广播成功也唤不醒 AOD**（只认真
+  实输入）；busybox dmesg 无 -w
+
+### 踩坑（时序类）
+- **adb shell 的 `>` 重定向非原子**：`echo stop; echo enable 0` 连发会互相覆盖丢命令
+  （stop 丢失导致拍摄遗留 2 分钟）——多条 cmd 之间必须 sleep 或逐条确认
+- python `struct.Struct` 无 `.data` 属性（unpack_from 应直接用方法）——监听线程静默
+  空转报错，按键事件全丢；先看日志再怀疑硬件
+
 ### 回滚（恢复原厂 UI，一条命令级）
 ```
 cp /data/local/tmp/disp0_plugins_config.json.bak /etc/disp0_plugins_config.json

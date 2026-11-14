@@ -53,6 +53,7 @@ static struct {
     void *(*list_item)(void *,int32_t);
     void (*native_load)(void *,void *);
     void (*open_settings)(void *,void *);
+    void (*native_snapshot)(void *,void *);
     void *pannel_class,*dtbtn_class,*aod_class,*adv_text_class;
     void (*group_visible)(void *,int32_t);
     void (*pannel_show)(void *);
@@ -72,6 +73,44 @@ static uint32_t last_scan;
 static struct {int active;uint32_t start,duration;AcPoint from,to;} gesture;
 static size_t debug_used;
 char ml_tap_target[96];
+
+/* —— 原生快门接管：enabled 配置时快门启停间隔拍摄，否则透传原生行为 —— */
+static void *shutter_page;         /* hook 所在的 CameraCtrlPage（兼作 slot.object 校验） */
+static size_t shutter_slot_off;    /* snapshot slot 在页面对象内的偏移 */
+static AcSlot original_snapshot;
+
+static void snapshot_hook(void *self,void *sender) {
+    if(self==shutter_page && atomic_load(&ml_status.enable_cfg)
+       && !atomic_load(&ml_status.shoot_busy)) {
+        /* 接管：未拍→启动；拍着→停止（复用 worker 的 start_request 通道） */
+        int running=atomic_load(&ml_status.shoot_running);
+        atomic_store(&ml_status.start_request,running?2:1);
+        atomic_store(&ml_status.shoot_busy,1);
+        return;
+    }
+    original_snapshot.method(original_snapshot.object,sender);
+    (void)self;
+}
+
+/* 页面对象内找 {page,&OnPressSnapshot} 形态的 slot 并置换。
+   页面重建（地址变）→ 重 hook 新页；旧对象随树销毁或被 EW Init 重置，
+   snapshot_hook 的 self==shutter_page 校验挡掉一切残留调用 */
+static void hook_shutter(void *page) {
+    if(!page || shutter_page==page)return;
+    shutter_page=NULL;shutter_slot_off=0;original_snapshot=(AcSlot){0};
+    atomic_store(&ml_status.shutter_hooked,0);
+    char *p=(char *)page;
+    for(size_t off=0x40;off<0x4000;off+=8) {
+        AcSlot slot;memcpy(&slot,p+off,sizeof(slot));
+        if(slot.object==page && slot.method==ew.native_snapshot) {
+            shutter_page=page;shutter_slot_off=off;original_snapshot=slot;
+            slot.method=snapshot_hook;
+            memcpy(p+off,&slot,sizeof(slot));
+            atomic_store(&ml_status.shutter_hooked,1);
+            return;
+        }
+    }
+}
 
 static void *pointer_at(void *object,size_t offset) {
     void *value;memcpy(&value,(char *)object+offset,sizeof(value));return value;
@@ -168,6 +207,7 @@ int ml_ui_prepare(void) {
     RESOLVE(list_item,"WidgetsVerticalList_GetViewForItem");
     RESOLVE(native_load,"CameraCtrlCameraSettingPage_OnLoadItem");
     RESOLVE(open_settings,"CameraCtrlCameraCtrlPage_OnPressSetting");
+    RESOLVE(native_snapshot,"CameraCtrlCameraCtrlPage_OnPressSnapshot");
     RESOLVE(pannel_class,"__vmt_ImageSettingImageSettingPannel");
     RESOLVE(dtbtn_class,"__vmt_ImageSettingDynamicTextBtn");
     RESOLVE(aod_class,"__vmt_LiveviewAodPage");
@@ -209,7 +249,25 @@ static void *make_text(void *parent,AcRect rect,const char *text,uint32_t color)
    照片/延时模式 3 个真按钮（2×2 网格），右下空位 (532,228,692,336) 插入仿制条目；
    视频模式 6 个满格时隐藏。 */
 static void *param_pannel,*param_btn,*param_value_text;
-static int param_shown=-1;   /* 参数按钮当前显示的 running 态（-1 未知） */
+static int param_shown=-1;   /* 参数按钮当前显示态（-1 未知；2=拍摄中 1=配置开 0=关） */
+
+/* 显示优先级：拍摄中 > 配置开 > 关 */
+static int param_display_state(void) {
+    if(atomic_load(&ml_status.shoot_running))return 2;
+    return atomic_load(&ml_status.enable_cfg)?1:0;
+}
+static void param_show_state(int state) {
+    if(!param_value_text)return;
+    switch(state) {
+        case 2: ew.text_string(param_value_text,string("拍摄中"));
+                ew.text_color(param_value_text,0xff43d17a);break;
+        case 1: ew.text_string(param_value_text,string("开"));
+                ew.text_color(param_value_text,0xff43d17a);break;
+        default:ew.text_string(param_value_text,string("关"));
+                ew.text_color(param_value_text,0xff9a9a9a);break;
+    }
+    param_shown=state;
+}
 
 static int count_class_children(void *group,void *type) {
     int n=0;void *child=NULL;
@@ -221,14 +279,13 @@ static void param_slot(void *self,void *sender) {
     (void)sender;
     if(self!=param_btn)return;
     atomic_fetch_add(&ml_status.param_clicks,1);
-    /* 真实启停：daemon 为状态权威，本 slot 只发请求并乐观显示「…中」；
-       worker 轮询 daemon status 后由 tick 刷新为真实态 */
-    if(atomic_load(&ml_status.shoot_busy))return;
-    int on=atomic_load(&ml_status.shoot_running);
-    atomic_store(&ml_status.start_request,on?2:1);
-    if(param_value_text) {
-        ew.text_string(param_value_text,string(on?"停止中":"启动中"));
-        ew.text_color(param_value_text,0xffe0a53a);
+    /* 配置语义：点击切换 enabled（不直接启停）；拍摄由原生快门操作 */
+    int en=atomic_load(&ml_status.enable_cfg);
+    atomic_store(&ml_status.enable_request,en?0:1);
+    if(param_value_text && !atomic_load(&ml_status.shoot_running)) {
+        ew.text_string(param_value_text,string(en?"关":"开"));
+        ew.text_color(param_value_text,en?0xff9a9a9a:0xff43d17a);
+        param_shown=param_display_state();
     }
 }
 /* 槽位随页面布局：横屏(712×400) 右下格；竖屏(400×712) 第 4 行。
@@ -258,11 +315,10 @@ static void make_param_button(void *pannel) {
     ew.bounds(fill,(AcRect){3,3,w-3,h-3});
     ew.rectangle_color(fill,0xff232327);
     ew.add(param_btn,fill,0);
-    /* 初值 = daemon 真实状态（面板重开/gui 重启后自动恢复正确显示） */
-    int running=atomic_load(&ml_status.shoot_running);
-    param_value_text=make_text(param_btn,(AcRect){16,58,w-16,h-8},
-                               running?"开":"关",running?0xff43d17a:0xff9a9a9a);
-    param_shown=running;
+    /* 初值 = daemon 状态（配置态优先级低于拍摄态；重开/gui 重启自动恢复） */
+    param_value_text=make_text(param_btn,(AcRect){16,58,w-16,h-8},"…",0xff9a9a9a);
+    param_shown=param_display_state();
+    param_show_state(param_shown);
     make_text(param_btn,(AcRect){16,10,w-16,54},"间隔拍摄",0xffffffff);
     /* 点击：内嵌 SimpleTouchHandler + 直写事件槽（HandleEvent 经 EwSignal 调
        handler+0xa0 / +0xc0 的 slot——EW 工程编译期绑定的属性，运行时可写） */
@@ -544,6 +600,7 @@ static void detach_menu(void) {
 
 static void inspect_menu(void *page,void *control) {
     atomic_store(&ml_status.control_found,control!=NULL);
+    hook_shutter(control);   /* 快门接管：主控制页出现即 hook（配置开关在 daemon） */
     if(page!=settings)detach_menu();
     if(!page)return;
     int count=int_at(page,SETTINGS_NATIVE_COUNT);
@@ -683,13 +740,11 @@ void ml_ui_tick(void *context,int32_t *changed) {
             if(changed)*changed=1;
         }
     } else if(!panel) shown_running=-1;
-    /* 参数面板小按钮：daemon running 态变化时刷新（busy 期间保留「…中」） */
-    if(param_value_text && !atomic_load(&ml_status.shoot_busy)) {
-        int running=atomic_load(&ml_status.shoot_running);
-        if(running!=param_shown) {
-            ew.text_string(param_value_text,string(running?"开":"关"));
-            ew.text_color(param_value_text,running?0xff43d17a:0xff9a9a9a);
-            param_shown=running;
+    /* 参数面板小按钮：跟随 daemon（拍摄中/配置开/关）三态刷新 */
+    if(param_value_text) {
+        int state=param_display_state();
+        if(state!=param_shown) {
+            param_show_state(state);
             if(changed)*changed=1;
         }
     }

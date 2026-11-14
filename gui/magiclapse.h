@@ -46,6 +46,10 @@ typedef struct {
     /* 参数面板（ImageSettingPannel）里的试验选项 */
     _Atomic int param_visible;    /* 假按钮当前显示（照片/延时模式且面板按钮≤4） */
     _Atomic int param_clicks;     /* 假按钮点击计数 */
+    /* 快门接管（配置语义：enabled 时原生快门启停间隔拍摄） */
+    _Atomic int enable_cfg;       /* daemon 上报的配置开关 */
+    _Atomic int enable_request;   /* GUI 线程置位 1/0，worker 写 cmd 后清零 */
+    _Atomic int shutter_hooked;   /* 快门 slot 已置换 */
 } MlStatus;
 
 extern MlStatus ml_status;

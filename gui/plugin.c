@@ -107,7 +107,7 @@ static void *report_worker(void *unused) {
             "\"panel\":%d,\"menu\":%d,\"clicks\":%d,\"entries\":%d,\"closes\":%d,\"menu_loads\":%d,"
             "\"native_items\":%d,\"w\":%d,\"h\":%d,\"control\":%d,\"touch_hits\":%d,\"cmd_result\":%d,"
             "\"error\":%d,\"running\":%d,\"frames\":%d,\"interval\":%d,\"interval_idx\":%d,"
-            "\"param\":%d,\"pclicks\":%d}\n",
+            "\"param\":%d,\"pclicks\":%d,\"shutter\":%d,\"enabled\":%d}\n",
             (long)getpid(),atomic_load(&attached),atomic_load(&ml_status.callback_ticks),
             atomic_load(&ml_status.ew_update_cycle),atomic_load(&ml_status.callback_tid),
             atomic_load(&ml_status.root_ready),atomic_load(&ml_status.panel_visible),
@@ -119,7 +119,8 @@ static void *report_worker(void *unused) {
             atomic_load(&ml_status.command_result),atomic_load(&ml_status.error),
             atomic_load(&ml_status.shoot_running),atomic_load(&ml_status.shoot_frames),
             atomic_load(&ml_status.shoot_interval),atomic_load(&ml_status.interval_idx),
-            atomic_load(&ml_status.param_visible),atomic_load(&ml_status.param_clicks));
+            atomic_load(&ml_status.param_visible),atomic_load(&ml_status.param_clicks),
+            atomic_load(&ml_status.shutter_hooked),atomic_load(&ml_status.enable_cfg));
         if(n>0 && (n!=last_len || memcmp(buffer,last_status,(size_t)n))) {
             if(write_file_atomic(target,buffer,n)==0){memcpy(last_status,buffer,(size_t)n);last_len=n;}
         }
@@ -162,24 +163,28 @@ static void *report_worker(void *unused) {
                 unlink(control);
             }
         }
-        /* 4) 面板请求 → daemon 命令（启停/间隔） */
+        /* 4) 面板/参数按钮请求 → daemon 命令（启停/间隔/配置开关） */
         int ival=atomic_exchange(&ml_status.interval_request,0);
         if(ival>0){char c[32];int l=snprintf(c,sizeof(c),"interval %d\n",ival);send_daemon(c);(void)l;}
+        int en=atomic_exchange(&ml_status.enable_request,-1);
+        if(en>=0){char c[32];int l=snprintf(c,sizeof(c),"enable %d\n",en);send_daemon(c);(void)l;}
         int req=atomic_exchange(&ml_status.start_request,0);
         if(req==1 || req==2) {
             atomic_store(&ml_status.shoot_busy,1);
             if(req==1)send_daemon("start\n");   /* 无参：daemon 用其持久化 interval */
             else send_daemon("stop\n");
         }
-        /* 5) 轮询 daemon 状态 */
+        /* 5) 轮询 daemon 状态（running/frames/interval/enabled） */
         char dbuf[256];
         if(read_small(ML_DAEMON_DIR "/status.json",dbuf,sizeof(dbuf))>0) {
-            int running=0,frames=0,interval=0;
+            int running=0,frames=0,interval=0,enabled=0;
             if(!parse_status(dbuf,"running",&running) && !parse_status(dbuf,"frames",&frames)
                && !parse_status(dbuf,"interval",&interval)) {
                 atomic_store(&ml_status.shoot_running,running?1:0);
                 atomic_store(&ml_status.shoot_frames,frames);
                 atomic_store(&ml_status.shoot_interval,interval);
+                if(parse_status(dbuf,"enabled",&enabled)==0)
+                    atomic_store(&ml_status.enable_cfg,enabled?1:0);
                 if(!req)atomic_store(&ml_status.shoot_busy,0);
             }
         } else if(!req) atomic_store(&ml_status.shoot_busy,0);
