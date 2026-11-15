@@ -443,9 +443,27 @@ static int view_in_group(void *group,void *view) {
     while((c=ew.next_view(group,c,0)))if(c==view)return 1;
     return 0;
 }
+
+/* 档位按需查询握手（空闲零 dcam 的关机回归修复）：
+   daemon 不再常连轮询档位，面板打开瞬间由 UI 发 "profile" 指令，
+   daemon 短连接实读一次即断；UI 只在实读时间戳新于请求时刻时采纳，
+   面板关闭即复位 —— 换档后陈旧档位绝不会让选项在他档面板闪现。 */
+static int profile_state;      /* 0=待发起 1=已发待回 2=本次面板会话已有结论 */
+static long profile_req_us;    /* 发起请求时的本地 monotonic 微秒 */
+static uint32_t profile_ask_ms;/* 发起时刻（ew ticks，仅超时重发用） */
+static long mono_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC,&ts);
+    return (long)ts.tv_sec*1000000+ts.tv_nsec/1000;
+}
 static void inspect_param(void) {
     void *pannel=find(ew.pannel_class);
-    if(!pannel) {param_pannel=NULL;drop_param_button();return;}
+    if(!pannel) {
+        param_pannel=NULL;drop_param_button();
+        profile_state=0;
+        if(atomic_load(&ml_status.photo_mode))atomic_store(&ml_status.photo_mode,0);
+        return;
+    }
     if(pannel!=param_pannel) {param_pannel=pannel;drop_param_button();}
     /* EW autoobject 池可能复用同地址：地址相同也要验证按钮仍在本 Pannel
        子链上（面板关闭=整页从树移除，按钮成孤儿后新页可能落在原地址） */
@@ -453,9 +471,26 @@ static void inspect_param(void) {
     /* Pannel flags bit0 = 可见；显隐跟随（挂 Pannel 内部本可继承显隐，
        但整页移除时按钮随页消失，此处统一管理显示条件） */
     int pvisible=(int_at(pannel,0x40)&1)!=0;
+    /* 档位握手：面板可见才查询；采纳条件 = 实读数据新于请求时刻 */
+    if(pvisible) {
+        if(profile_state==1) {
+            if(atomic_load(&ml_status.profile_at_us)>profile_req_us) {
+                profile_state=2;
+                atomic_store(&ml_status.photo_mode,
+                    atomic_load(&ml_status.daemon_profile)==5);
+            } else if(ew.ticks()-profile_ask_ms>1500) {   /* daemon 忙/未起：重发 */
+                profile_req_us=mono_us();profile_ask_ms=ew.ticks();
+                atomic_store(&ml_status.profile_request,1);
+            }
+        } else if(profile_state==0) {
+            profile_state=1;
+            profile_req_us=mono_us();profile_ask_ms=ew.ticks();
+            atomic_store(&ml_status.profile_request,1);
+        }
+    }
     int n=count_class_children(pannel,ew.dtbtn_class);
-    /* 仅普通拍照档（daemon 报 topmode==5）：照片/延时面板条目相同（曝光/白平衡/格式），
-       结构无法区分，档位由 daemon 经 status.json 下发；视频 6 满格亦隐藏防重叠 */
+    /* 仅普通拍照档（上面握手采纳的 photo_mode）：照片/延时面板条目相同（曝光/白平衡/格式），
+       结构无法区分（EW 树无档位签名，档位差异都在 WebView 层）；视频 6 满格亦隐藏防重叠 */
     int want=pvisible && n>0 && n<=4 && atomic_load(&ml_status.photo_mode);
     if(want && !param_btn) {
         make_param_button(pannel);

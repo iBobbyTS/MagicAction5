@@ -110,6 +110,10 @@ static void *report_worker(void *unused) {
     static char last_status[768];int last_len=-1;
     int status_fail=0;
     mkdir(ML_DAEMON_DIR,0777);
+    /* 自启兜底：/etc 是 automount overlay，开机 systemd 扫描 unit 时只看到
+       只读底层（无 magiclapse），wants 自启永不生效；GUI 起来时 overlay 已挂载，
+       此处幂等 start 一次保证 daemon 常驻（已 active 则为空操作） */
+    if(system("systemctl start magiclapse.service >/dev/null 2>&1")){}
     for(;;) {
         /* 1) GUI 侧状态报告（试跑/验证工具读） */
         char buffer[768];
@@ -180,6 +184,8 @@ static void *report_worker(void *unused) {
         if(ival>0){char c[32];int l=snprintf(c,sizeof(c),"interval %d\n",ival);send_daemon(c);(void)l;}
         int en=atomic_exchange(&ml_status.enable_request,-1);
         if(en>=0){char c[32];int l=snprintf(c,sizeof(c),"enable %d\n",en);send_daemon(c);(void)l;}
+        if(atomic_exchange(&ml_status.profile_request,0))
+            send_daemon("profile\n");   /* 面板打开：daemon 一次性短连接实读档位 */
         int req=atomic_exchange(&ml_status.start_request,0);
         if(req==1 || req==2) {
             atomic_store(&ml_status.shoot_busy,1);
@@ -200,12 +206,13 @@ static void *report_worker(void *unused) {
                 atomic_store(&ml_status.shoot_interval,interval);
                 if(parse_status(dbuf,"enabled",&enabled)==0)
                     atomic_store(&ml_status.enable_cfg,enabled?1:0);
-                /* 档位门控：仅普通拍照档（profile==5）显示参数面板选项 */
+                /* 档位：只存实读值+时间戳，采纳与否由 UI 按 profile_at 判定 */
                 int profile=-1;
                 if(parse_status(dbuf,"profile",&profile)==0)
-                    atomic_store(&ml_status.photo_mode,profile==5);
-                else
-                    atomic_store(&ml_status.photo_mode,0);
+                    atomic_store(&ml_status.daemon_profile,profile);
+                long pat_us=0;
+                if(parse_status_float_us(dbuf,"profile_at",&pat_us)==0)
+                    atomic_store(&ml_status.profile_at_us,pat_us);
                 long next_us=0;
                 if(parse_status_float_us(dbuf,"next_in",&next_us)==0 && next_us>0) {
                     /* daemon 相对秒 → 本地时钟绝对时刻（两进程 monotonic 基准差 ~休眠累计） */
@@ -221,7 +228,6 @@ static void *report_worker(void *unused) {
             if(++status_fail>6) {   /* 6×500ms 无 status → daemon 不在了，状态归零 */
                 atomic_store(&ml_status.shoot_running,0);
                 atomic_store(&ml_status.shoot_next_us,0);
-                atomic_store(&ml_status.photo_mode,0);
             }
             if(!req)atomic_store(&ml_status.shoot_busy,0);
         }

@@ -353,7 +353,7 @@ systemctl restart gui.service && systemctl disable --now magiclapse.service
 见 capability.json `DUSS_MSG_MODE_PROFILE_*` 枚举；照片/延时/视频/慢动作各是不同值，
 本轮实测轨迹 5→1→40→52→2→5 与手动切档一一对应）。
 
-### 实现（已部署）
+### 实现（已部署；§17 修订：空闲常连引发关机回归，已改为按需一次性查询）
 - **daemon**：空闲也保持 camera 连接（stop 不再 close——多客户端本就与原生共存），
   每 0.5s 轮询档位；status.json 新增 `"profile"`（5=普通拍照，-1=连接失效/未知），
   档位变化写日志（`profile A -> B`，验收对账就靠它）；连接断开静默重连（2s 节流，
@@ -427,8 +427,59 @@ ImageSettingPage 同级）：顶部 MiniStatusWin ×2、中部 SmartList ×2 叠
 
 验收：用户确认设置无该条目、参数面板两控件照常、快门启停正常（2026-11-14）。
 
+## 17. 电源关机回归与自启兜底（2026-11-14 八期，用户验收通过）
+
+症状：长按电源出现 DJI 变暗关机动画后又回到拍摄页。连带发现 daemon 开机不自启。
+
+### 定性与根因
+- uptime 连续、dmesg 无任何 PM/poweroff 记录、GUI 全程 `in system shutdown progress:
+  false`——**关机在用户态被逆转，内核从未下电**
+- 中止签名（dmesg）：按键后 `cam_sensor_stream_off` → **0.12s 后** `CAM_START_DEV
+  Success` → `CamDev1st liveview frame is ready`（伴随 `Hibernation: Sensor Start`
+  boot marker）——相机栈在关机收纳瞬间被整体重新拉起
+- 根因 = §14 引入的空闲常态 dcam 连接 + 0.5s 档位轮询：相机服务关机收纳时发现仍有
+  活跃客户端/请求，重新初始化相机栈，关机管理放弃。隔离验证：`systemctl stop
+  magiclapse` 后关机真实完成（adb 设备消失、重开机 uptime 清零）
+
+### 修复：空闲零 dcam + 档位按需一次性查询
+- **daemon**：删除空闲常态连接与档位轮询；`stop` 即 `cam.close()`；新增 `profile`
+  指令 = 一次性短连接（connect → `camera_get_mode_profile` → close），实读时刻写入
+  `profile_at`（monotonic 秒）
+- **GUI**（`inspect_param`）：面板打开瞬间发 `profile` 请求；**只采纳
+  `profile_at` > 请求时刻的数据**（两进程 CLOCK_MONOTONIC 同基准），面板关闭即清零
+  photo_mode——陈旧档位绝不在他档面板闪现；1.5s 无响应重发。门控时延由近乎即时变为
+  面板打开后 ~0.5–1.5s（首次打开可感知，用户接受）
+- 本轮顺带验证：EW 树在照片/视频/延时档间**仅 liveview 画幅不同**（4:3 vs 16:9），
+  档位 UI 全在 WebView 层——树内档位签名确认不可行（§14 判断仍成立）
+
+### 自启发现与兜底
+- 现象：`systemctl enable` + wants 软链齐全，unit 开机从不启动（`ConditionResult=no`）；
+  最小 oneshot 测试 unit 同样不起 → 系统级问题，非本 unit 特有
+- 根因：`/etc` 是 **automount overlay**（`overlay on /etc ... lowerdir=/etc,
+  upperdir=/overlay/etc, x-systemd.automount`）——开机 systemd 扫描 unit/wants 时
+  只见只读底层（原厂 unit），运行期写入上层的 unit 永远错过 boot-time wants 处理；
+  运行期 `systemctl start` 正常（overlay 已挂载）
+- 兜底：GUI 插件 worker 首轮幂等 `systemctl start magiclapse.service`（GUI 每次必起，
+  插件经 /data + overlay 层 `/etc/disp0_plugins_config.json` 加载，跨重启可靠）。
+  真冷启动验证：开机日志出现全新 `daemon start` 行（休眠 resume 不会重跑 main，
+  证明是新拉起的进程）
+
+### 操作语义（本轮澄清，非 bug）
+- 短按电源 = 熄屏待机；**待机中长按不关机**，须先短按唤醒回拍摄页再长按 4–5s
+- 插 USB 时关机后 ~10s SoC 自动上电开机（MCU 级 USB 上电自启，固件行为）；待机+USB
+  显示充电动画 ≠ 关机；DJI「关机」疑为休眠到盘（dmesg Hibernation 标记、恢复极快）
+- 拍摄进行中长按关机未专门处理（连接是真实工作负载，残留风险已知）
+
+### 验收（2026-11-14 用户确认）
+① 拍照档面板选项正常 ② 视频档门控隐藏 ③ 快门接管启停实测（frames=1）
+④ 长按关机真实下电（adb 消失 + uptime 清零）⑤ 真冷启动 daemon 自动拉起
+⑥ enabled=1 跨重启保留
+
 ## 5. 经验与坑
 
+- `/etc` 为 automount overlay：运行期写的 systemd unit 永远不会开机自启（boot 扫描
+  只见只读底层）——常驻进程自启要么进镜像层、要么靠已验证的加载链拉起（§17）
+- 短按电源=熄屏待机，待机中长按不关机；插 USB 关机后 ~10s 会自动开机（§17）
 - 相机默认自动关机会杀 ADB——已设「从不」（2026-11-14）
 - `nm -D` 看导出：客户端库 getter 命名 `camera_get_*`，无 `camera_set_*` 格式类
 - map2code 的 strcmp 链顺序 ≠ 枚举数值顺序，必须回读 rodata 字符串地址严格对应

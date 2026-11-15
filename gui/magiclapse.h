@@ -46,7 +46,12 @@ typedef struct {
     /* 参数面板（ImageSettingPannel）里的试验选项 */
     _Atomic int param_visible;    /* 假按钮当前显示（照片档且面板按钮≤4） */
     _Atomic int param_clicks;     /* 假按钮点击计数 */
-    _Atomic int photo_mode;       /* daemon 上报 topmode==5（普通拍照档）；0=其他模式/未知 → 隐藏选项 */
+    _Atomic int photo_mode;       /* UI 采纳的档位结论（==5 才显示选项）；面板关闭即清零，
+                                     只在 daemon 实读数据新于请求时刻时更新（防陈旧闪现） */
+    /* 档位按需查询握手（空闲零 dcam：关机回归修复 2026-11-14） */
+    _Atomic int daemon_profile;   /* daemon 最近实读档位（-1 未知） */
+    _Atomic long profile_at_us;   /* 该实读的 monotonic 微秒（0=尚无数据） */
+    _Atomic int profile_request;  /* UI 线程置位，worker 发 "profile" 指令后清零 */
     /* 快门接管（配置语义：enabled 时原生快门启停间隔拍摄） */
     _Atomic int enable_cfg;       /* daemon 上报的配置开关 */
     _Atomic int enable_request;   /* GUI 线程置位 1/0，worker 写 cmd 后清零 */
