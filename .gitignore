@@ -17,3 +17,4 @@ artalk.json
 
 # 大体积交接输出（Track B 交接另有归档）
 outputs/
+daemon/__pycache__/

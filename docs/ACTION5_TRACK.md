@@ -475,6 +475,37 @@ ImageSettingPage 同级）：顶部 MiniStatusWin ×2、中部 SmartList ×2 叠
 ④ 长按关机真实下电（adb 消失 + uptime 清零）⑤ 真冷启动 daemon 自动拉起
 ⑥ enabled=1 跨重启保留
 
+## 18. 关机自动重启——工程 ABL 副作用与整体回退（2026-11-14 九期，用户验收通过）
+
+§17 修复后遗留第二层问题：**任何形式的关机都在 ~10s 后自动重启**——按键关机、纯内核
+`reboot -p`、拔掉 USB 纯电池，全部一样。
+
+### 证据与判定
+- PMIC PON log：`Reset Trigger: PS_HOLD / Reset Type: HARD_RESET`——SoC 断电被当作
+  硬复位再拉起，~10s 恒定间隔（看门狗特征）
+- boot_list：每次会话结束后 ~11s 即有新会话（含 §17 那次"已验证"的关机）
+- **§17 的"关机验证"实为假阳性**：adb 掉线发生在关机准备的 USB 组合切换
+  （`usb_composition` → 0x8007 充电模式），早于 SoC 下电——"adb 消失"只证明走到了
+  USB 切换，不证明断电完成
+- 回归窗口与解锁时间吻合（当天 13:44 写入工程 ABL），且与所有用户态因素无关
+
+### 根因
+解锁（Alliot 教程流程）刷入的**工厂/工程 ABL** 带有 poweroff 后 ~10s 硬复位策略
+（详见 `.agent-work/tmp/action5-edl/RUNBOOK.md` 及其回退执行记录）。恢复原厂
+`abl_b` + `devinfo` 后，关机保持正常（用户确认）。项目两层关机问题分层：§17 修的
+是 daemon dcam 常连导致的**关机中止**（变暗动画回拍摄页），本条是工程 ABL 导致的
+**关机后自动重启**——后者从解锁起就存在，被前者掩盖。
+
+### 处置（用户定向：保存成果后刷回官方固件）
+- 代码：`git 9613191`；设备工件：`.agent-work/tmp/pre-reflash/`
+- EDL 工具 + 全分区备份双份：`.agent-work/tmp/action5-edl/` + `/Volumes/4T/action5pro-unlock-2026-11-14/`（SHA256 全 OK）
+- userspace：`rollback.sh` 恢复原厂插件配置、停用 daemon、清除 /etc unit
+- 分区：用户按 H3 执行 `ws` 恢复 abl_b/devinfo，逐字节回读校验通过后 reset
+
+### 终态
+相机**全原厂**（无 root ADB），MagicLapse 在本机停用。重解锁手册与备份齐备可随时
+重来，但会带回关机自动重启副作用（除非另寻替代 ABL/解锁方案）。
+
 ## 5. 经验与坑
 
 - `/etc` 为 automount overlay：运行期写的 systemd unit 永远不会开机自启（boot 扫描
