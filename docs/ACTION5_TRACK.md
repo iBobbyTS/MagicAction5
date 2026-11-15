@@ -412,6 +412,21 @@ ImageSettingPage 同级）：顶部 MiniStatusWin ×2、中部 SmartList ×2 叠
 - daemon 外部直设 60 → GUI 稳态回同步 idx=4 ✓；60s 档实拍文件间隔分秒不差（见上轮）
 - gui 命令文件必须**带换行**（`echo -n` 的命令被 strcmp("…\n") 静默吞掉，本轮踩坑）
 
+## 16. 撤销设置列表入口（2026-11-14 七期，用户验收通过）
+
+用户定向：删掉设置页底部的「间隔拍摄」条目，只留参数面板入口。
+
+- 删除 `menu_load`/`open_slot`/`detach_menu` 与设置页 hook/列表 count+1 注入，
+  `settings`/`original_load` 静态量随之移除；`inspect_menu` 只剩**快门接管 hook**
+  与控制页探测（shutter 接管不受影响）
+- 间隔拍摄面板（间隔行循环/启停开关/状态/返回）代码保留，用户 UI 不再可达，
+  仅经调试命令 `panel`（/run/magiclapse-gui/command）打开——保留调试通道
+- `menu_attached`/`entries`/`menu_loads`/`native_items` 状态字段保留恒 0（上报
+  格式不动，试跑工具兼容）；`entry` 命令成空操作
+- EW ABI 符号（list_* / native_load 等）解析保留未用——偏移资产，后续复用
+
+验收：用户确认设置无该条目、参数面板两控件照常、快门启停正常（2026-11-14）。
+
 ## 5. 经验与坑
 
 - 相机默认自动关机会杀 ADB——已设「从不」（2026-11-14）

@@ -1,4 +1,5 @@
-/* magiclapse 面板：间隔阶梯（−/+）、启停开关、状态行、返回。
+/* magiclapse GUI 插件 UI：参数面板选项（间隔拍摄开关 + 间隔循环条）、快门接管、
+   倒计时角标；调试面板（panel 命令）保留间隔行/启停开关。
    EW 私有字段/偏移与注入机制继承自 action-control 原型（同指纹后屏 GUI）。 */
 #define _GNU_SOURCE
 #include "magiclapse.h"
@@ -64,10 +65,9 @@ static struct {
     void (*touch_point[4])(void *,AcPoint);
 } ew;
 
-static void *settings,*panel,*root_object;
+static void *panel,*root_object;
 static void *interval_text,*status_text,*switch_track,*switch_knob;
 static AcRect switch_knob_off,switch_knob_on;
-static AcSlot original_load;
 static int open_pending,close_pending,dump_pending;
 static int shown_running=-1,shown_frames=-1,shown_idx=-1;
 static uint32_t last_scan;
@@ -507,10 +507,6 @@ static void find_three(void *group,void *ta,void *tb,void *tc,void **oa,void **o
     }
 }
 
-static void open_slot(void *self,void *sender) {
-    (void)sender;
-    if(self==settings) {open_pending=1;atomic_fetch_add(&ml_status.entries,1);}
-}
 static void close_slot(void *self,void *sender) {
     (void)sender;
     if(self==panel) {close_pending=1;atomic_fetch_add(&ml_status.closes,1);}
@@ -568,27 +564,6 @@ static void configure_item(void *item,const char *title,void *self,void (*method
     ew.item_string(item,string(title));
     ew.item_press(item,(AcSlot){self,method});
     ew.item_disabled_press(item,(AcSlot){0});
-}
-
-static void menu_load(void *self,void *sender) {
-    if(self!=settings)return;
-    int count=int_at(self,SETTINGS_NATIVE_COUNT),index=int_at(self,SETTINGS_INDEX);
-    if(index!=count) {
-        if(original_load.method)original_load.method(original_load.object,sender);
-        return;
-    }
-    void *item=ew.cast(pointer_at(self,SETTINGS_ITEM),ew.item_class);
-    if(!item)return;
-    configure_item(item,"间隔拍摄",self,open_slot);
-    ew.item_count(item,1);
-    ew.item_number(item,0);
-    ew.embedded(item,1);
-    AcSlot refresh={(char *)self+SETTINGS_LIST,ew.list_refresh};
-    memcpy((char *)item+ITEM_REFRESH_SLOT,&refresh,sizeof(refresh));
-    AcRect r=bounds_of(item),page=bounds_of(self);
-    r.x2=r.x1+page.x2-page.x1-32;
-    ew.bounds(item,r);
-    atomic_fetch_add(&ml_status.menu_loads,1);
 }
 
 static void hide_panel(void) {
@@ -661,7 +636,7 @@ static void show_panel(void) {
     if(panel)return;
     /* 挂 liveview 层（跨模式切换常驻，拍摄时可看预览）；设置页仅作 fallback */
     void *parent=find(ew.liveview_class);
-    if(!parent)parent=settings;
+    if(!parent){atomic_store(&ml_status.error,12);return;}
     if(!parent){atomic_store(&ml_status.error,12);return;}
     AcRect r=bounds_of(parent);
     int width=r.x2-r.x1,height=r.y2-r.y1;
@@ -709,37 +684,12 @@ static void show_panel(void) {
     atomic_store(&ml_status.panel_visible,1);
 }
 
-static void detach_menu(void) {
-    if(!settings)return;
-    /* 面板挂在 liveview 层，独立于设置页生命周期：设置页关闭不再隐藏面板 */
-    AcSlot current;memcpy(&current,(char *)settings+SETTINGS_LOAD_SLOT,sizeof(current));
-    if(current.object==settings && current.method==menu_load) {
-        memcpy((char *)settings+SETTINGS_LOAD_SLOT,&original_load,sizeof(original_load));
-        int count=int_at(settings,SETTINGS_NATIVE_COUNT);
-        if(count==29 || count==32)ew.list_count((char *)settings+SETTINGS_LIST,count);
-    }
-    ew.unlock(settings);settings=NULL;original_load=(AcSlot){0};
-    atomic_store(&ml_status.menu_attached,0);
-}
-
+/* 设置页不再插「间隔拍摄」条目（用户定向 2026-11-14：只留参数面板入口）；
+   本函数仅保留快门接管 hook 与控制页探测 */
 static void inspect_menu(void *page,void *control) {
+    (void)page;
     atomic_store(&ml_status.control_found,control!=NULL);
     hook_shutter(control);   /* 快门接管：主控制页出现即 hook（配置开关在 daemon） */
-    if(page!=settings)detach_menu();
-    if(!page)return;
-    int count=int_at(page,SETTINGS_NATIVE_COUNT);
-    if(count!=29 && count!=32)return;
-    if(!settings) {
-        AcSlot slot;memcpy(&slot,(char *)page+SETTINGS_LOAD_SLOT,sizeof(slot));
-        if(slot.object!=page || slot.method!=ew.native_load) {atomic_store(&ml_status.error,6);return;}
-        ew.lock(page);settings=page;original_load=slot;
-        slot=(AcSlot){page,menu_load};
-        memcpy((char *)page+SETTINGS_LOAD_SLOT,&slot,sizeof(slot));
-    }
-    void *list=(char *)page+SETTINGS_LIST;
-    if(int_at(list,LIST_COUNT)!=count+1)ew.list_count(list,count+1);
-    atomic_store(&ml_status.native_items,count);
-    atomic_store(&ml_status.menu_attached,1);
 }
 
 static AcPoint physical_point(AcPoint scene) {
@@ -775,7 +725,7 @@ void ml_ui_tick(void *context,int32_t *changed) {
     void *application=ew.cast(outer,ew.wrapper_class)?pointer_at(outer,0x4b0):outer;
     void *root=application?ew.cast(application,ew.app_class):NULL;
     if(!root)return;
-    if(root_object && root!=root_object) {detach_menu();hide_panel();}
+    if(root_object && root!=root_object) {hide_panel();}
     root_object=root;
     uint32_t now=ew.ticks();
     if(!last_scan || now-last_scan>=50) {
@@ -789,7 +739,7 @@ void ml_ui_tick(void *context,int32_t *changed) {
             atomic_store(&ml_status.panel_visible,0);
             show_panel();
         }
-        AcRect r=bounds_of(settings?settings:(liveview?liveview:root_object));
+        AcRect r=bounds_of(liveview?liveview:root_object);
         atomic_store(&ml_status.root_width,r.x2-r.x1);
         atomic_store(&ml_status.root_height,r.y2-r.y1);
         inspect_menu(page,control);inspect_param();last_scan=now;
@@ -835,15 +785,6 @@ void ml_ui_tick(void *context,int32_t *changed) {
             if(aod){ew.group_visible(aod,command==11?0:1);
                     atomic_store(&ml_status.command_result,1);}
             else atomic_store(&ml_status.command_result,-7);
-        }
-        else if(command==6 && settings) {
-            void *list=(char *)settings+SETTINGS_LIST;
-            void *item=ew.list_item(list,int_at(settings,SETTINGS_NATIVE_COUNT));
-            if(item) {
-                AcRect row=bounds_of(item),viewport=bounds_of(list);
-                int32_t offset=int_at(list,0x6c0);
-                ew.list_scroll(list,offset+(viewport.y2-viewport.y1)-16-row.y2);
-            } else atomic_store(&ml_status.command_result,-6);
         }
         if(changed)*changed=1;
     }
