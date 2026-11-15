@@ -22,7 +22,7 @@
 MlStatus ml_status;
 char ml_ui_debug[65536];
 _Atomic int ml_ui_debug_ready;
-const int ml_intervals[]={2,3,5,10,15,30,60,120,300,600};
+const int ml_intervals[]={5,10,20,30,60,120,240};
 const int ml_interval_count=(int)(sizeof(ml_intervals)/sizeof(ml_intervals[0]));
 
 static pthread_once_t real_once=PTHREAD_ONCE_INIT, attach_once=PTHREAD_ONCE_INIT;
@@ -118,7 +118,8 @@ static void *report_worker(void *unused) {
             "\"panel\":%d,\"menu\":%d,\"clicks\":%d,\"entries\":%d,\"closes\":%d,\"menu_loads\":%d,"
             "\"native_items\":%d,\"w\":%d,\"h\":%d,\"control\":%d,\"touch_hits\":%d,\"cmd_result\":%d,"
             "\"error\":%d,\"running\":%d,\"frames\":%d,\"interval\":%d,\"interval_idx\":%d,"
-            "\"param\":%d,\"pclicks\":%d,\"shutter\":%d,\"enabled\":%d,\"nextus\":%ld,\"photo\":%d}\n",
+            "\"param\":%d,\"pclicks\":%d,\"shutter\":%d,\"enabled\":%d,\"nextus\":%ld,\"photo\":%d,"
+            "\"pick\":%d}\n",
             (long)getpid(),atomic_load(&attached),atomic_load(&ml_status.callback_ticks),
             atomic_load(&ml_status.ew_update_cycle),atomic_load(&ml_status.callback_tid),
             atomic_load(&ml_status.root_ready),atomic_load(&ml_status.panel_visible),
@@ -132,7 +133,8 @@ static void *report_worker(void *unused) {
             atomic_load(&ml_status.shoot_interval),atomic_load(&ml_status.interval_idx),
             atomic_load(&ml_status.param_visible),atomic_load(&ml_status.param_clicks),
             atomic_load(&ml_status.shutter_hooked),atomic_load(&ml_status.enable_cfg),
-            atomic_load(&ml_status.shoot_next_us),atomic_load(&ml_status.photo_mode));
+            atomic_load(&ml_status.shoot_next_us),atomic_load(&ml_status.photo_mode),
+            atomic_load(&ml_status.picker_visible));
         if(n>0 && (n!=last_len || memcmp(buffer,last_status,(size_t)n))) {
             if(write_file_atomic(target,buffer,n)==0){memcpy(last_status,buffer,(size_t)n);last_len=n;}
         }
