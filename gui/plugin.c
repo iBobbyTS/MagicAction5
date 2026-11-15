@@ -118,8 +118,7 @@ static void *report_worker(void *unused) {
             "\"panel\":%d,\"menu\":%d,\"clicks\":%d,\"entries\":%d,\"closes\":%d,\"menu_loads\":%d,"
             "\"native_items\":%d,\"w\":%d,\"h\":%d,\"control\":%d,\"touch_hits\":%d,\"cmd_result\":%d,"
             "\"error\":%d,\"running\":%d,\"frames\":%d,\"interval\":%d,\"interval_idx\":%d,"
-            "\"param\":%d,\"pclicks\":%d,\"shutter\":%d,\"enabled\":%d,\"nextus\":%ld,\"photo\":%d,"
-            "\"pick\":%d}\n",
+            "\"param\":%d,\"pclicks\":%d,\"shutter\":%d,\"enabled\":%d,\"nextus\":%ld,\"photo\":%d}\n",
             (long)getpid(),atomic_load(&attached),atomic_load(&ml_status.callback_ticks),
             atomic_load(&ml_status.ew_update_cycle),atomic_load(&ml_status.callback_tid),
             atomic_load(&ml_status.root_ready),atomic_load(&ml_status.panel_visible),
@@ -133,8 +132,7 @@ static void *report_worker(void *unused) {
             atomic_load(&ml_status.shoot_interval),atomic_load(&ml_status.interval_idx),
             atomic_load(&ml_status.param_visible),atomic_load(&ml_status.param_clicks),
             atomic_load(&ml_status.shutter_hooked),atomic_load(&ml_status.enable_cfg),
-            atomic_load(&ml_status.shoot_next_us),atomic_load(&ml_status.photo_mode),
-            atomic_load(&ml_status.picker_visible));
+            atomic_load(&ml_status.shoot_next_us),atomic_load(&ml_status.photo_mode));
         if(n>0 && (n!=last_len || memcmp(buffer,last_status,(size_t)n))) {
             if(write_file_atomic(target,buffer,n)==0){memcpy(last_status,buffer,(size_t)n);last_len=n;}
         }

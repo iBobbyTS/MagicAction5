@@ -282,13 +282,19 @@ static void *find(void *type) {int budget=4096;return find_group(root_object,typ
 static void configure_item(void *item,const char *title,void *self,void (*method)(void *,void *));
 static void *make_text(void *parent,AcRect rect,const char *text,uint32_t color);
 
-/* —— 参数面板（ImageSettingPannel）试验选项：纯 UI，无实际效果 ——
+/* —— 参数面板（ImageSettingPannel）选项：间隔拍摄开关 + 间隔循环切换条 ——
    面板常驻 MenuLayer（HideThisPage 仅 SetVisible 0），按钮挂进去自动跟随显隐；
    refreshBtns 只 Remove 其内部数组(+0x1f0)记录的按钮，不动外部子节点；
-   照片/延时模式 3 个真按钮（2×2 网格），右下空位 (532,228,692,336) 插入仿制条目；
-   视频模式 6 个满格时隐藏。 */
+   照片/延时模式 3 个真按钮（2×2 网格），右下空位 (532,228,692,336) 插入开关，
+   其下加一条横向间隔条（单击循环 5→10→…→240→5）；视频模式 6 满格时隐藏。 */
 static void *param_pannel,*param_btn,*param_value_text;
 static int param_shown=-1;   /* 参数按钮当前显示态（-1 未知；2=拍摄中 1=配置开 0=关） */
+static void *param_strip,*param_iv_text;
+static int param_iv_shown=-1;      /* 间隔条当前显示的下标 */
+static int param_iv_acked=1;       /* daemon 间隔与本地下标一致（本地请求在途时锁定，防回跳） */
+static void cycle_interval(void);
+static void refresh_interval_text(void);
+static void interval_label(char *buf,size_t cap,int seconds);
 
 /* 显示优先级：拍摄中 > 配置开 > 关 */
 static int param_display_state(void) {
@@ -334,6 +340,56 @@ static AcRect param_slot_rect(void *pannel) {
     if(p.x2-p.x1 > p.y2-p.y1)return (AcRect){532,228,692,336};
     return (AcRect){108,500,380,616};
 }
+/* 间隔条槽位：开关按钮正下方（横屏跨两列 / 竖屏单列宽），网格结束 y+8 起 */
+static AcRect param_strip_rect(void *pannel) {
+    AcRect p=bounds_of(pannel);
+    if(p.x2-p.x1 > p.y2-p.y1)return (AcRect){356,344,692,396};
+    return (AcRect){108,628,380,692};
+}
+static void param_iv_show(void) {
+    if(!param_iv_text)return;
+    char buf[24];
+    interval_label(buf,sizeof(buf),ml_intervals[atomic_load(&ml_status.interval_idx)]);
+    ew.text_string(param_iv_text,string(buf));
+    param_iv_shown=atomic_load(&ml_status.interval_idx);
+}
+static void param_iv_slot(void *self,void *sender) {
+    (void)sender;
+    if(self!=param_strip)return;
+    atomic_fetch_add(&ml_status.param_clicks,1);
+    cycle_interval();
+    param_iv_show();
+}
+/* 间隔条：开关同款边框/底色，左侧标题白、右侧当前值绿；点击循环切档 */
+static void make_param_strip(void *pannel) {
+    AcRect slot=param_strip_rect(pannel);
+    param_strip=ew.new_object(ew.group_class,NULL);
+    if(!param_strip)return;
+    ew.lock(param_strip);
+    ew.bounds(param_strip,slot);
+    int w=slot.x2-slot.x1,h=slot.y2-slot.y1;
+    void *border=ew.new_object(ew.rectangle_class,NULL);
+    ew.bounds(border,(AcRect){0,0,w,h});
+    ew.rectangle_color(border,0xff55555c);
+    ew.add(param_strip,border,0);
+    void *fill=ew.new_object(ew.rectangle_class,NULL);
+    ew.bounds(fill,(AcRect){3,3,w-3,h-3});
+    ew.rectangle_color(fill,0xff232327);
+    ew.add(param_strip,fill,0);
+    make_text(param_strip,(AcRect){14,4,150,h-4},"间隔时间",0xffffffff);
+    param_iv_text=make_text(param_strip,(AcRect){w-170,4,w-14,h-4},"…",0xff43d17a);
+    param_iv_show();
+    void *blocker=ew.new_object(ew.touch_class,NULL);
+    ew.bounds(blocker,(AcRect){0,0,w,h});
+    AcPoint corners[]={{0,0},{w,0},{w,h},{0,h}};
+    for(int i=0;i<4;i++)ew.touch_point[i](blocker,corners[i]);
+    AcSlot press={param_strip,param_iv_slot};
+    memcpy((char *)blocker+0xc0,&press,sizeof(press));
+    ew.add(param_strip,blocker,0);
+    int top=0;void *c=NULL;
+    while((c=ew.next_view(pannel,c,0)))top++;
+    ew.add(pannel,param_strip,top);
+}
 /* 仿制条目：视觉按钮挂 Pannel 内（跟随面板显隐/生命周期）。
    点击无实际效果——页面触摸 retarget 只认自己管理的按钮，外部点击天然蒸发，
    恰好满足「无实际效果」的要求。真 DynamicTextBtn 方案已试：插入触发页面
@@ -377,6 +433,9 @@ static void drop_param_button(void) {
     if(param_btn){ew.unlock(param_btn);param_btn=NULL;}
     param_value_text=NULL;
     param_shown=-1;
+    if(param_strip){ew.unlock(param_strip);param_strip=NULL;}
+    param_iv_text=NULL;
+    param_iv_shown=-1;
     atomic_store(&ml_status.param_visible,0);
 }
 static int view_in_group(void *group,void *view) {
@@ -401,6 +460,7 @@ static void inspect_param(void) {
     if(want && !param_btn) {
         make_param_button(pannel);
     }
+    if(want && param_btn && !param_strip)make_param_strip(pannel);
     if(param_btn) {
         /* refreshLayout/CoreOutline/页面旋转：校正回当前布局的槽位 */
         AcRect slot=param_slot_rect(pannel);
@@ -409,6 +469,24 @@ static void inspect_param(void) {
             ew.bounds(param_btn,slot);
         ew.group_visible(param_btn,want);
         atomic_store(&ml_status.param_visible,want);
+    }
+    if(param_strip) {
+        AcRect ss=param_strip_rect(pannel);
+        AcRect sr=bounds_of(param_strip);
+        if(sr.x1!=ss.x1||sr.y1!=ss.y1||sr.x2!=ss.x2||sr.y2!=ss.y2)
+            ew.bounds(param_strip,ss);
+        ew.group_visible(param_strip,want);
+        /* daemon 间隔回同步（仅稳态）：daemon 跟上本地值 → 解锁；解锁状态下
+           daemon 值变化（外部改动/重启初始化）→ 才回写下标 */
+        int di=atomic_load(&ml_status.shoot_interval);
+        int idx_now=atomic_load(&ml_status.interval_idx);
+        if(di>0 && di==ml_intervals[idx_now])param_iv_acked=1;
+        else if(param_iv_acked && di>0) {
+            for(int i=0;i<ml_interval_count;i++)
+                if(ml_intervals[i]==di){atomic_store(&ml_status.interval_idx,i);break;}
+            refresh_interval_text();
+        }
+        if(atomic_load(&ml_status.interval_idx)!=param_iv_shown)param_iv_show();
     }
 }
 
@@ -445,150 +523,27 @@ static void interval_label(char *buf,size_t cap,int seconds) {
 }
 static void refresh_interval_text(void) {
     if(!interval_text)return;
-    char buf[32];
+    char buf[24];
     interval_label(buf,sizeof(buf),ml_intervals[atomic_load(&ml_status.interval_idx)]);
-    snprintf(buf+strlen(buf),sizeof(buf)-strlen(buf),"  ›");
     ew.text_string(interval_text,string(buf));
 }
 
-/* —— 间隔选择页：仿原生 ImageSetting::WBPage 布局（标题/平铺列表/底部取消确定） —— */
-static void *picker;
-static void *picker_row_hit[8],*picker_row_bg[8],*picker_row_text[8];
-static void *picker_accent_top,*picker_accent_bottom;
-static int picker_sel,picker_shown_sel=-1;
-static int open_picker_pending,picker_close_pending,picker_commit;
-
-static void picker_refresh(void) {
-    if(!picker)return;
-    for(int i=0;i<ml_interval_count;i++) {
-        ew.text_color(picker_row_text[i],i==picker_sel?0xff43d17a:0xffb8b8b8);
-        ew.rectangle_color(picker_row_bg[i],i==picker_sel?0xff23402e:0xff1d1d20);
-    }
-    /* 选中行上下细线（仿 WBPage 中央 Line 指示） */
-    AcRect r=bounds_of(picker_row_hit[picker_sel]);
-    if(picker_accent_top) {
-        ew.bounds(picker_accent_top,(AcRect){r.x1,r.y1-3,r.x2,r.y1-1});
-        ew.bounds(picker_accent_bottom,(AcRect){r.x1,r.y2+1,r.x2,r.y2+3});
-    }
-    picker_shown_sel=picker_sel;
+/* 单击循环切档：5→10→…→240→5，立即上屏并请求 daemon。
+   ack 锁定：daemon 状态滞后 ~1s，期间禁止按 daemon 旧值回同步（否则显示回跳） */
+static void cycle_interval(void) {
+    int next=(atomic_load(&ml_status.interval_idx)+1)%ml_interval_count;
+    atomic_store(&ml_status.interval_idx,next);
+    atomic_store(&ml_status.interval_request,ml_intervals[next]);
+    param_iv_acked=0;
+    refresh_interval_text();
 }
-static void hide_picker(void) {
-    if(!picker)return;
-    void *parent=pointer_at(picker,VIEW_PARENT);
-    if(parent)ew.remove(parent,picker);
-    ew.unlock(picker);
-    picker=NULL;picker_accent_top=NULL;picker_accent_bottom=NULL;
-    for(int i=0;i<ml_interval_count;i++)picker_row_hit[i]=picker_row_bg[i]=picker_row_text[i]=NULL;
-    picker_shown_sel=-1;
-    atomic_store(&ml_status.picker_visible,0);
-}
-static void picker_row_slot(void *self,void *sender) {
-    (void)sender;
-    for(int i=0;i<ml_interval_count;i++)
-        if(self==picker_row_hit[i]) {
-            atomic_fetch_add(&ml_status.clicks,1);
-            if(picker_sel!=i){picker_sel=i;picker_refresh();}
-            return;
-        }
-}
-static void picker_cancel_slot(void *self,void *sender) {
-    (void)sender;
-    if(self!=picker)return;
-    picker_close_pending=1;picker_commit=0;
-    atomic_fetch_add(&ml_status.clicks,1);
-}
-static void picker_ok_slot(void *self,void *sender) {
-    (void)sender;
-    if(self!=picker)return;
-    picker_close_pending=1;picker_commit=1;
-    atomic_fetch_add(&ml_status.clicks,1);
-}
-static void interval_open_slot(void *self,void *sender) {
+static void interval_cycle_slot(void *self,void *sender) {
     (void)sender;
     if(self!=panel)return;
     atomic_fetch_add(&ml_status.clicks,1);
-    if(!picker)open_picker_pending=1;
+    cycle_interval();
 }
-static void make_picker(void) {
-    if(!panel)return;   /* 入口在间隔拍摄面板内，面板不在则不开 */
-    void *parent=pointer_at(panel,VIEW_PARENT);
-    if(!parent){open_picker_pending=0;return;}
-    AcRect p=bounds_of(parent);
-    int width=p.x2-p.x1,height=p.y2-p.y1;
-    picker=ew.new_object(ew.group_class,NULL);
-    ew.lock(picker);
-    ew.bounds(picker,(AcRect){0,0,width,height});
-    void *background=ew.new_object(ew.rectangle_class,NULL);
-    ew.bounds(background,(AcRect){0,0,width,height});
-    ew.rectangle_color(background,0xff101012);
-    ew.add(picker,background,0);
-    void *blocker=ew.new_object(ew.touch_class,NULL);
-    AcPoint corners[]={{0,0},{width,0},{width,height},{0,height}};
-    for(int i=0;i<4;i++)ew.touch_point[i](blocker,corners[i]);
-    ew.add(picker,blocker,0);
-    /* 顶部标题（仿 MiniStatusWin 区） */
-    make_text(picker,(AcRect){16,6,width/2,38},"间隔拍摄",0xffffffff);
-    make_text(picker,(AcRect){16,40,width/2,66},"选择间隔时间",0xff9a9a9a);
-    /* 中部平铺列表（仿 SmartList 区）：行高随区域自适应，7 值全显 */
-    int list_x1=16,list_x2=width-16,list_y1=72,list_y2=height-104;
-    int list_w=list_x2-list_x1,n=ml_interval_count;
-    int row_h=(list_y2-list_y1-8)/n;
-    if(row_h>48)row_h=48;
-    int list_h=row_h*n+8;
-    int list_y=list_y1+((list_y2-list_y1)-list_h)/2;
-    picker_accent_top=ew.new_object(ew.rectangle_class,NULL);
-    ew.rectangle_color(picker_accent_top,0xff43d17a);
-    ew.add(picker,picker_accent_top,0);
-    picker_accent_bottom=ew.new_object(ew.rectangle_class,NULL);
-    ew.rectangle_color(picker_accent_bottom,0xff43d17a);
-    ew.add(picker,picker_accent_bottom,0);
-    for(int i=0;i<n;i++) {
-        AcRect row={list_x1+8,list_y+4+i*row_h,list_x1+8+list_w-16,list_y+4+(i+1)*row_h-4};
-        void *item=ew.new_object(ew.item_class,NULL);
-        configure_item(item,"",item,picker_row_slot);
-        ew.item_options(item,0);
-        ew.item_count(item,1);ew.item_number(item,0);
-        ew.bounds(item,row);
-        ew.add(picker,item,0);
-        picker_row_hit[i]=item;
-        void *bg=ew.new_object(ew.rectangle_class,NULL);
-        ew.bounds(bg,row);
-        ew.add(picker,bg,0);
-        picker_row_bg[i]=bg;
-        char label[24];
-        interval_label(label,sizeof(label),ml_intervals[i]);
-        picker_row_text[i]=make_text(picker,row,label,0xffb8b8b8);
-    }
-    /* 底部：取消 | 确定（仿 WBPage 332×80 双钮几何） */
-    int btn_h=80,btn_y=height-btn_h-16;
-    int half=(width-48)/2;
-    void *cancel=ew.new_object(ew.item_class,NULL);
-    configure_item(cancel,"取消",picker,picker_cancel_slot);
-    ew.item_options(cancel,0);ew.item_count(cancel,1);ew.item_number(cancel,0);
-    ew.bounds(cancel,(AcRect){16,btn_y,16+half,btn_y+btn_h});
-    ew.add(picker,cancel,0);
-    void *cb=ew.new_object(ew.rectangle_class,NULL);
-    ew.bounds(cb,(AcRect){16,btn_y,16+half,btn_y+btn_h});
-    ew.rectangle_color(cb,0xff2a2a2e);
-    ew.add(picker,cb,0);
-    make_text(picker,(AcRect){16,btn_y,16+half,btn_y+btn_h},"取消",0xffffffff);
-    void *ok=ew.new_object(ew.item_class,NULL);
-    configure_item(ok,"确定",picker,picker_ok_slot);
-    ew.item_options(ok,0);ew.item_count(ok,1);ew.item_number(ok,0);
-    ew.bounds(ok,(AcRect){32+half,btn_y,32+half+half,btn_y+btn_h});
-    ew.add(picker,ok,0);
-    void *ob=ew.new_object(ew.rectangle_class,NULL);
-    ew.bounds(ob,(AcRect){32+half,btn_y,32+half+half,btn_y+btn_h});
-    ew.rectangle_color(ob,0xff43d17a);
-    ew.add(picker,ob,0);
-    make_text(picker,(AcRect){32+half,btn_y,32+half+half,btn_y+btn_h},"确定",0xff101012);
-    picker_sel=atomic_load(&ml_status.interval_idx);
-    if(picker_sel<0||picker_sel>=n)picker_sel=0;
-    picker_refresh();
-    ew.add(parent,picker,0);   /* panel 之后添加 → 盖在面板上 */
-    atomic_store(&ml_status.picker_visible,1);
-    open_picker_pending=0;
-}
+
 static void switch_slot(void *self,void *sender) {
     (void)sender;
     if(self!=panel || !status_text)return;
@@ -637,8 +592,6 @@ static void menu_load(void *self,void *sender) {
 }
 
 static void hide_panel(void) {
-    hide_picker();
-    picker_close_pending=0;picker_commit=0;open_picker_pending=0;
     if(!panel)return;
     void *parent=pointer_at(panel,VIEW_PARENT);
     if(parent)ew.remove(parent,panel);
@@ -728,7 +681,7 @@ static void show_panel(void) {
     make_text(panel,(AcRect){16,52,width/2,84},"照片模式 · 40MP RAW 序列",0xff9a9a9a);
     /* 左列：间隔（点击数值打开仿原生选择页，横屏 712×400 布局，固定控件宽度防拉伸） */
     make_text(panel,(AcRect){16,104,140,144},"间隔",0xffffffff);
-    make_hit((AcRect){16,150,388,230},interval_open_slot);
+    make_hit((AcRect){16,150,388,230},interval_cycle_slot);
     void *iborder=ew.new_object(ew.rectangle_class,NULL);
     ew.bounds(iborder,(AcRect){14,148,390,232});
     ew.rectangle_color(iborder,0xff6a6a6a);
@@ -830,7 +783,6 @@ void ml_ui_tick(void *context,int32_t *changed) {
         find_three(root_object,ew.settings_class,ew.control_class,ew.liveview_class,&page,&control,&liveview,0,&budget,&alive);
         /* 面板被转场摘除（父层重建）→ 解锁旧对象后静默重建，不做 remove（父指针可能悬空） */
         if(panel && !alive) {
-            hide_picker();
             ew.unlock(panel);
             panel=NULL;interval_text=NULL;status_text=NULL;switch_track=NULL;switch_knob=NULL;
             shown_running=-1;shown_frames=-1;shown_idx=-1;
@@ -897,22 +849,6 @@ void ml_ui_tick(void *context,int32_t *changed) {
     }
     if(close_pending) {hide_panel();close_pending=0;if(changed)*changed=1;}
     if(open_pending) {show_panel();open_pending=0;dump_pending=1;if(changed)*changed=1;}
-    /* 间隔选择页：面板内打开/关闭（确定才提交间隔） */
-    if(open_picker_pending) {
-        if(panel && !picker)make_picker();
-        else open_picker_pending=0;
-        if(changed)*changed=1;
-    }
-    if(picker_close_pending) {
-        if(picker && picker_commit) {
-            atomic_store(&ml_status.interval_idx,picker_sel);
-            atomic_store(&ml_status.interval_request,ml_intervals[picker_sel]);
-            refresh_interval_text();
-        }
-        hide_picker();
-        picker_close_pending=0;picker_commit=0;
-        if(changed)*changed=1;
-    }
     /* 面板状态刷新：daemon 的 running/frames 变化时更新文字与开关 */
     if(panel && status_text && !atomic_load(&ml_status.shoot_busy)) {
         int running=atomic_load(&ml_status.shoot_running);
