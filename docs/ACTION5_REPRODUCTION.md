@@ -1,14 +1,35 @@
-# Action 5 Pro（AC204）root + 40MP RAW 间隔拍摄 + 原生 GUI 面板 复现指南
+# Action 5 Pro（AC204）开发过程与历史方案
 
-> 本文记录 MagicAction5 轨道 A 的完整工作过程（2026-11-14 一天内完成），供他人复现。
-> 实验记录流水见 [ACTION5_TRACK.md](./ACTION5_TRACK.md)；解锁细节见
-> `deploy/rollback.sh` 可一键回滚；实验工具在 `tools/`（历史工作区 `.agent-work/tmp/` 已归档）。
+> **本文件不是现行执行手册。唯一操作入口是 [ACTION5_RUNBOOK.md](./ACTION5_RUNBOOK.md)。**
+> 下文阶段章节含已撤销的设置列表入口、早期构建路径和实验步骤；保留用于溯源，不从头复制执行。
+> 当前有效入口是普通拍照的拍摄参数面板，初次安装、属性清理和回退按新手册执行。
+
+> 本文记录 MagicAction5 轨道 A 的工作过程：2026-11-14 开发，2026-11-15 完成关机修正
+> 与原厂量产引导下的保留验证。实验流水见 [ACTION5_TRACK.md](./ACTION5_TRACK.md)。
+> [回退脚本](../deploy/rollback.sh) 恢复原厂 GUI 配置并停用 daemon，不等于自动恢复引导或锁状态。
 >
-> **前提条件**：DJI Osmo Action 5 Pro（AC204）· 固件 **10.00.16.13** · 高通二代 W232 工程线
-> （Type-C 带按钮）· 一台电脑（macOS 全程验证，Linux 同理）。
+> **实测环境**：DJI Osmo Action 5 Pro（AC204）· 固件 **10.00.16.13** · 高通二代 W232 工程线
+> （Type-C 带按钮）· macOS。本机结果不自动代表其他固件、恢复锁状态后的组合或其他平台。
 > 核心参考：[Alliot 解锁教程](https://blog.alliot.tech/post/osmo-action5pro-unlock-bootloader-adbd)
 > 与 [AlliotTech/action-control](https://github.com/AlliotTech/action-control)（GUI 插件机制与本
 > 文 Binder ABI 证据的来源；本机两库哈希与其记录完全一致）。
+
+## 已验证的日常状态：原厂 ABL + MagicLapse
+
+工程 ABL/root ADB 是临时开发安装通道，**不是 MagicLapse 日常运行的必要条件**。
+本机安装完成后恢复原始活动槽 ABL，保留程序和配置，实测仍能：
+- 在 `mp_state=production / androidboot.secure_debug=0` 下自动加载 GUI 插件与 daemon；
+- 保留“开 / 20秒”，输出7296×5472 JPG及配套DNG，稳态间隔20秒；
+- 停止拍摄后，纯电池及USB仅充电下关机均至少60秒不自启；拔电池断电后重开，入口和配置保留。
+
+**当前 devinfo 解锁标志仍为1/1，未 relock，所以不是完全原厂状态。** 常规 USB ADB 不枚举
+本机相机；后续维护需要合法的临时访问，不应直接把下文的 ADB 命令当作日常可用接口。
+每次分区写入必须按当前设备的身份/GPT/备份另行批准、回读，不能照抄本机地址。
+
+**重要：不要遗留 `persist.dji.gst_frwk.debug` 的 `0x40000` 禁止待机位。** 它曾用于截图，
+本次确认会使原厂S3流程卡在相机锁，10秒后强制重启。维护态先读原值，仅在该位置位时
+计算 `new = old & ~0x40000`、保留其他位；本机实际 `0x40000 → 0x0`。写后回读并完整重启
+验证，不要盲清全部调试位，也不要给应用加入每次开机强制改系统属性的流程。
 
 ## 成果一览
 
@@ -18,7 +39,7 @@
 | Binder 直调拍摄控制（~150 个官方 setter 可用） | ✅ 结构体 ABI 实测 |
 | 40MP RAW 间隔拍摄引擎（7296×5472 DNG，2s 起步零丢帧） | ✅ 三轮实测 |
 | 相机屏原生「间隔拍摄」面板（开关+间隔调节） | ✅ 自动化+真手指双验收 |
-| 全量分区备份（双份 SHA256SUMS 校验） | ✅ 本机 + 外置盘 |
+| 关键分区 + userdata 备份（双份 SHA256SUMS 校验；跳过若干大分区，非整机全量） | ✅ 本机 + 外置盘 |
 
 ## 阶段一：BL 解锁（EDL/9008）
 
@@ -109,7 +130,11 @@ create → amount(必须=1) → connect(0) → 调用 → destroy；结构体 ge
 
 ## 阶段六：原生 GUI 面板
 
-### 6.1 机制（action-control 验证过的路线，本机 GUI 哈希 30eb933b… 与其一致）
+### 6.1 机制（早期设置列表方案，保留用于溯源）
+
+> 下述设置列表插入、偏移与后面的 `settings/entry` 命令是历史方案，入口已撤销。
+> 当前只从普通拍照参数面板进入；构建、首次安装与验证统一看 [现行手册](./ACTION5_RUNBOOK.md)，
+> 不手工复用本节旧地址或把它当作当前部署步骤。
 
 ```
 包装 gui_image_loader_create（dlsym 原库转发）
@@ -161,8 +186,11 @@ echo dump > …       # 导出对象树 tree.txt（含每个控件 bounds）
 
 ### 6.5 踩坑记录（按时间序）
 
-1. **AOD 息屏污染抓屏**：截到的是息屏时钟不是面板。`setprop persist.dji.gst_frwk.debug 0x40000`
-   禁 camera standby 后重测。
+1. **AOD 息屏污染抓屏与遗留调试位**：历史上曾用
+   `setprop persist.dji.gst_frwk.debug 0x40000` 禁 camera standby。**不要将它作为日常步骤，
+   也不要在截图后遗留。** 2026-11-15 日志与真机对照确认，残留此位会导致相机锁不释放、
+   S3超时后主动重启；只清该位、重启后，保留 MagicLapse 的工程态与 production 均能关机保持。
+   取证需记录原值并及时恢复，不为截图再次常驻禁止待机；详细验收见 [跟踪记录](./ACTION5_TRACK.md)。
 2. **面板被模式切换连坐**：初版挂设置页，daemon 切照片模式时设置页关闭→面板消失。
    修复：挂 **liveview 层**（跨转场常驻），且 `detach_menu` 不再联动隐藏面板。
 3. **liveview 层对象转场时重建**：面板对象被摘除但状态仍是 panel=1（悬空指针）。
