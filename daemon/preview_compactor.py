@@ -16,8 +16,6 @@ import secrets
 import time
 
 SOI, EOI = b'\xff\xd8', b'\xff\xd9'
-FRAME = (7296, 5472)
-PREVIEW = (960, 720)
 STEM = re.compile(r'DJI_[0-9]{14}_[0-9]{4}_D_A00')
 MARKER = re.compile(rb'\xff+([^\xff])')
 
@@ -64,6 +62,7 @@ def jpeg_header(data):
         if marker == 0xc0:
             require(dims is None and len(body) >= 6 and body[0] == 8, 'unsupported SOF')
             h, w, n = struct.unpack_from('>HHB', body, 1)
+            require(w > 0 and h > 0, 'invalid JPEG dimensions')
             require(n == 3 and len(body) == 6 + 3 * n, 'unsupported JPEG components')
             components = set(body[6::3]); dims = (w, h)
         elif marker == 0xda:
@@ -95,8 +94,8 @@ def scan_end(data, start, limit):
 
 
 def jpg_layout(data):
-    scan, dims, mpf, apps = jpeg_header(data)
-    require(dims == FRAME and mpf is not None and len(apps) == 4, 'not the observed DJI 40 MP layout')
+    scan, _, mpf, apps = jpeg_header(data)
+    require(mpf is not None and len(apps) == 4, 'not the observed DJI JPEG layout')
     base, limit = mpf
     endian, ifd = tiff(data, base, limit)
     tags = entries(data, endian, ifd, limit)
@@ -117,11 +116,11 @@ def jpg_layout(data):
     eoi = scan_end(data, scan, length)
     require(not any(data[eoi:preview_at]), 'unexpected bytes between MPF images')
     preview = data[preview_at:]
-    thumb_scan, preview_dims, thumb_mpf, _ = jpeg_header(preview)
+    thumb_scan, _, thumb_mpf, _ = jpeg_header(preview)
     thumb_end = scan_end(preview, thumb_scan, len(preview))
     # The native writer can leave nonzero alignment padding after the secondary EOI.
     # Keep it as emitted; the DNG and stock SCR must independently match every byte.
-    require(preview_dims == PREVIEW and thumb_mpf is None and thumb_end > thumb_scan + 2
+    require(thumb_mpf is None and thumb_end > thumb_scan + 2
             and len(preview) % 4096 == 0 and len(preview) - thumb_end < 4096,
             'unsupported screennail JPEG')
     return scan, eoi, length, preview_at, preview, endian, base, entry
@@ -151,14 +150,18 @@ def dng_preview(f, size, expected_len):
     count, = values(raw, 279)
     start, = values(prev, 273)
     length, = values(prev, 279)
-    require(dims(raw) == FRAME and values(raw, 258) == (16,) and values(raw, 259) == (1,)
+    width, height = dims(raw)
+    require(width > 0 and height > 0 and values(raw, 258) == (16,) and values(raw, 259) == (1,)
             and values(raw, 262) == (32803,) and values(raw, 277) == (1,)
-            and values(raw, 278) == (FRAME[1],) and count == 2 * FRAME[0] * FRAME[1]
+            and values(raw, 278) == (height,) and count == 2 * width * height
             and strip + count == size, 'DNG raw strip size or format disagrees')
-    require(dims(prev) == PREVIEW and values(prev, 259) == (7,) and 8 <= start
+    require(values(prev, 259) == (7,) and 8 <= start
             and length == expected_len and start + length <= strip, 'DNG preview is out of bounds')
     f.seek(start)
-    return start, f.read(length)
+    preview = f.read(length)
+    require(len(preview) == length, 'short DNG preview read')
+    require(dims(prev) == jpeg_header(preview)[1], 'DNG preview dimensions disagree with JPEG')
+    return start, preview
 
 
 def read_file(path):

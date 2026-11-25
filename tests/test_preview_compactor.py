@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Focused tests use disposable synthetic JPEG/DNG/index files, no camera writes."""
+from contextlib import closing
 import ctypes.util
 import os
 from pathlib import Path
@@ -27,12 +28,12 @@ def frame(w, h, data):
     return sof+scan+data+pc.EOI
 
 
-def sample_jpg():
+def sample_jpg(frame_size, preview_size):
     thumb = pc.SOI + frame(160,120,b'\x12\x34')
-    preview = pc.SOI + frame(*pc.PREVIEW,b'\x21\x43')
+    preview = pc.SOI + frame(*preview_size,b'\x21\x43')
     preview += b'\x8a' * (4096-len(preview))  # stock observations included nonzero post-EOI padding
     header = pc.SOI + marker(0xe1,b'Exif\0\0'+thumb) + marker(0xe1,b'http://ns.adobe.com/xap/1.0/\0value')
-    rest = marker(0xe7,b'DJI-DBG\0tag') + marker(0xe8,b'PADDING\0') + frame(*pc.FRAME,b'\x31'*15000)
+    rest = marker(0xe7,b'DJI-DBG\0tag') + marker(0xe8,b'PADDING\0') + frame(*frame_size,b'\x31'*15000)
     mpf = b'MPF\0II' + struct.pack('<HIH',42,8,2)
     mpf += struct.pack('<HHIIHHIII',0xb001,4,1,2,0xb002,7,32,38,0)
     primary = len(header)+len(mpf)+32+4+len(rest)
@@ -41,10 +42,10 @@ def sample_jpg():
     return header+marker(0xe2,mpf)+rest+preview, thumb, preview, primary
 
 
-def sample_dng(path, preview):
+def sample_dng(path, preview, frame_size, preview_size):
     header = bytearray(4096)
     header[:8] = b'II' + struct.pack('<HI',42,8)
-    count = 2*pc.FRAME[0]*pc.FRAME[1]
+    count = 2*frame_size[0]*frame_size[1]
     offset = len(header)+len(preview)
     def put(at, rows):
         struct.pack_into('<H',header,at,len(rows))
@@ -52,10 +53,10 @@ def sample_dng(path, preview):
             struct.pack_into('<HHII',header,at+2+12*idx,*row)
     put(8,[(330,4,2,80),(50706,1,4,0x401)])
     struct.pack_into('<II',header,80,128,384)
-    put(128,[(256,4,1,pc.FRAME[0]),(257,4,1,pc.FRAME[1]),(258,3,1,16),
+    put(128,[(256,4,1,frame_size[0]),(257,4,1,frame_size[1]),(258,3,1,16),
              (259,3,1,1),(262,3,1,32803),(273,4,1,offset),(277,3,1,1),
-             (278,4,1,pc.FRAME[1]),(279,4,1,count)])
-    put(384,[(256,4,1,pc.PREVIEW[0]),(257,4,1,pc.PREVIEW[1]),(259,3,1,7),
+             (278,4,1,frame_size[1]),(279,4,1,count)])
+    put(384,[(256,4,1,preview_size[0]),(257,4,1,preview_size[1]),(259,3,1,7),
              (273,4,1,len(header)),(279,4,1,len(preview))])
     with path.open('xb') as f:
         f.write(header+preview)
@@ -65,22 +66,25 @@ def sample_dng(path, preview):
 
 class PairTest(unittest.TestCase):
     def setUp(self):
+        self.setup_pair((7296, 5472), (960, 720))
+
+    def setup_pair(self, frame_size, preview_size):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         folder = self.root/'DCIM/DJI_001'
         folder.mkdir(parents=True)
         self.j, self.d = (folder/(STEM+e) for e in ('.JPG','.DNG'))
-        self.orig,self.thumb,self.preview,off=sample_jpg()
+        self.orig,self.thumb,self.preview,off=sample_jpg(frame_size,preview_size)
         self.j.write_bytes(self.orig)
-        doff=sample_dng(self.d,self.preview)
+        doff=sample_dng(self.d,self.preview,frame_size,preview_size)
         side=self.root/'MISC/THM/DJI_001'
         side.mkdir(parents=True)
         self.scr, self.thm = (side/(STEM+e) for e in ('.SCR','.THM'))
         self.scr.write_bytes(self.preview)
         self.thm.write_bytes(self.thumb)
         self.db = self.root/'MISC/AC004.db'
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.executescript('''CREATE TABLE version_table(version INT);
                 INSERT INTO version_table VALUES (19);
                 CREATE TABLE gis_info_table (file_name TEXT,uuid INT,dcf_index INT,result INT,image_index INT,file_type INT);
@@ -113,8 +117,36 @@ class PairTest(unittest.TestCase):
         self.assertEqual((self.scr.read_bytes(),self.thm.read_bytes()),(self.preview,self.thumb))
         self.assertFalse(list(self.j.parent.glob('.magiclapse-preview-*')))
 
+    def test_accepts_matching_geometry_without_fixed_resolution(self):
+        for size, preview_size in (((4000, 2256), (1280, 720)),
+                                   ((8000, 4512), (1280, 720)),
+                                   ((3072, 3072), (720, 720))):
+            with self.subTest(size=size, preview_size=preview_size):
+                self.setup_pair(size, preview_size)
+                exp = self.prepared()
+                exp.apply(lambda: None)
+                scan, eoi, _, _, preview, *_ = pc.jpg_layout(self.j.read_bytes())
+                self.assertEqual(eoi, scan + 2)
+                self.assertEqual(pc.jpeg_header(exp.result)[1], size)
+                self.assertEqual(pc.jpeg_header(preview)[1], preview_size)
+                self.assertEqual(preview, self.preview)
+                self.assertEqual(pc.current_version(self.d), self.stamps[1])
+
+    def test_rejects_dng_dimensions_inconsistent_with_own_data(self):
+        for ifd_at, width, error in ((128, 7295, 'DNG raw strip size'),
+                                     (384, 959, 'DNG preview dimensions')):
+            with self.subTest(ifd_at=ifd_at):
+                self.setup_pair((7296, 5472), (960, 720))
+                with self.d.open('r+b') as f:
+                    f.seek(ifd_at + 2 + 8)  # first entry is ImageWidth, stored inline
+                    f.write(struct.pack('<I', width))
+                self.stamps = tuple(map(pc.current_version,(self.j,self.d)))
+                with self.assertRaisesRegex(ValueError, error):
+                    self.prepared()
+                self.assertEqual(self.j.read_bytes(), self.orig)
+
     def test_absent_then_locked_index_waits(self):
-        with sqlite3.connect(self.db,timeout=0) as writer:
+        with closing(sqlite3.connect(self.db,timeout=0)) as writer, writer:
             writer.execute('BEGIN EXCLUSIVE')
             with self.assertRaises(pc.Pending):
                 self.index.rows(self.j,self.d)
@@ -125,11 +157,11 @@ class PairTest(unittest.TestCase):
         self.assertEqual(self.j.read_bytes(),self.orig)
 
     def test_rejects_stale_index_and_mismatched_actual_preview(self):
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             c.execute('UPDATE image_info_table SET scr_offset=scr_offset+1 WHERE ID=1')
         with self.assertRaisesRegex(ValueError,'stock JPG index is stale'):
             self.prepared()
-        with sqlite3.connect(self.db) as c:
+        with closing(sqlite3.connect(self.db)) as c, c:
             c.execute('UPDATE image_info_table SET scr_offset=scr_offset-1 WHERE ID=1')
         self.scr.write_bytes(self.preview[:-1]+b'!')
         with self.assertRaisesRegex(ValueError,'stock .SCR differs'):
