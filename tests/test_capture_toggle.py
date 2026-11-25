@@ -1,3 +1,10 @@
+import concurrent.futures
+import json
+from pathlib import Path
+import select
+import socket
+import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, mock_open, patch
 
@@ -14,8 +21,11 @@ class CaptureToggleTest(unittest.TestCase):
         camera.prepare.return_value = (True, "")
         camera.profile.return_value = 5
         commands = iter(("enable 1", "startdelay", "enable 0", "stop", "enable 0"))
-        snapshots, saved = [], []
+        snapshots, saved, published = [], [], []
         listener = Mock()
+        report = Mock()
+        enable_sock = Mock()
+        enable_sock.recvfrom.side_effect = BlockingIOError
 
         def next_command():
             try:
@@ -23,8 +33,9 @@ class CaptureToggleTest(unittest.TestCase):
             except StopIteration:
                 raise EndOfInput from None
 
-        def snapshot(_):
+        def snapshot(*_):
             snapshots.append(listener.call_args.kwargs["args"][0].copy())
+            published.append(report.call_args.args[4])
 
         with (
             patch.object(ml, "Camera", return_value=camera),
@@ -32,20 +43,77 @@ class CaptureToggleTest(unittest.TestCase):
             patch.object(ml.os, "makedirs"),
             patch.object(ml, "read_cmd", side_effect=next_command),
             patch.object(ml, "log"),
-            patch.object(ml, "write_status"),
+            patch.object(ml, "write_status", report),
             patch.object(ml.threading, "Thread", listener),
             patch.object(ml.time, "monotonic", return_value=100.0),
-            patch.object(ml.time, "sleep", side_effect=snapshot),
+            patch.object(ml.select, "select", side_effect=snapshot),
             patch.object(ml.json, "dump", side_effect=lambda cfg, _: saved.append(cfg["enabled"])),
             self.assertRaises(EndOfInput),
         ):
-            ml.main()
+            ml.run(enable_sock)
 
         self.assertEqual([(s["enabled"], s["running"]) for s in snapshots],
                          [(True, False), (True, True), (True, True),
                           (True, False), (False, False)])
         self.assertEqual(saved, [1, 0])
+        self.assertEqual(published, [True, True, True, True, False])
         camera.close.assert_called_once_with()
+
+    def test_enable_socket_wakes_wait_and_acks_published_config(self):
+        scratch = Path(".agent-work/tmp")
+        scratch.mkdir(parents=True, exist_ok=True)
+        waiting = threading.Event()
+        stop = threading.Event()
+        real_select = select.select
+
+        def wait_for_enable(readable, writable, exceptional, timeout):
+            self.assertEqual(timeout, 0.25)
+            waiting.set()
+            # 扩大等待窗口，测试必须由 socket 就绪唤醒，而非碰巧等到定时轮询。
+            return real_select(readable, writable, exceptional, 3)
+
+        def run_daemon():
+            def wait_or_stop(*args):
+                if stop.is_set():
+                    raise EndOfInput
+                return wait_for_enable(*args)
+
+            with patch.object(ml.select, "select", side_effect=wait_or_stop):
+                try:
+                    ml.main()
+                except EndOfInput:
+                    pass
+
+        with tempfile.TemporaryDirectory(dir=scratch, prefix="enable-") as root:
+            path = Path(root)
+            with (
+                patch.object(ml, "RUN", str(path / "r")),
+                patch.object(ml, "CFG_DIR", str(path / "c")),
+                patch.object(ml, "key_monitor"),
+                patch.object(ml, "Camera") as camera,
+                concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor,
+                socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client,
+            ):
+                camera.return_value.device = None
+                client.bind(str(path / "client"))
+                client.settimeout(2)
+                server = str(path / "r" / "enable.sock")
+                worker = executor.submit(run_daemon)
+                try:
+                    self.assertTrue(waiting.wait(2))
+                    for value in (b"1", b"0"):
+                        client.sendto(value, server)
+                        self.assertEqual(client.recv(16), b"ack")
+                        cfg = json.loads((path / "c" / "config.json").read_text())
+                        status = json.loads((path / "r" / "status.json").read_text())
+                        self.assertEqual(cfg["enabled"], int(value))
+                        self.assertEqual(status["enabled"], int(value))
+                    camera.return_value.connect.assert_not_called()
+                finally:
+                    stop.set()
+                    if waiting.is_set():
+                        client.sendto(b"stop-test", server)
+                    worker.result(timeout=4)
 
     def test_record_key_can_stop_with_config_off(self):
         event = ml.struct.pack("<qqHHI", 0, 0, 1, 0x163, 1)

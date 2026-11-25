@@ -6,12 +6,16 @@
 #include "sha256.h"
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #ifndef ML_REAL_IMAGE_PLUGIN
@@ -32,6 +36,7 @@ static const uint32_t *ew_update_cycle;
 static int menu_mode;
 static char state_dir[256];
 static _Atomic int attached;
+static int enable_wake_fd=-1;
 
 static void load_original(void) {
     real_library=dlopen(ML_REAL_IMAGE_PLUGIN,RTLD_NOW|RTLD_LOCAL|RTLD_NODELETE);
@@ -100,6 +105,35 @@ static void send_daemon(const char *cmd) {
     char path[320];
     snprintf(path,sizeof(path),"%s/cmd",ML_DAEMON_DIR);
     write_file_atomic(path,cmd,(int)strlen(cmd));
+}
+
+void ml_request_enable(int enabled) {
+    atomic_store(&ml_status.enable_request,enabled);
+    if(enable_wake_fd>=0) {
+        const uint64_t one=1;
+        (void)write(enable_wake_fd,&one,sizeof(one)); /* 非阻塞；已有唤醒时不必排第二次 */
+    }
+}
+
+/* 用独立 socket 发送开关。ACK 只唤醒 worker；显示仍来自 status.json。 */
+static void send_enable(int enabled) {
+    int fd=socket(AF_UNIX,SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
+    int sent=0;
+    if(fd>=0) {
+        struct sockaddr_un local={.sun_family=AF_UNIX};
+        const struct sockaddr_un server={.sun_family=AF_UNIX,.sun_path=ML_DAEMON_DIR "/enable.sock"};
+        char value=enabled?'1':'0';
+        /* Linux 自动分配本地抽象地址，允许收 ACK，且不在 /run 留客户端文件。 */
+        if(!bind(fd,(struct sockaddr *)&local,sizeof(local.sun_family))
+           && !connect(fd,(const struct sockaddr *)&server,sizeof(server))
+           && send(fd,&value,1,0)==1) {
+            sent=1;
+            struct pollfd reply={fd,POLLIN,0};
+            (void)poll(&reply,1,200); /* 正常立刻返回；超时只恢复常规读取，不重复发送 */
+        }
+        close(fd);
+    }
+    if(!sent)send_daemon(enabled?"enable 1\n":"enable 0\n"); /* 兼容旧 daemon */
 }
 
 static void *report_worker(void *unused) {
@@ -183,7 +217,7 @@ static void *report_worker(void *unused) {
         int ival=atomic_exchange(&ml_status.interval_request,0);
         if(ival>0){char c[32];int l=snprintf(c,sizeof(c),"interval %d\n",ival);send_daemon(c);(void)l;}
         int en=atomic_exchange(&ml_status.enable_request,-1);
-        if(en>=0){char c[32];int l=snprintf(c,sizeof(c),"enable %d\n",en);send_daemon(c);(void)l;}
+        if(en>=0)send_enable(en);
         if(atomic_exchange(&ml_status.profile_request,0))
             send_daemon("profile\n");   /* 面板打开：daemon 一次性短连接实读档位 */
         int req=atomic_exchange(&ml_status.start_request,0);
@@ -227,7 +261,11 @@ static void *report_worker(void *unused) {
             }
             if(!req)atomic_store(&ml_status.shoot_busy,0);
         }
-        usleep(500000);
+        struct pollfd wake={enable_wake_fd,POLLIN,0};
+        if(poll(&wake,1,500)>0 && (wake.revents&POLLIN)) {
+            uint64_t count;
+            (void)read(enable_wake_fd,&count,sizeof(count));
+        }
     }
     return NULL;
 }
@@ -274,8 +312,13 @@ static void attach_extension(void) {
        worker 都会向 daemon 发一条 "enable 0"，静默关掉持久化配置 */
     atomic_store(&ml_status.enable_request,-1);
     if(ml_ui_prepare()) {atomic_store(&ml_status.error,2);menu_mode=0;return;}
+    enable_wake_fd=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
     pthread_t worker;
-    if(pthread_create(&worker,NULL,report_worker,NULL))return;
+    if(pthread_create(&worker,NULL,report_worker,NULL)) {
+        if(enable_wake_fd>=0)close(enable_wake_fd);
+        enable_wake_fd=-1;
+        return;
+    }
     pthread_detach(worker);
     atomic_thread_fence(memory_order_release);
     register_event(ew_context,user_event,NULL,NULL);

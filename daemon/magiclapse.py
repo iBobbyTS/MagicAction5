@@ -3,6 +3,7 @@
 
 协议（/run/magiclapse/）:
   cmd          ← GUI 写（原子改名）: "start <秒>" / "stop" / "interval <秒>" / "profile"
+  enable.sock  ← 开关 Unix 数据报 b"0" / b"1"；b"ack" 通知 GUI 重读状态
   status.json  → {"running":.., "frames":.., "interval":.., "profile":.., "profile_at":..,
                   "state":"..."}
                  profile=当前 topmode 档位（5=普通拍照）；profile_at=该档位实读时的
@@ -18,6 +19,7 @@ import hashlib
 import json
 import os
 import select
+import socket
 import struct
 import threading
 import time
@@ -221,6 +223,19 @@ def key_monitor(state):
 def main():
     os.makedirs(RUN, exist_ok=True)
     os.makedirs(CFG_DIR, exist_ok=True)
+    path = RUN + "/enable.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as enable_sock:
+        try:
+            os.unlink(path)  # 清理上次进程退出留下的 socket 路径
+        except FileNotFoundError:
+            pass
+        enable_sock.bind(path)
+        os.chmod(path, 0o600)
+        enable_sock.setblocking(False)
+        run(enable_sock)
+
+
+def run(enable_sock):
     cfg = {"interval": 5, "enabled": 0}
     try:
         cfg.update(json.load(open(CFG_DIR + "/config.json")))
@@ -240,7 +255,8 @@ def main():
 
     def save_cfg():
         cfg["interval"], cfg["enabled"] = interval, int(enabled)
-        json.dump(cfg, open(CFG_DIR + "/config.json", "w"))
+        with open(CFG_DIR + "/config.json", "w") as f:
+            json.dump(cfg, f)
 
     log("daemon start, interval=%d enabled=%d" % (interval, enabled))
     write_status(False, 0, interval, "就绪", enabled, 0.0, profile)   # 清残留：重启后立即归零
@@ -249,6 +265,15 @@ def main():
     while True:
         now = time.monotonic()
         cmd = read_cmd()
+        enable_peer = None
+        if not cmd:
+            try:
+                payload, peer = enable_sock.recvfrom(16)
+                if payload in (b"0", b"1"):
+                    cmd = "enable " + payload.decode("ascii")
+                    enable_peer = peer
+            except BlockingIOError:
+                pass
         if cmd.startswith("interval "):
             try:
                 v = int(cmd.split()[1])
@@ -265,6 +290,9 @@ def main():
                 enabled = not enabled
             state["enabled"] = enabled
             save_cfg()
+            write_status(running, frames, interval, "已停止" if frames else "就绪",
+                         enabled, profile=profile, profile_at=profile_at)
+            last_status = time.monotonic()
             log("enable=%d" % enabled)
         elif cmd == "profile":
             # GUI 参数面板打开 → 按需一次性实读档位：短连接，取完即断。
@@ -325,6 +353,12 @@ def main():
                 log("stop frames=%d" % frames)
             # 空闲即断开：保持零 dcam 连接，关机流程不被相机服务逆转
             cam.close()
+        if enable_peer:
+            # 只通知 GUI 重读已发布状态；拍摄中拒绝时状态保持原样。
+            try:
+                enable_sock.sendto(b"ack", enable_peer)
+            except OSError:
+                pass  # GUI 可能已超时关闭自己的 socket，常规状态轮询仍有效
         # 档位轮询仅在有连接时进行（拍摄期间）；空闲零连接，不在此处 connect
         if cam.device and now - last_profile_poll >= 0.5:
             last_profile_poll = now
@@ -363,7 +397,7 @@ def main():
                          "拍摄中" if running else ("已停止" if frames else "就绪"),
                          enabled, next_at, profile, profile_at)
             last_status = time.monotonic()
-        time.sleep(0.1 if running else 0.25)
+        select.select([enable_sock], [], [], 0.1 if running else 0.25)
 
 
 if __name__ == "__main__":

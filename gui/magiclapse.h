@@ -54,7 +54,7 @@ typedef struct {
     _Atomic int profile_request;  /* UI 线程置位，worker 发 "profile" 指令后清零 */
     /* 快门接管（配置语义：enabled 时原生快门启停间隔拍摄） */
     _Atomic int enable_cfg;       /* daemon 上报的配置开关 */
-    _Atomic int enable_request;   /* GUI 线程置位 1/0，worker 写 cmd 后清零 */
+    _Atomic int enable_request;   /* GUI 线程置位 1/0，worker 取走后重置为 -1 */
     _Atomic int shutter_hooked;   /* 快门 slot 已置换 */
     /* 倒计时角标：daemon 下一拍 monotonic 时刻（微秒，与 clock_gettime 同基准） */
     _Atomic long shoot_next_us;
@@ -65,6 +65,7 @@ extern char ml_ui_debug[65536];
 extern _Atomic int ml_ui_debug_ready;
 
 int ml_ui_prepare(void);
+void ml_request_enable(int enabled);
 void ml_ui_tick(void *ew_context,int32_t *changed);
 
 /* 间隔阶梯（秒），与 daemon 共享语义 */

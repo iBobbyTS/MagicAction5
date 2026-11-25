@@ -7,6 +7,7 @@ char ml_ui_debug[65536];
 _Atomic int ml_ui_debug_ready;
 const int ml_intervals[]={5,10,20};
 const int ml_interval_count=3;
+void ml_request_enable(int enabled) {atomic_store(&ml_status.enable_request,enabled);}
 
 static int native_presses;
 static char label[32];

@@ -364,7 +364,7 @@ static void param_slot(void *self,void *sender) {
        || atomic_load(&ml_status.shoot_running))return;
     atomic_fetch_add(&ml_status.param_clicks,1);
     /* 只在空闲时改配置；显示等待 daemon 确认，不先翻转。 */
-    atomic_store(&ml_status.enable_request,!atomic_load(&ml_status.enable_cfg));
+    ml_request_enable(!atomic_load(&ml_status.enable_cfg));
 }
 /* 槽位随页面布局：横屏(712×400) 右下格；竖屏(400×712) 第 4 行。
    真按钮网格：横屏 2 列(x=356/532,y=104/228/…)、竖屏单列(x=108,y=104/236/368/…) */
