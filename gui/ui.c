@@ -80,43 +80,77 @@ static void *shutter_page;         /* hook 所在的 CameraCtrlPage（兼作 slo
 static size_t shutter_slot_off;    /* snapshot slot 在页面对象内的偏移 */
 static AcSlot original_snapshot;
 
-/* —— 主页面倒计时角标：拍摄运行时叠加在取景层（WebView 主界面之上） —— */
+/* —— 主页面间隔拍摄角标：空闲显示间隔，拍摄中显示倒计时 —— */
 static AcRect bounds_of(void *object);
+static void *pointer_at(void *object,size_t offset);
 static void *make_text(void *parent,AcRect rect,const char *text,uint32_t color);
 static void *find(void *type);
-static void *countdown,*countdown_text,*countdown_layer;
-static int countdown_shown=-999;   /* 当前显示的剩余秒（去重刷新） */
+static void *string(const char *text);
+static void interval_label(char *buf,size_t cap,int seconds);
+static void *capture_badge,*capture_badge_bg,*capture_badge_text,*capture_badge_layer;
+static int badge_running=-1,badge_seconds=-1; /* 去重刷新，区分间隔秒数与倒计时 */
 
 static long now_us(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC,&ts);
     return ts.tv_sec*1000000L+ts.tv_nsec/1000;
 }
-static void drop_countdown(void) {
-    if(countdown){
-        /* 正常停止：从挂载层移除；层已重建（父指针悬空）则只解锁交给 GC */
-        void *lv=find(ew.liveview_class);
-        if(lv && lv==countdown_layer)ew.remove(lv,countdown);
-        ew.unlock(countdown);countdown=NULL;
+static void mount_capture_badge(void *parent) {
+    if(!capture_badge) {
+        /* 只创建一次，未挂载时也保留这一组对象。 */
+        capture_badge=ew.new_object(ew.group_class,NULL);
+        ew.lock(capture_badge);
+        capture_badge_bg=ew.new_object(ew.rectangle_class,NULL);
+        ew.rectangle_color(capture_badge_bg,0x80101010);
+        ew.add(capture_badge,capture_badge_bg,0);
+        capture_badge_text=make_text(capture_badge,(AcRect){0},"…",0xff43d17a);
     }
-    countdown_text=NULL;countdown_shown=-999;
-}
-static void make_countdown(void *parent) {
     AcRect r=bounds_of(parent);
     int width=r.x2-r.x1,height=r.y2-r.y1;
-    const int badge_y=124;   /* 放在原厂曝光 EV 读数下方 */
-    countdown=ew.new_object(ew.group_class,NULL);
-    ew.lock(countdown);
-    ew.bounds(countdown,(AcRect){0,0,width,height});
-    void *bg=ew.new_object(ew.rectangle_class,NULL);
-    ew.bounds(bg,(AcRect){width-168,badge_y,width-8,badge_y+56});
-    ew.rectangle_color(bg,0x80101010);   /* 半透明黑底 */
-    ew.add(countdown,bg,0);
-    countdown_text=make_text(countdown,(AcRect){width-160,badge_y+8,width-16,badge_y+48},
-                             "…",0xff43d17a);
-    ew.add(parent,countdown,0);
-    countdown_layer=parent;
-    countdown_shown=-999;
+    const int badge_y=124;   /* 保持在原厂曝光 EV 读数下方 */
+    ew.bounds(capture_badge,(AcRect){0,0,width,height});
+    ew.bounds(capture_badge_bg,(AcRect){width-208,badge_y,width-8,badge_y+56});
+    ew.bounds(capture_badge_text,(AcRect){width-200,badge_y+8,width-16,badge_y+48});
+    /* 直到拆下角标前保持宿主有效，即使它已离开当前取景树。 */
+    ew.lock(parent);
+    ew.add(parent,capture_badge,0);
+    capture_badge_layer=parent;
+}
+static void update_capture_badge(void *liveview,int32_t *changed) {
+    int running=atomic_load(&ml_status.shoot_running);
+    int seconds=atomic_load(&ml_status.shoot_interval);
+    int visible=liveview && (running || (atomic_load(&ml_status.enable_cfg) && seconds>0));
+    if(capture_badge_layer && (!visible || liveview!=capture_badge_layer
+       || pointer_at(capture_badge,VIEW_PARENT)!=capture_badge_layer)) {
+        if(pointer_at(capture_badge,VIEW_PARENT)==capture_badge_layer)
+            ew.remove(capture_badge_layer,capture_badge);
+        ew.unlock(capture_badge_layer);
+        capture_badge_layer=NULL;
+        if(changed)*changed=1;
+    }
+    if(!visible)return;
+    if(!capture_badge_layer) {
+        mount_capture_badge(liveview);
+        if(changed)*changed=1;
+    }
+    if(running) {
+        long delta=atomic_load(&ml_status.shoot_next_us)-now_us();
+        seconds=delta>0?(int)((delta+999999)/1000000):0;
+    }
+    if(running==badge_running && seconds==badge_seconds)return;
+    char buf[48];
+    if(running) {
+        if(seconds>1)snprintf(buf,sizeof(buf),"下一张 %ds",seconds);
+        else snprintf(buf,sizeof(buf),"拍摄中…");
+    } else {
+        char value[24];
+        interval_label(value,sizeof(value),seconds);
+        snprintf(buf,sizeof(buf),"间隔：%s",value);
+    }
+    ew.text_string(capture_badge_text,string(buf));
+    badge_running=running;
+    badge_seconds=seconds;
+    if(changed)*changed=1;
 }
 
 static void snapshot_hook(void *self,void *sender) {
@@ -295,7 +329,6 @@ static int param_iv_shown=-1;      /* 间隔条当前显示的下标 */
 static int param_iv_acked=1;       /* daemon 间隔与本地下标一致（本地请求在途时锁定，防回跳） */
 static void cycle_interval(void);
 static void refresh_interval_text(void);
-static void interval_label(char *buf,size_t cap,int seconds);
 
 /* 显示优先级：拍摄中 > 配置开 > 关 */
 static int param_display_state(void) {
@@ -771,11 +804,7 @@ void ml_ui_tick(void *context,int32_t *changed) {
         atomic_store(&ml_status.root_width,r.x2-r.x1);
         atomic_store(&ml_status.root_height,r.y2-r.y1);
         inspect_menu(page,control);inspect_param();last_scan=now;
-        /* 倒计时角标生命周期：拍摄中创建/跟随 liveview 层重建，停止即撤 */
-        if(atomic_load(&ml_status.shoot_running)) {
-            if(countdown && liveview && countdown_layer!=liveview)drop_countdown();
-            if(!countdown && liveview)make_countdown(liveview);
-        } else if(countdown)drop_countdown();
+        update_capture_badge(liveview,changed);
     }
     if(gesture.active) {
         uint32_t elapsed=now-gesture.start;
@@ -838,20 +867,6 @@ void ml_ui_tick(void *context,int32_t *changed) {
             if(changed)*changed=1;
         }
     } else if(!panel) shown_running=-1;
-    /* 倒计时角标文本：本地时钟对 daemon next_at 每帧倒数 */
-    if(countdown_text) {
-        long next=atomic_load(&ml_status.shoot_next_us);
-        int remain=next?(int)((next-now_us()+999999)/1000000):0;
-        if(remain<0)remain=0;
-        if(remain!=countdown_shown) {
-            char buf[32];
-            if(remain>1)snprintf(buf,sizeof(buf),"下一张 %ds",remain);
-            else snprintf(buf,sizeof(buf),"拍摄中…");
-            ew.text_string(countdown_text,string(buf));
-            countdown_shown=remain;
-            if(changed)*changed=1;
-        }
-    }
     /* 参数面板小按钮：跟随 daemon（拍摄中/配置开/关）三态刷新 */
     if(param_value_text) {
         int state=param_display_state();

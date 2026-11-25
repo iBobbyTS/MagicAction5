@@ -23,6 +23,81 @@ static void *stub_string(const char *text,int32_t len) {
 static void stub_text(void *object,void *text) {(void)object;(void)text;}
 static void stub_color(void *object,uint32_t color) {(void)object;label_color=color;}
 
+static char badge_objects[6][VIEW_PARENT+sizeof(void *)];
+static int objects_created,badge_removals;
+static void *stub_object(void *type,void *autoobject) {
+    (void)type;(void)autoobject;
+    assert(objects_created<6);
+    return &badge_objects[objects_created++];
+}
+static void stub_lock(void *object) {(void)object;}
+static void stub_bounds(void *object,AcRect rect) {(void)object;(void)rect;}
+static void stub_add(void *parent,void *object,int32_t pos) {
+    (void)pos;
+    assert(!pointer_at(object,VIEW_PARENT));
+    memcpy((char *)object+VIEW_PARENT,&parent,sizeof(parent));
+}
+static void stub_remove(void *parent,void *object) {
+    assert(pointer_at(object,VIEW_PARENT)==parent);
+    void *none=NULL;
+    memcpy((char *)object+VIEW_PARENT,&none,sizeof(none));
+    badge_removals++;
+}
+static void *stub_resource(void *resource,void *type) {(void)type;return resource;}
+static void stub_font(void *object,void *font) {(void)object;(void)font;}
+
+static void test_capture_badge(void) {
+    char liveview[VIEW_BOUNDS+sizeof(AcRect)]={0};
+    AcRect bounds={0,0,712,400};
+    memcpy(liveview+VIEW_BOUNDS,&bounds,sizeof(bounds));
+    ew.new_object=stub_object;
+    ew.lock=ew.unlock=stub_lock;
+    ew.bounds=stub_bounds;
+    ew.add=stub_add;
+    ew.remove=stub_remove;
+    ew.rectangle_color=ew.text_alignment=stub_color;
+    ew.load_resource=stub_resource;
+    ew.text_font=stub_font;
+    int32_t changed=0;
+    atomic_store(&ml_status.shoot_interval,10);
+    update_capture_badge(liveview,&changed);
+    assert(!capture_badge && !changed);
+    atomic_store(&ml_status.enable_cfg,1);
+    update_capture_badge(liveview,&changed);
+    assert(capture_badge && changed && !strcmp(label,"间隔：10 秒"));
+    void *original_badge=capture_badge,*original_text=capture_badge_text;
+    changed=0;
+    update_capture_badge(liveview,&changed);
+    assert(!changed);
+    atomic_store(&ml_status.shoot_interval,60);
+    update_capture_badge(liveview,&changed);
+    assert(changed && !strcmp(label,"间隔：1 分"));
+    atomic_store(&ml_status.shoot_running,1);
+    atomic_store(&ml_status.shoot_next_us,now_us()+6000000);
+    update_capture_badge(liveview,NULL);
+    assert(!strncmp(label,"下一张 ",strlen("下一张 ")));
+    char next_liveview[VIEW_BOUNDS+sizeof(AcRect)]={0};
+    memcpy(next_liveview+VIEW_BOUNDS,&bounds,sizeof(bounds));
+    update_capture_badge(next_liveview,NULL);
+    assert(badge_removals==1 && pointer_at(original_badge,VIEW_PARENT)==next_liveview);
+    assert(capture_badge==original_badge && capture_badge_text==original_text);
+    update_capture_badge(NULL,NULL);
+    assert(badge_removals==2 && !pointer_at(original_badge,VIEW_PARENT));
+    atomic_store(&ml_status.shoot_next_us,0);
+    update_capture_badge(liveview,NULL);
+    assert(!strcmp(label,"拍摄中…"));
+    atomic_store(&ml_status.shoot_running,0);
+    update_capture_badge(liveview,NULL);
+    assert(!strcmp(label,"间隔：1 分"));
+    atomic_store(&ml_status.enable_cfg,0);
+    update_capture_badge(liveview,NULL);
+    assert(!pointer_at(original_badge,VIEW_PARENT) && badge_removals==3);
+    atomic_store(&ml_status.enable_cfg,1);
+    update_capture_badge(liveview,NULL);
+    assert(capture_badge==original_badge && capture_badge_text==original_text);
+    assert(pointer_at(original_badge,VIEW_PARENT)==liveview && objects_created==3);
+}
+
 int main(int argc,char **argv) {
     assert(argc==2);
     param_btn=&param_btn;
@@ -75,6 +150,8 @@ int main(int argc,char **argv) {
         atomic_store(&ml_status.enable_cfg,0);
         param_show_state(param_display_state());
         assert(!strcmp(label,"关"));
+    } else if(!strcmp(argv[1],"capture-badge")) {
+        test_capture_badge();
     } else {
         assert(0 && "unknown test case");
     }
