@@ -56,6 +56,7 @@ static struct {
     void (*native_load)(void *,void *);
     void (*open_settings)(void *,void *);
     void (*native_snapshot)(void *,void *);
+    uint8_t (*is_normal_photo)(void *);
     void *pannel_class,*dtbtn_class,*aod_class,*adv_text_class;
     void (*group_visible)(void *,int32_t);
     void (*pannel_show)(void *);
@@ -119,7 +120,10 @@ static void mount_capture_badge(void *parent) {
 static void update_capture_badge(void *liveview,int32_t *changed) {
     int running=atomic_load(&ml_status.shoot_running);
     int interval=atomic_load(&ml_status.shoot_interval);
-    int visible=liveview && (running || (atomic_load(&ml_status.enable_cfg) && interval>0));
+    /* 原厂普通拍照谓词只读 GUI 已订阅的 CapMode；不向 daemon 请求档位。
+       在已校验的固件上它不使用 self；符号不可用时只隐藏角标。 */
+    int visible=liveview && (running || (atomic_load(&ml_status.enable_cfg) && interval>0))
+        && ew.is_normal_photo && ew.is_normal_photo(NULL);
     if(capture_badge_layer && (!visible || liveview!=capture_badge_layer
        || pointer_at(capture_badge,VIEW_PARENT)!=capture_badge_layer)) {
         if(pointer_at(capture_badge,VIEW_PARENT)==capture_badge_layer)
@@ -294,6 +298,8 @@ int ml_ui_prepare(void) {
     RESOLVE(touch_point[2],"CoreQuadView__OnSetPoint3");
     RESOLVE(touch_point[3],"CoreQuadView__OnSetPoint4");
 #undef RESOLVE
+    void *symbol=dlsym(RTLD_DEFAULT,"ArchwayCamera_IsNormalPhoto");
+    memcpy(&ew.is_normal_photo,&symbol,sizeof(symbol));
     return 0;
 }
 

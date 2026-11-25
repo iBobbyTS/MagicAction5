@@ -45,6 +45,8 @@ static void stub_remove(void *parent,void *object) {
 }
 static void *stub_resource(void *resource,void *type) {(void)type;return resource;}
 static void stub_font(void *object,void *font) {(void)object;(void)font;}
+static uint8_t normal_photo;
+static uint8_t stub_normal_photo(void *self) {(void)self;return normal_photo;}
 
 static void test_capture_badge(void) {
     char liveview[VIEW_BOUNDS+sizeof(AcRect)]={0};
@@ -63,6 +65,12 @@ static void test_capture_badge(void) {
     update_capture_badge(liveview,&changed);
     assert(!capture_badge && !changed);
     atomic_store(&ml_status.enable_cfg,1);
+    update_capture_badge(liveview,&changed);
+    assert(!capture_badge && !changed); /* Unavailable native mode must be hidden. */
+    ew.is_normal_photo=stub_normal_photo;
+    update_capture_badge(liveview,&changed);
+    assert(!capture_badge && !changed); /* Enabled while starting outside photo mode. */
+    normal_photo=1;
     update_capture_badge(liveview,&changed);
     assert(capture_badge && changed && !strcmp(label,"间隔：10 秒"));
     void *original_badge=capture_badge,*original_text=capture_badge_text;
@@ -120,6 +128,24 @@ static void test_capture_badge(void) {
     update_capture_badge(liveview,NULL);
     assert(capture_badge==original_badge && capture_badge_text==original_text);
     assert(pointer_at(original_badge,VIEW_PARENT)==liveview && objects_created==3);
+    /* Switching modes can reuse the same native liveview object. */
+    normal_photo=0;
+    changed=0;
+    update_capture_badge(liveview,&changed);
+    assert(changed && !pointer_at(original_badge,VIEW_PARENT));
+    assert(atomic_load(&ml_status.enable_cfg)==1);
+    normal_photo=1;
+    update_capture_badge(liveview,NULL);
+    assert(pointer_at(original_badge,VIEW_PARENT)==liveview && objects_created==3);
+    assert(!strcmp(label,"间隔：1 分"));
+    atomic_store(&ml_status.shoot_running,1);
+    normal_photo=0;
+    update_capture_badge(liveview,NULL);
+    assert(!pointer_at(original_badge,VIEW_PARENT) && atomic_load(&ml_status.shoot_running)==1);
+    normal_photo=1;
+    update_capture_badge(liveview,NULL);
+    assert(pointer_at(original_badge,VIEW_PARENT)==liveview && objects_created==3);
+    assert(!strcmp(label,"拍摄中/1 分"));
 }
 
 int main(int argc,char **argv) {
