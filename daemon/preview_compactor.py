@@ -16,7 +16,6 @@ import secrets
 import time
 
 SOI, EOI = b'\xff\xd8', b'\xff\xd9'
-STEM = re.compile(r'DJI_[0-9]{14}_[0-9]{4}_D_A00')
 MARKER = re.compile(rb'\xff+([^\xff])')
 
 
@@ -184,7 +183,7 @@ FIRMWARE = {
     '/usr/lib/libimgdecoder.so': '53912fbe17b55fd5197e1be59c850efcdfa939f085d7f4c19295c94cfd6d7c79',
     '/usr/bin/dji_gui_on_disp0': '30eb933b1c2315984e150885124d277c13c1cef3194ba6c08cb3d4d1f6656db1',
 }
-Row = namedtuple('Row', 'path uuid dcf result iid thm_at thm_size scr_at scr_size')
+Row = namedtuple('Row', 'path uuid dcf result iid thm_at thm_size scr_at scr_size file_type')
 SQL_ROW = C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_int, C.POINTER(C.c_char_p), C.POINTER(C.c_char_p))
 
 
@@ -263,9 +262,9 @@ class Index:
             check(self.lib.sqlite3_open_v2(os.fsencode(self.db), C.byref(conn), 1, None))
             require(self.lib.sqlite3_db_readonly(conn, b'main') == 1, 'index not read-only')
             sql = '''SELECT gi.file_name,gi.uuid,gi.dcf_index,gi.result,im.ID,
-                            im.thm_offset,im.thm_size,im.scr_offset,im.scr_size
+                            im.thm_offset,im.thm_size,im.scr_offset,im.scr_size,gi.file_type
                      FROM gis_info_table gi JOIN image_info_table im ON im.ID=gi.image_index
-                     CROSS JOIN version_table v WHERE v.version=19 AND gi.file_type=1
+                     CROSS JOIN version_table v WHERE v.version=19
                      AND gi.file_name COLLATE BINARY IN ({}, {}) LIMIT 3;'''.format(quoted(jpg), quoted(dng))
             check(self.lib.sqlite3_exec(conn, sql.encode(), add, None, None))
         finally:
@@ -277,7 +276,9 @@ class Index:
         by_path = {os.fsdecode(row[0]): Row(os.fsdecode(row[0]), *(int(c) for c in row[1:])) for row in found}
         require(set(by_path) == {str(jpg), str(dng)}, 'index paths do not match')
         j, d = by_path[str(jpg)], by_path[str(dng)]
-        require(j.result == d.result == 0 and j.uuid == d.uuid != 0 and j.dcf == d.dcf > 0
+        # Stock schema 19 uses 1 for ordinary photo pairs and 3 for each burst frame.
+        require(j.file_type == d.file_type and j.file_type in (1, 3)
+                and j.result == d.result == 0 and j.uuid == d.uuid != 0 and j.dcf == d.dcf > 0
                 and j.iid > 0 and d.iid > 0 and j.iid != d.iid, 'no shared successful exposure')
         return j, d
 
@@ -403,9 +404,13 @@ MODIFY, ATTRIB, CLOSE = 0x2, 0x4, 0x8
 MOVED_FROM, MOVED_TO, CREATE, DELETE = 0x40, 0x80, 0x100, 0x200
 INVALID = 0x400 | 0x800 | 0x2000 | 0x4000 | 0x8000
 ISDIR = 0x40000000
-PHOTO = re.compile(STEM.pattern + r'\.(?:JPG|DNG)')
 DCF_DIR = re.compile(r'DJI_[0-9]{3}')
 IN_EVENT = struct.Struct('=iIII')
+
+
+def is_photo(path):
+    # The complete stem, including a burst frame suffix, identifies the pair.
+    return path.suffix in ('.JPG', '.DNG')
 
 
 class PairQueue:
@@ -414,7 +419,7 @@ class PairQueue:
         self.protected, self.waiting = set(), {}
 
     def event(self, path, mask, stamp, now):
-        if not PHOTO.fullmatch(path.name):
+        if not is_photo(path):
             return
         jpg = path.with_suffix('.JPG')
         if jpg in self.protected:
@@ -511,7 +516,7 @@ def watch_media(media, apply=False, seconds=None, once=False):
             watch.add(folder)
             # At startup or a rollover, anything already present is outside our observed lifetime.
             for p in folder.iterdir():
-                if PHOTO.fullmatch(p.name):
+                if is_photo(p):
                     queue.protected.add(p.with_suffix('.JPG'))
 
     def drain(wait):
@@ -522,7 +527,7 @@ def watch_media(media, apply=False, seconds=None, once=False):
                 if mask & ISDIR and DCF_DIR.fullmatch(name) and mask & (CREATE|MOVED_TO):
                     add(p)
                 continue
-            if mask & ISDIR or not PHOTO.fullmatch(name):
+            if mask & ISDIR or not is_photo(p):
                 continue
             stamp = None
             if mask & CLOSE:

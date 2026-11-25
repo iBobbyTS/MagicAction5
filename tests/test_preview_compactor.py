@@ -68,19 +68,19 @@ class PairTest(unittest.TestCase):
     def setUp(self):
         self.setup_pair((7296, 5472), (960, 720))
 
-    def setup_pair(self, frame_size, preview_size):
+    def setup_pair(self, frame_size, preview_size, stem=STEM, file_type=1):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         folder = self.root/'DCIM/DJI_001'
         folder.mkdir(parents=True)
-        self.j, self.d = (folder/(STEM+e) for e in ('.JPG','.DNG'))
+        self.j, self.d = (folder/(stem+e) for e in ('.JPG','.DNG'))
         self.orig,self.thumb,self.preview,off=sample_jpg(frame_size,preview_size)
         self.j.write_bytes(self.orig)
         doff=sample_dng(self.d,self.preview,frame_size,preview_size)
         side=self.root/'MISC/THM/DJI_001'
         side.mkdir(parents=True)
-        self.scr, self.thm = (side/(STEM+e) for e in ('.SCR','.THM'))
+        self.scr, self.thm = (side/(stem+e) for e in ('.SCR','.THM'))
         self.scr.write_bytes(self.preview)
         self.thm.write_bytes(self.thumb)
         self.db = self.root/'MISC/AC004.db'
@@ -89,7 +89,8 @@ class PairTest(unittest.TestCase):
                 INSERT INTO version_table VALUES (19);
                 CREATE TABLE gis_info_table (file_name TEXT,uuid INT,dcf_index INT,result INT,image_index INT,file_type INT);
                 CREATE TABLE image_info_table (ID INTEGER PRIMARY KEY,thm_offset INT,thm_size INT,scr_offset INT,scr_size INT);''')
-            conn.executemany('INSERT INTO gis_info_table VALUES (?,123,456,0,?,1)',[(str(self.j),1),(str(self.d),2)])
+            conn.executemany('INSERT INTO gis_info_table VALUES (?,123,456,0,?,?)',
+                             [(str(self.j),1,file_type),(str(self.d),2,file_type)])
             conn.executemany('INSERT INTO image_info_table VALUES (?,?,?,?,?)',
                              [(1,self.orig.index(self.thumb),len(self.thumb),off,len(self.preview)),
                               (2,0,0,doff,len(self.preview))])
@@ -131,6 +132,20 @@ class PairTest(unittest.TestCase):
                 self.assertEqual(pc.jpeg_header(preview)[1], preview_size)
                 self.assertEqual(preview, self.preview)
                 self.assertEqual(pc.current_version(self.d), self.stamps[1])
+
+    def test_burst_requires_two_successful_rows_for_its_own_files(self):
+        self.setup_pair((4000, 2256), (1280, 720), stem=STEM+'_005', file_type=3)
+        pair = self.prepared()
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute('UPDATE gis_info_table SET result=1 WHERE file_name=?', (str(self.d),))
+        with self.assertRaisesRegex(ValueError, 'no shared successful exposure'):
+            self.prepared()
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute('UPDATE gis_info_table SET result=0, file_type=1 WHERE file_name=?', (str(self.d),))
+        with self.assertRaisesRegex(ValueError, 'no shared successful exposure'):
+            self.prepared()
+        self.assertEqual(self.j.read_bytes(), self.orig)
+        self.assertLess(len(pair.result), len(self.orig))
 
     def test_rejects_dng_dimensions_inconsistent_with_own_data(self):
         for ifd_at, width, error in ((128, 7295, 'DNG raw strip size'),
@@ -205,6 +220,20 @@ class PairQueueTest(unittest.TestCase):
         self.assertIsNone(q.closed(jpg))
         q.event(jpg,pc.CREATE,None,3)
         self.assertNotIn(jpg,q.waiting)
+
+    def test_pairs_by_full_stem_not_camera_filename_pattern(self):
+        folder = Path('/volume/DCIM/DJI_001')
+        for stem in (STEM, 'other photo'):
+            with self.subTest(stem=stem):
+                first, second = (folder/(stem+s+'.JPG') for s in ('_001', '_002'))
+                q = pc.PairQueue()
+                q.event(first, pc.CREATE|pc.CLOSE, 1, 0)
+                q.event(second.with_suffix('.DNG'), pc.CREATE|pc.CLOSE, 2, 0)
+                self.assertFalse(list(q.due(1)))
+                q.event(first.with_suffix('.DNG'), pc.CREATE|pc.CLOSE, 3, 1)
+                self.assertEqual([p for p,_ in q.due(2)], [first])
+                q.event(second, pc.CREATE|pc.CLOSE, 4, 2)
+                self.assertEqual([p for p,_ in q.due(3)], [first, second])
 
     def test_historical_pair_never_retried(self):
         jpg = Path('/volume/DCIM/DJI_001')/(STEM+'.JPG')
