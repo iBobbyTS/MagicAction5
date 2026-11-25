@@ -218,8 +218,6 @@ static void *report_worker(void *unused) {
         if(ival>0){char c[32];int l=snprintf(c,sizeof(c),"interval %d\n",ival);send_daemon(c);(void)l;}
         int en=atomic_exchange(&ml_status.enable_request,-1);
         if(en>=0)send_enable(en);
-        if(atomic_exchange(&ml_status.profile_request,0))
-            send_daemon("profile\n");   /* 面板打开：daemon 一次性短连接实读档位 */
         int req=atomic_exchange(&ml_status.start_request,0);
         if(req==1 || req==2) {
             atomic_store(&ml_status.shoot_busy,1);
@@ -237,21 +235,14 @@ static void *report_worker(void *unused) {
                && !parse_status(dbuf,"interval",&interval)) {
                 atomic_store(&ml_status.shoot_frames,frames);
                 atomic_store(&ml_status.shoot_interval,interval);
-                if(parse_status(dbuf,"enabled",&enabled)==0)
-                    atomic_store(&ml_status.enable_cfg,enabled?1:0);
-                /* 档位：只存实读值+时间戳，采纳与否由 UI 按 profile_at 判定 */
-                int profile=-1;
-                if(parse_status(dbuf,"profile",&profile)==0)
-                    atomic_store(&ml_status.daemon_profile,profile);
-                long pat_us=0;
-                if(parse_status_float_us(dbuf,"profile_at",&pat_us)==0)
-                    atomic_store(&ml_status.profile_at_us,pat_us);
-                /* 和 profile_at 一样使用共同的 CLOCK_MONOTONIC 基准；
-                   重读同一份 status 不能把已过期的倒计时往后推。 */
+                int have_enabled=parse_status(dbuf,"enabled",&enabled)==0;
+                if(have_enabled)atomic_store(&ml_status.enable_cfg,enabled?1:0);
+                /* 使用共同的 CLOCK_MONOTONIC 基准；重读同一份 status 不推迟倒计时。 */
                 long next_us=0;
                 if(running)parse_status_float_us(dbuf,"next_at",&next_us);
                 atomic_store(&ml_status.shoot_next_us,next_us);
                 atomic_store(&ml_status.shoot_running,running?1:0);
+                if(have_enabled && interval>0)atomic_store(&ml_status.param_config_ready,1);
                 if(!req)atomic_store(&ml_status.shoot_busy,0);
             }
         } else {

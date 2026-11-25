@@ -117,13 +117,16 @@ static void mount_capture_badge(void *parent) {
     ew.add(parent,capture_badge,0);
     capture_badge_layer=parent;
 }
+/* 原厂普通拍照谓词读取 GUI 已订阅的 CapMode；在已校验的固件上不使用 self。
+   符号不可用时不显示依赖普通拍照模式的界面。 */
+static int is_normal_photo(void) {
+    return ew.is_normal_photo && ew.is_normal_photo(NULL);
+}
 static void update_capture_badge(void *liveview,int32_t *changed) {
     int running=atomic_load(&ml_status.shoot_running);
     int interval=atomic_load(&ml_status.shoot_interval);
-    /* 原厂普通拍照谓词只读 GUI 已订阅的 CapMode；不向 daemon 请求档位。
-       在已校验的固件上它不使用 self；符号不可用时只隐藏角标。 */
     int visible=liveview && (running || (atomic_load(&ml_status.enable_cfg) && interval>0))
-        && ew.is_normal_photo && ew.is_normal_photo(NULL);
+        && is_normal_photo();
     if(capture_badge_layer && (!visible || liveview!=capture_badge_layer
        || pointer_at(capture_badge,VIEW_PARENT)!=capture_badge_layer)) {
         if(pointer_at(capture_badge,VIEW_PARENT)==capture_badge_layer)
@@ -474,24 +477,11 @@ static int view_in_group(void *group,void *view) {
     return 0;
 }
 
-/* 档位按需查询握手（空闲零 dcam 的关机回归修复）：
-   daemon 不再常连轮询档位，面板打开瞬间由 UI 发 "profile" 指令，
-   daemon 短连接实读一次即断；UI 只在实读时间戳新于请求时刻时采纳，
-   面板关闭即复位 —— 换档后陈旧档位绝不会让选项在他档面板闪现。 */
-static int profile_state;      /* 0=待发起 1=已发待回 2=本次面板会话已有结论 */
-static long profile_req_us;    /* 发起请求时的本地 monotonic 微秒 */
-static uint32_t profile_ask_ms;/* 发起时刻（ew ticks，仅超时重发用） */
-static long mono_us(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC,&ts);
-    return (long)ts.tv_sec*1000000+ts.tv_nsec/1000;
-}
-static void inspect_param(void) {
+static void inspect_param(int32_t *changed) {
     void *pannel=find(ew.pannel_class);
     if(!pannel) {
         param_pannel=NULL;drop_param_button();
-        profile_state=0;
-        if(atomic_load(&ml_status.photo_mode))atomic_store(&ml_status.photo_mode,0);
+        atomic_store(&ml_status.photo_mode,0);
         return;
     }
     if(pannel!=param_pannel) {param_pannel=pannel;drop_param_button();}
@@ -501,27 +491,23 @@ static void inspect_param(void) {
     /* Pannel flags bit0 = 可见；显隐跟随（挂 Pannel 内部本可继承显隐，
        但整页移除时按钮随页消失，此处统一管理显示条件） */
     int pvisible=(int_at(pannel,0x40)&1)!=0;
-    /* 档位握手：面板可见才查询；采纳条件 = 实读数据新于请求时刻 */
-    if(pvisible) {
-        if(profile_state==1) {
-            if(atomic_load(&ml_status.profile_at_us)>profile_req_us) {
-                profile_state=2;
-                atomic_store(&ml_status.photo_mode,
-                    atomic_load(&ml_status.daemon_profile)==5);
-            } else if(ew.ticks()-profile_ask_ms>1500) {   /* daemon 忙/未起：重发 */
-                profile_req_us=mono_us();profile_ask_ms=ew.ticks();
-                atomic_store(&ml_status.profile_request,1);
-            }
-        } else if(profile_state==0) {
-            profile_state=1;
-            profile_req_us=mono_us();profile_ask_ms=ew.ticks();
-            atomic_store(&ml_status.profile_request,1);
+    int photo=pvisible && is_normal_photo();
+    atomic_store(&ml_status.photo_mode,photo);
+    int n=count_class_children(pannel,ew.dtbtn_class);
+    /* 结构无法区分照片/延时，模式以原厂 GUI 为准。原厂条目与配置初值
+       均就绪才挂载；条目数仍用于防止布局重叠。 */
+    int want=photo && n>0 && n<=4 && atomic_load(&ml_status.param_config_ready);
+    if(param_strip || want) {
+        /* 在首次创建间隔条前先同步；本地调档在途时仍不回跳。 */
+        int di=atomic_load(&ml_status.shoot_interval);
+        int idx_now=atomic_load(&ml_status.interval_idx);
+        if(di>0 && di==ml_intervals[idx_now])param_iv_acked=1;
+        else if(param_iv_acked && di>0) {
+            for(int i=0;i<ml_interval_count;i++)
+                if(ml_intervals[i]==di){atomic_store(&ml_status.interval_idx,i);break;}
+            refresh_interval_text();
         }
     }
-    int n=count_class_children(pannel,ew.dtbtn_class);
-    /* 仅普通拍照档（上面握手采纳的 photo_mode）：照片/延时面板条目相同（曝光/白平衡/格式），
-       结构无法区分（EW 树无档位签名，档位差异都在 WebView 层）；视频 6 满格亦隐藏防重叠 */
-    int want=pvisible && n>0 && n<=4 && atomic_load(&ml_status.photo_mode);
     if(want && !param_btn) {
         make_param_button(pannel);
     }
@@ -533,7 +519,7 @@ static void inspect_param(void) {
         if(r.x1!=slot.x1||r.y1!=slot.y1||r.x2!=slot.x2||r.y2!=slot.y2)
             ew.bounds(param_btn,slot);
         ew.group_visible(param_btn,want);
-        atomic_store(&ml_status.param_visible,want);
+        if(atomic_exchange(&ml_status.param_visible,want)!=want && changed)*changed=1;
     }
     if(param_strip) {
         AcRect ss=param_strip_rect(pannel);
@@ -541,16 +527,6 @@ static void inspect_param(void) {
         if(sr.x1!=ss.x1||sr.y1!=ss.y1||sr.x2!=ss.x2||sr.y2!=ss.y2)
             ew.bounds(param_strip,ss);
         ew.group_visible(param_strip,want);
-        /* daemon 间隔回同步（仅稳态）：daemon 跟上本地值 → 解锁；解锁状态下
-           daemon 值变化（外部改动/重启初始化）→ 才回写下标 */
-        int di=atomic_load(&ml_status.shoot_interval);
-        int idx_now=atomic_load(&ml_status.interval_idx);
-        if(di>0 && di==ml_intervals[idx_now])param_iv_acked=1;
-        else if(param_iv_acked && di>0) {
-            for(int i=0;i<ml_interval_count;i++)
-                if(ml_intervals[i]==di){atomic_store(&ml_status.interval_idx,i);break;}
-            refresh_interval_text();
-        }
         if(atomic_load(&ml_status.interval_idx)!=param_iv_shown)param_iv_show();
     }
 }
@@ -807,7 +783,7 @@ void ml_ui_tick(void *context,int32_t *changed) {
         AcRect r=bounds_of(liveview?liveview:root_object);
         atomic_store(&ml_status.root_width,r.x2-r.x1);
         atomic_store(&ml_status.root_height,r.y2-r.y1);
-        inspect_menu(page,control);inspect_param();last_scan=now;
+        inspect_menu(page,control);inspect_param(changed);last_scan=now;
         update_capture_badge(liveview,changed);
     }
     if(gesture.active) {
