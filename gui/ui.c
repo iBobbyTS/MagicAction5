@@ -104,14 +104,15 @@ static void drop_countdown(void) {
 static void make_countdown(void *parent) {
     AcRect r=bounds_of(parent);
     int width=r.x2-r.x1,height=r.y2-r.y1;
+    const int badge_y=124;   /* 放在原厂曝光 EV 读数下方 */
     countdown=ew.new_object(ew.group_class,NULL);
     ew.lock(countdown);
     ew.bounds(countdown,(AcRect){0,0,width,height});
     void *bg=ew.new_object(ew.rectangle_class,NULL);
-    ew.bounds(bg,(AcRect){width-168,68,width-8,124});
+    ew.bounds(bg,(AcRect){width-168,badge_y,width-8,badge_y+56});
     ew.rectangle_color(bg,0x80101010);   /* 半透明黑底 */
     ew.add(countdown,bg,0);
-    countdown_text=make_text(countdown,(AcRect){width-160,76,width-16,116},
+    countdown_text=make_text(countdown,(AcRect){width-160,badge_y+8,width-16,badge_y+48},
                              "…",0xff43d17a);
     ew.add(parent,countdown,0);
     countdown_layer=parent;
