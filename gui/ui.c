@@ -140,7 +140,7 @@ static void update_capture_badge(void *liveview,int32_t *changed) {
     if(running==badge_running && seconds==badge_seconds)return;
     char buf[48];
     if(running) {
-        if(seconds>1)snprintf(buf,sizeof(buf),"下一张 %ds",seconds);
+        if(seconds>0)snprintf(buf,sizeof(buf),"下一张 %ds",seconds);
         else snprintf(buf,sizeof(buf),"拍摄中…");
     } else {
         char value[24];

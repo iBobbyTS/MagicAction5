@@ -201,7 +201,6 @@ static void *report_worker(void *unused) {
             int running=0,frames=0,interval=0,enabled=0;
             if(!parse_status(dbuf,"running",&running) && !parse_status(dbuf,"frames",&frames)
                && !parse_status(dbuf,"interval",&interval)) {
-                atomic_store(&ml_status.shoot_running,running?1:0);
                 atomic_store(&ml_status.shoot_frames,frames);
                 atomic_store(&ml_status.shoot_interval,interval);
                 if(parse_status(dbuf,"enabled",&enabled)==0)
@@ -213,15 +212,12 @@ static void *report_worker(void *unused) {
                 long pat_us=0;
                 if(parse_status_float_us(dbuf,"profile_at",&pat_us)==0)
                     atomic_store(&ml_status.profile_at_us,pat_us);
+                /* 和 profile_at 一样使用共同的 CLOCK_MONOTONIC 基准；
+                   重读同一份 status 不能把已过期的倒计时往后推。 */
                 long next_us=0;
-                if(parse_status_float_us(dbuf,"next_in",&next_us)==0 && next_us>0) {
-                    /* daemon 相对秒 → 本地时钟绝对时刻（两进程 monotonic 基准差 ~休眠累计） */
-                    struct timespec ts;
-                    clock_gettime(CLOCK_MONOTONIC,&ts);
-                    atomic_store(&ml_status.shoot_next_us,
-                        (long)ts.tv_sec*1000000+ts.tv_nsec/1000+next_us);
-                } else if(next_us<=0)
-                    atomic_store(&ml_status.shoot_next_us,0);
+                if(running)parse_status_float_us(dbuf,"next_at",&next_us);
+                atomic_store(&ml_status.shoot_next_us,next_us);
+                atomic_store(&ml_status.shoot_running,running?1:0);
                 if(!req)atomic_store(&ml_status.shoot_busy,0);
             }
         } else {

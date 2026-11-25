@@ -150,9 +150,11 @@ class Camera:
 def write_status(running, frames, interval, state, enabled, next_at=0.0, profile=-1,
                  profile_at=0.0):
     tmp = RUN + "/status.tmp"
+    deadline = next_at if running else 0.0
     data = json.dumps({"running": int(running), "frames": frames,
                        "interval": interval, "enabled": int(enabled),
-                       "next_in": round(next_at - time.monotonic(), 3) if running and next_at else 0.0,
+                       "next_at": deadline,
+                       "next_in": round(deadline - time.monotonic(), 3) if deadline else 0.0,
                        "profile": profile, "profile_at": round(profile_at, 3),
                        "state": state})
     try:

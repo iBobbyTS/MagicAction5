@@ -76,6 +76,22 @@ static void test_capture_badge(void) {
     atomic_store(&ml_status.shoot_next_us,now_us()+6000000);
     update_capture_badge(liveview,NULL);
     assert(!strncmp(label,"下一张 ",strlen("下一张 ")));
+    long last_second=now_us()+750000;
+    atomic_store(&ml_status.shoot_next_us,last_second);
+    update_capture_badge(liveview,NULL);
+    assert(!strcmp(label,"下一张 1s"));
+    /* A save can span multiple polls; an expired deadline must not show 0 or 1. */
+    long previous_shot=now_us()-3250000;
+    atomic_store(&ml_status.shoot_next_us,previous_shot);
+    update_capture_badge(liveview,NULL);
+    assert(!strcmp(label,"拍摄中…"));
+    atomic_store(&ml_status.shoot_next_us,previous_shot);
+    update_capture_badge(liveview,NULL);
+    assert(!strcmp(label,"拍摄中…"));
+    /* Resume the existing 10-second schedule after a little over 3 seconds. */
+    atomic_store(&ml_status.shoot_next_us,previous_shot+10000000);
+    update_capture_badge(liveview,NULL);
+    assert(!strcmp(label,"下一张 7s"));
     char next_liveview[VIEW_BOUNDS+sizeof(AcRect)]={0};
     memcpy(next_liveview+VIEW_BOUNDS,&bounds,sizeof(bounds));
     update_capture_badge(next_liveview,NULL);
