@@ -175,7 +175,7 @@ def read_cmd():
 
 def key_monitor(state):
     """常驻按键监听：录制键(event0 KEY_RECORD=0x163)启停间隔拍摄。
-    enabled=1 时接管（按下沿）；enabled=0 完全忽略（原生行为不受影响）。
+    按下沿：拍摄中始终可停；空闲时仅 enabled=1 启动，原生行为不受影响。
     通过 /run/magiclapse/cmd 自发自收，与 GUI 命令同路。"""
     ev_fmt = struct.Struct("<qqHHI")
     fds = {}
@@ -200,9 +200,12 @@ def key_monitor(state):
                     with open(CFG_DIR + "/keys.log", "a") as f:
                         f.write("%.3f %s code=%#x\n" % (now, fds[fd], code))
                     if code == 0x163 and fds[fd].endswith("event0") \
-                       and state["enabled"] and now - last_press > 1.0:
+                       and now - last_press > 1.0:
+                        running = state["running"]
+                        if not running and not state["enabled"]:
+                            continue
                         last_press = now
-                        cmd = "stop" if state["running"] else "startdelay"
+                        cmd = "stop" if running else "startdelay"
                         tmp = RUN + "/cmd.tmp"
                         with open(tmp, "w") as f:
                             f.write(cmd)
@@ -252,7 +255,8 @@ def main():
                     save_cfg()
             except ValueError:
                 pass
-        elif cmd.startswith("enable"):
+        # GUI 状态轮询有延迟；运行中的配置变更由 daemon 最终拒绝。
+        elif cmd.startswith("enable") and not running:
             try:
                 enabled = int(cmd.split()[1]) != 0
             except (ValueError, IndexError):
@@ -360,4 +364,5 @@ def main():
         time.sleep(0.1 if running else 0.25)
 
 
-main()
+if __name__ == "__main__":
+    main()

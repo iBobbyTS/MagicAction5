@@ -75,7 +75,7 @@ static struct {int active;uint32_t start,duration;AcPoint from,to;} gesture;
 static size_t debug_used;
 char ml_tap_target[96];
 
-/* 原生快门接管：enabled 配置时快门启停间隔拍摄，否则透传原生行为 —— */
+/* 原生快门接管：拍摄中始终可停；空闲时由 enabled 决定是否启动间隔拍摄。 */
 static void *shutter_page;         /* hook 所在的 CameraCtrlPage（兼作 slot.object 校验） */
 static size_t shutter_slot_off;    /* snapshot slot 在页面对象内的偏移 */
 static AcSlot original_snapshot;
@@ -119,13 +119,13 @@ static void make_countdown(void *parent) {
 }
 
 static void snapshot_hook(void *self,void *sender) {
-    if(self==shutter_page && atomic_load(&ml_status.enable_cfg)
-       && !atomic_load(&ml_status.shoot_busy)) {
-        /* 接管：未拍→启动；拍着→停止（复用 worker 的 start_request 通道） */
+    if(self==shutter_page && !atomic_load(&ml_status.shoot_busy)) {
         int running=atomic_load(&ml_status.shoot_running);
-        atomic_store(&ml_status.start_request,running?2:1);
-        atomic_store(&ml_status.shoot_busy,1);
-        return;
+        if(running || atomic_load(&ml_status.enable_cfg)) {
+            atomic_store(&ml_status.start_request,running?2:1);
+            atomic_store(&ml_status.shoot_busy,1);
+            return;
+        }
     }
     original_snapshot.method(original_snapshot.object,sender);
     (void)self;
@@ -305,7 +305,7 @@ static void param_show_state(int state) {
     if(!param_value_text)return;
     switch(state) {
         case 2: ew.text_string(param_value_text,string("拍摄中"));
-                ew.text_color(param_value_text,0xff43d17a);break;
+                ew.text_color(param_value_text,0xff9a9a9a);break;
         case 1: ew.text_string(param_value_text,string("开"));
                 ew.text_color(param_value_text,0xff43d17a);break;
         default:ew.text_string(param_value_text,string("关"));
@@ -322,16 +322,11 @@ static int count_class_children(void *group,void *type) {
 }
 static void param_slot(void *self,void *sender) {
     (void)sender;
-    if(self!=param_btn)return;
+    if(self!=param_btn || atomic_load(&ml_status.shoot_busy)
+       || atomic_load(&ml_status.shoot_running))return;
     atomic_fetch_add(&ml_status.param_clicks,1);
-    /* 配置语义：点击切换 enabled（不直接启停）；拍摄由原生快门操作 */
-    int en=atomic_load(&ml_status.enable_cfg);
-    atomic_store(&ml_status.enable_request,en?0:1);
-    if(param_value_text && !atomic_load(&ml_status.shoot_running)) {
-        ew.text_string(param_value_text,string(en?"关":"开"));
-        ew.text_color(param_value_text,en?0xff9a9a9a:0xff43d17a);
-        param_shown=param_display_state();
-    }
+    /* 只在空闲时改配置；显示等待 daemon 确认，不先翻转。 */
+    atomic_store(&ml_status.enable_request,!atomic_load(&ml_status.enable_cfg));
 }
 /* 槽位随页面布局：横屏(712×400) 右下格；竖屏(400×712) 第 4 行。
    真按钮网格：横屏 2 列(x=356/532,y=104/228/…)、竖屏单列(x=108,y=104/236/368/…) */
@@ -390,11 +385,8 @@ static void make_param_strip(void *pannel) {
     while((c=ew.next_view(pannel,c,0)))top++;
     ew.add(pannel,param_strip,top);
 }
-/* 仿制条目：视觉按钮挂 Pannel 内（跟随面板显隐/生命周期）。
-   点击无实际效果——页面触摸 retarget 只认自己管理的按钮，外部点击天然蒸发，
-   恰好满足「无实际效果」的要求。真 DynamicTextBtn 方案已试：插入触发页面
-   重排导致面板自动关闭（refreshLayout 不容外部同类子视图），不可用。
-   注意：EW 子视图坐标相对父视图原点——背景/文字必须用相对坐标。 */
+/* 仿制条目：视觉按钮挂 Pannel 内，跟随面板显隐；独立触摸槽处理点击。
+   真 DynamicTextBtn 会触发页面重排而关闭面板。EW 子视图使用相对坐标。 */
 static void make_param_button(void *pannel) {
     AcRect slot=param_slot_rect(pannel);
     param_btn=ew.new_object(ew.group_class,NULL);
