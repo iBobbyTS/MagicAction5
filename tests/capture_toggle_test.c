@@ -73,25 +73,30 @@ static void test_capture_badge(void) {
     update_capture_badge(liveview,&changed);
     assert(changed && !strcmp(label,"间隔：1 分"));
     atomic_store(&ml_status.shoot_running,1);
-    atomic_store(&ml_status.shoot_next_us,now_us()+6000000);
+    atomic_store(&ml_status.shoot_interval,120);
+    atomic_store(&ml_status.shoot_next_us,now_us()+94500000);
     update_capture_badge(liveview,NULL);
-    assert(!strncmp(label,"下一张 ",strlen("下一张 ")));
+    assert(!strcmp(label,"95s/2 分"));
+    atomic_store(&ml_status.shoot_interval,240);
+    update_capture_badge(liveview,NULL);
+    assert(!strcmp(label,"95s/4 分"));
+    atomic_store(&ml_status.shoot_interval,10);
     long last_second=now_us()+750000;
     atomic_store(&ml_status.shoot_next_us,last_second);
     update_capture_badge(liveview,NULL);
-    assert(!strcmp(label,"下一张 1s"));
+    assert(!strcmp(label,"1s/10 秒"));
     /* A save can span multiple polls; an expired deadline must not show 0 or 1. */
     long previous_shot=now_us()-3250000;
     atomic_store(&ml_status.shoot_next_us,previous_shot);
     update_capture_badge(liveview,NULL);
-    assert(!strcmp(label,"拍摄中…"));
+    assert(!strcmp(label,"拍摄中/10 秒"));
     atomic_store(&ml_status.shoot_next_us,previous_shot);
     update_capture_badge(liveview,NULL);
-    assert(!strcmp(label,"拍摄中…"));
+    assert(!strcmp(label,"拍摄中/10 秒"));
     /* Resume the existing 10-second schedule after a little over 3 seconds. */
     atomic_store(&ml_status.shoot_next_us,previous_shot+10000000);
     update_capture_badge(liveview,NULL);
-    assert(!strcmp(label,"下一张 7s"));
+    assert(!strcmp(label,"7s/10 秒"));
     char next_liveview[VIEW_BOUNDS+sizeof(AcRect)]={0};
     memcpy(next_liveview+VIEW_BOUNDS,&bounds,sizeof(bounds));
     update_capture_badge(next_liveview,NULL);
@@ -101,7 +106,10 @@ static void test_capture_badge(void) {
     assert(badge_removals==2 && !pointer_at(original_badge,VIEW_PARENT));
     atomic_store(&ml_status.shoot_next_us,0);
     update_capture_badge(liveview,NULL);
-    assert(!strcmp(label,"拍摄中…"));
+    assert(!strcmp(label,"拍摄中/10 秒"));
+    atomic_store(&ml_status.shoot_interval,60);
+    update_capture_badge(liveview,NULL);
+    assert(!strcmp(label,"拍摄中/1 分"));
     atomic_store(&ml_status.shoot_running,0);
     update_capture_badge(liveview,NULL);
     assert(!strcmp(label,"间隔：1 分"));

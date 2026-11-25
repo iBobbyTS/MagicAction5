@@ -88,7 +88,7 @@ static void *find(void *type);
 static void *string(const char *text);
 static void interval_label(char *buf,size_t cap,int seconds);
 static void *capture_badge,*capture_badge_bg,*capture_badge_text,*capture_badge_layer;
-static int badge_running=-1,badge_seconds=-1; /* 去重刷新，区分间隔秒数与倒计时 */
+static int badge_running=-1,badge_remaining=-1,badge_interval=-1;
 
 static long now_us(void) {
     struct timespec ts;
@@ -118,8 +118,8 @@ static void mount_capture_badge(void *parent) {
 }
 static void update_capture_badge(void *liveview,int32_t *changed) {
     int running=atomic_load(&ml_status.shoot_running);
-    int seconds=atomic_load(&ml_status.shoot_interval);
-    int visible=liveview && (running || (atomic_load(&ml_status.enable_cfg) && seconds>0));
+    int interval=atomic_load(&ml_status.shoot_interval);
+    int visible=liveview && (running || (atomic_load(&ml_status.enable_cfg) && interval>0));
     if(capture_badge_layer && (!visible || liveview!=capture_badge_layer
        || pointer_at(capture_badge,VIEW_PARENT)!=capture_badge_layer)) {
         if(pointer_at(capture_badge,VIEW_PARENT)==capture_badge_layer)
@@ -133,23 +133,21 @@ static void update_capture_badge(void *liveview,int32_t *changed) {
         mount_capture_badge(liveview);
         if(changed)*changed=1;
     }
+    int remaining=0;
     if(running) {
         long delta=atomic_load(&ml_status.shoot_next_us)-now_us();
-        seconds=delta>0?(int)((delta+999999)/1000000):0;
+        remaining=delta>0?(int)((delta+999999)/1000000):0;
     }
-    if(running==badge_running && seconds==badge_seconds)return;
-    char buf[48];
-    if(running) {
-        if(seconds>0)snprintf(buf,sizeof(buf),"下一张 %ds",seconds);
-        else snprintf(buf,sizeof(buf),"拍摄中…");
-    } else {
-        char value[24];
-        interval_label(value,sizeof(value),seconds);
-        snprintf(buf,sizeof(buf),"间隔：%s",value);
-    }
+    if(running==badge_running && remaining==badge_remaining && interval==badge_interval)return;
+    char buf[48],value[24];
+    interval_label(value,sizeof(value),interval);
+    if(!running)snprintf(buf,sizeof(buf),"间隔：%s",value);
+    else if(remaining>0)snprintf(buf,sizeof(buf),"%ds/%s",remaining,value);
+    else snprintf(buf,sizeof(buf),"拍摄中/%s",value);
     ew.text_string(capture_badge_text,string(buf));
     badge_running=running;
-    badge_seconds=seconds;
+    badge_remaining=remaining;
+    badge_interval=interval;
     if(changed)*changed=1;
 }
 
