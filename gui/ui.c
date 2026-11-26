@@ -25,6 +25,7 @@ enum {
 static struct {
     void *group_class,*rectangle_class,*text_class,*item_class,*touch_class;
     void *settings_class,*control_class,*font_class,*font_resource,*font_zh_resource,*wrapper_class,*app_class,*liveview_class;
+    void *front_page_class,*front_param_icon_class;
     void *(*new_object)(void *,void *);
     void *(*cast)(void *,void *);
     void *(*new_string)(const char *,int32_t);
@@ -114,15 +115,17 @@ static void *make_text(void *parent,AcRect rect,const char *text,uint32_t color)
 static void *find(void *type);
 static void *string(const char *text);
 static void interval_label(char *buf,size_t cap,int seconds);
+static void *front_badge_placement(void *layer,AcRect *rect);
 static void *capture_badge,*capture_badge_bg,*capture_badge_text,*capture_badge_layer;
 static int badge_running=-1,badge_remaining=-1,badge_interval=-1;
+enum {FRONT_BADGE_WIDTH=188,FRONT_BADGE_HEIGHT=44,FRONT_BADGE_GAP=6};
 
 static long now_us(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC,&ts);
     return ts.tv_sec*1000000L+ts.tv_nsec/1000;
 }
-static void mount_capture_badge(void *parent) {
+static void mount_capture_badge(void *parent,const AcRect *front_rect) {
     if(!capture_badge) {
         /* 只创建一次，未挂载时也保留这一组对象。 */
         capture_badge=ew.new_object(ew.group_class,NULL);
@@ -132,14 +135,14 @@ static void mount_capture_badge(void *parent) {
         ew.add(capture_badge,capture_badge_bg,0);
         capture_badge_text=make_text(capture_badge,(AcRect){0},"…",0xff43d17a);
     }
-    AcRect r=bounds_of(parent);
-    int width=r.x2-r.x1,height=r.y2-r.y1;
-    ew.bounds(capture_badge,(AcRect){0,0,width,height});
-    if(front_display) {
-        int x=(width-188)/2; /* 方形前屏：置于状态栏下方，不占两侧按钮。 */
-        ew.bounds(capture_badge_bg,(AcRect){x,58,x+188,102});
-        ew.bounds(capture_badge_text,(AcRect){x+4,60,x+184,100});
+    if(front_rect) {
+        ew.bounds(capture_badge,*front_rect);
+        ew.bounds(capture_badge_bg,(AcRect){0,0,FRONT_BADGE_WIDTH,FRONT_BADGE_HEIGHT});
+        ew.bounds(capture_badge_text,(AcRect){4,2,FRONT_BADGE_WIDTH-4,FRONT_BADGE_HEIGHT-2});
     } else {
+        AcRect r=bounds_of(parent);
+        int width=r.x2-r.x1,height=r.y2-r.y1;
+        ew.bounds(capture_badge,(AcRect){0,0,width,height});
         const int badge_y=124; /* 后屏保持在原厂曝光 EV 读数下方。 */
         ew.bounds(capture_badge_bg,(AcRect){width-208,badge_y,width-8,badge_y+56});
         ew.bounds(capture_badge_text,(AcRect){width-200,badge_y+8,width-16,badge_y+48});
@@ -159,7 +162,10 @@ static void update_capture_badge(void *liveview,int32_t *changed) {
     int interval=atomic_load(&ml_status.shoot_interval);
     int visible=liveview && (running || (atomic_load(&ml_status.enable_cfg) && interval>0))
         && is_normal_photo();
-    if(capture_badge_layer && (!visible || liveview!=capture_badge_layer
+    AcRect front_rect={0};
+    void *host=visible && front_display?front_badge_placement(liveview,&front_rect):liveview;
+    visible=visible && host!=NULL;
+    if(capture_badge_layer && (!visible || host!=capture_badge_layer
        || pointer_at(capture_badge,VIEW_PARENT)!=capture_badge_layer)) {
         if(pointer_at(capture_badge,VIEW_PARENT)==capture_badge_layer)
             ew.remove(capture_badge_layer,capture_badge);
@@ -169,8 +175,14 @@ static void update_capture_badge(void *liveview,int32_t *changed) {
     }
     if(!visible)return;
     if(!capture_badge_layer) {
-        mount_capture_badge(liveview);
+        mount_capture_badge(host,front_display?&front_rect:NULL);
         if(changed)*changed=1;
+    } else if(front_display) {
+        AcRect old=bounds_of(capture_badge);
+        if(memcmp(&old,&front_rect,sizeof(old))) {
+            ew.bounds(capture_badge,front_rect);
+            if(changed)*changed=1;
+        }
     }
     int remaining=0;
     if(running) {
@@ -343,6 +355,10 @@ int ml_ui_prepare(int front_only) {
 #undef RESOLVE
     void *symbol=dlsym(RTLD_DEFAULT,"ArchwayCamera_IsNormalPhoto");
     memcpy(&ew.is_normal_photo,&symbol,sizeof(symbol));
+    if(front_display) {
+        ew.front_page_class=dlsym(RTLD_DEFAULT,"__vmt_LiveviewLiveviewPage");
+        ew.front_param_icon_class=dlsym(RTLD_DEFAULT,"__vmt_LiveviewImageSettingIcon");
+    }
     prepare_raw_format();
     int style_ready=prepare_param_style();
     return front_display && (!ew.is_normal_photo || !style_ready)?-1:0;
@@ -381,6 +397,27 @@ enum {
     ROUND_RADIUS=0x3b8, ADV_TEXT_ALIGN=0x4e0, ADV_TEXT_SIZE=0x4e4,
     ADV_TEXT_COLOR=0x4e8, ADV_TEXT_GAP=0x4f0
 };
+static void *front_badge_placement(void *layer,AcRect *rect) {
+    if(!ew.front_page_class || !ew.front_param_icon_class || !(int_at(layer,VIEW_FLAGS)&FLAG_VISIBLE))return NULL;
+    int budget=1024;
+    void *icon=find_group(layer,ew.front_param_icon_class,0,&budget);
+    void *page=icon?pointer_at(icon,VIEW_PARENT):NULL;
+    if(!page || !ew.cast(page,ew.front_page_class) || pointer_at(page,VIEW_PARENT)!=layer
+       || !(int_at(page,VIEW_FLAGS)&FLAG_VISIBLE))return NULL;
+    /* Use the stock icon's parent coordinates. The native canvas can have a
+       different logical size from the 342px screen and can move with layout. */
+    AcRect area=bounds_of(page),r=bounds_of(icon);
+    int32_t w=area.x2-area.x1,h=area.y2-area.y1;
+    const int width=FRONT_BADGE_WIDTH,height=FRONT_BADGE_HEIGHT,margin=FRONT_BADGE_GAP;
+    if(w<width+2*margin || r.x1<0 || r.y1<0 || r.x2<=r.x1 || r.y2<=r.y1
+       || r.x2>w || r.y2>h-margin-height)return NULL;
+    int32_t x=r.x1+(r.x2-r.x1)/2-width/2,y=r.y2+margin;
+    if(x<margin)x=margin;
+    if(x>w-width-margin)x=w-width-margin;
+    *rect=(AcRect){x,y,x+width,y+height};
+    return page;
+}
+
 typedef struct {void *view,*background,*title,*value,*touch;} ParamCard;
 typedef struct {int count,w,h;void *sample;} ParamGrid;
 typedef struct {AcRect bounds;uint32_t align,color;int32_t size,gap;} ParamTextStyle;
@@ -1230,14 +1267,8 @@ void ml_ui_tick(void *context,int32_t *changed) {
             atomic_store(&ml_status.root_height,r.y2-r.y1);
             inspect_param(changed);
             void *liveview=NULL;
-            if(atomic_load(&ml_status.param_config_ready) && !atomic_load(&ml_status.photo_mode)) {
+            if(atomic_load(&ml_status.param_config_ready) && !atomic_load(&ml_status.photo_mode))
                 liveview=find(ew.liveview_class);
-                if(liveview) {
-                    AcRect area=bounds_of(liveview);
-                    if(!(int_at(liveview,VIEW_FLAGS)&FLAG_VISIBLE)
-                       || area.x2-area.x1<188 || area.y2-area.y1<102)liveview=NULL;
-                }
-            }
             update_capture_badge(liveview,changed);
             last_scan=now;
         }

@@ -177,7 +177,8 @@ static void *stub_cast(void *object,void *type) {
         }
         actual=views[view_index(object)].type;
     }
-    return actual==type || (type==ew.group_class && (actual==ew.pannel_class || actual==ew.liveview_class))?object:NULL;
+    return actual==type || (type==ew.group_class && (actual==ew.pannel_class || actual==ew.liveview_class
+              || actual==ew.front_page_class || actual==ew.front_param_icon_class))?object:NULL;
 }
 static void *stub_next(void *parent,void *child,uint32_t filter) {
     (void)filter;
@@ -687,17 +688,23 @@ static void test_front_badge(void) {
     front_display=1;
     ew.group_class=&ew.group_class;ew.app_class=&ew.app_class;
     ew.liveview_class=&ew.liveview_class;ew.pannel_class=&ew.pannel_class;
+    ew.front_page_class=&ew.front_page_class;ew.front_param_icon_class=&ew.front_param_icon_class;
     ew.cast=stub_cast;ew.next_view=stub_next;ew.ticks=stub_param_ticks;
     ew.is_normal_photo=stub_normal_photo;
     ew.new_object=stub_object;ew.lock=ew.unlock=stub_lock;ew.bounds=stub_panel_bounds;
     ew.add=stub_add;ew.remove=stub_remove;ew.rectangle_color=ew.text_alignment=stub_color;
     ew.load_resource=stub_resource;ew.text_font=stub_font;
     void *root=fixture_front_context=stub_object(ew.app_class,NULL);
-    void *liveview=stub_object(ew.liveview_class,NULL);
+    void *liveview=stub_object(ew.liveview_class,NULL),*page=stub_object(ew.front_page_class,NULL);
+    void *icon=stub_object(ew.front_param_icon_class,NULL);
     stub_panel_bounds(root,(AcRect){0,0,342,342});
     stub_panel_bounds(liveview,(AcRect){0,0,342,342});
+    stub_panel_bounds(page,(AcRect){-12,-8,434,416});
+    stub_panel_bounds(icon,(AcRect){382,188,430,236});
     set_int(liveview,VIEW_FLAGS,FLAG_VISIBLE);
+    set_int(page,VIEW_FLAGS,FLAG_VISIBLE);
     stub_add(root,liveview,0);
+    stub_add(liveview,page,0);
     normal_photo=1;
     atomic_store(&ml_status.enable_cfg,1);
     atomic_store(&ml_status.shoot_interval,20);
@@ -705,15 +712,26 @@ static void test_front_badge(void) {
     assert(!capture_badge);
     atomic_store(&ml_status.param_config_ready,1);
     scan_param(NULL);
-    assert(capture_badge_layer==liveview && !strcmp(label,"间隔：20 秒"));
-    stub_panel_bounds(liveview,(AcRect){0,0,120,90});
+    assert(!capture_badge_layer); /* Wait for the actual stock parameter icon. */
+    stub_add(page,icon,0);
     scan_param(NULL);
-    assert(!capture_badge_layer);
-    stub_panel_bounds(liveview,(AcRect){0,0,342,342});
+    assert(capture_badge_layer==page && !strcmp(label,"间隔：20 秒"));
+    AcRect badge=bounds_of(capture_badge),text=bounds_of(capture_badge_text);
+    assert(badge.x1==252 && badge.x2==440 && badge.y1==242 && badge.y2==286);
+    assert(text.x1==4 && text.x2==184 && text.y1==2 && text.y2==42);
+    void *original_badge=capture_badge;
+    stub_panel_bounds(icon,(AcRect){124,70,172,118});
+    int32_t changed=0;
+    scan_param(&changed);
+    badge=bounds_of(capture_badge);
+    assert(changed && capture_badge==original_badge && capture_badge_layer==page && !badge_removals);
+    assert(badge.x1==54 && badge.x2==242 && badge.y1==124 && badge.y2==168);
+    stub_panel_bounds(icon,(AcRect){124,360,172,408});
     scan_param(NULL);
-    assert(capture_badge_layer==liveview);
-    AcRect text=bounds_of(capture_badge_text);
-    assert(text.x1>0 && text.x2<342 && text.y1==60 && text.y2==100);
+    assert(!capture_badge_layer); /* No room below; don't overlap the button. */
+    stub_panel_bounds(icon,(AcRect){124,70,172,118});
+    scan_param(NULL);
+    assert(capture_badge_layer==page);
     atomic_store(&ml_status.shoot_running,1);
     atomic_store(&ml_status.shoot_next_us,now_us()+18500000);
     scan_param(NULL);
@@ -728,13 +746,13 @@ static void test_front_badge(void) {
     assert(!capture_badge_layer && atomic_load(&ml_status.photo_mode));
     set_int(p,VIEW_FLAGS,0);
     scan_param(NULL);
-    assert(capture_badge_layer==liveview);
+    assert(capture_badge_layer==page);
     normal_photo=0;
     scan_param(NULL);
     assert(!capture_badge_layer);
     normal_photo=1;
     scan_param(NULL);
-    assert(capture_badge_layer==liveview);
+    assert(capture_badge_layer==page);
     fixture_front_context=NULL;
     scan_param(NULL);
     assert(!capture_badge_layer && !atomic_load(&ml_status.root_ready));
