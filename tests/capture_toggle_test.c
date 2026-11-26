@@ -230,14 +230,21 @@ static void stub_detach_observer(AcSlot slot,void *outline) {
     assert(outline==param_part(fixture_pannel,PARAM_OUTLINE));
     observer=(AcSlot){0};
 }
-static void send_release(ParamCard card,AcPoint hit,AcPoint current,int inside) {
-    memcpy((char *)card.touch+TOUCH_HIT_POS,&hit,sizeof(hit));
-    memcpy((char *)card.touch+TOUCH_CURRENT_POS,&current,sizeof(current));
-    *((unsigned char *)card.touch+TOUCH_INSIDE)=inside;
+/* Firmware-derived offsets, independent of the plugin's bindings. This fixture
+   delivers callbacks; hit testing and scroll movement remain native. */
+static void send_touch(ParamCard card,size_t slot_offset,AcPoint hit,AcPoint current,
+                       int inside,int deflected) {
+    unsigned char *touch=card.touch;
+    memcpy(touch+0xf0,&hit,sizeof(hit));
+    memcpy(touch+0xf8,&current,sizeof(current));
+    touch[0x11a]=inside;
+    touch[0x11b]=deflected;
     AcSlot slot;
-    memcpy(&slot,(char *)card.touch+TOUCH_RELEASE_SLOT,sizeof(slot));
-    assert(slot.object==card.view && slot.method);
-    slot.method(slot.object,card.touch);
+    memcpy(&slot,touch+slot_offset,sizeof(slot));
+    if(slot.method) {
+        assert(slot.object==card.view);
+        slot.method(slot.object,card.touch);
+    }
 }
 
 static void test_param_first_scan(void) {
@@ -316,18 +323,31 @@ static void test_param_first_scan(void) {
     assert(bounds_of(interval).y1==284 && bounds_of(interval).x2==628);
     assert(range_count==5 && range_updates==2 && int_at(p,PARAM_NATIVE_COUNT)==3);
 
-    /* Larger drags or a release outside either card must not mutate the daemon state. */
     AcPoint origin={40,60};
-    send_release(param_toggle_card,origin,(AcPoint){40,38},1);
-    send_release(param_interval_card,origin,origin,0);
-    assert(atomic_load(&ml_status.param_clicks)==0 && atomic_load(&ml_status.enable_request)==-1);
-    send_release(param_toggle_card,origin,(AcPoint){41,59},1);
-    send_release(param_interval_card,origin,origin,1);
+    ParamCard cards[]={param_toggle_card,param_interval_card};
+    for(size_t i=0;i<sizeof(cards)/sizeof(*cards);i++) {
+        ParamCard card=cards[i];
+        send_touch(card,0xc0,origin,origin,1,0); /* Initial contact on the card. */
+        assert(atomic_load(&ml_status.param_clicks)==0 && "touch-down must not activate the card");
+        assert(int_at(card.touch,0x108)==0x0f && ((unsigned char *)card.touch)[0x118]==1);
+
+        /* Native transfer can send a cancelled release while still inside the card. */
+        send_touch(card,0xb0,origin,origin,1,1);
+        send_touch(card,0xb0,origin,(AcPoint){40,40},1,0); /* Upward drag. */
+        send_touch(card,0xb0,origin,(AcPoint){40,80},1,0); /* Downward drag. */
+        send_touch(card,0xb0,origin,origin,0,0);           /* Release outside. */
+        assert(atomic_load(&ml_status.param_clicks)==0);
+        assert(atomic_load(&ml_status.enable_request)==-1 && atomic_load(&ml_status.interval_request)==0);
+    }
+    send_touch(param_toggle_card,0xc0,origin,origin,1,0);
+    send_touch(param_toggle_card,0xb0,origin,(AcPoint){41,59},1,0);
+    send_touch(param_interval_card,0xc0,origin,origin,1,0);
+    send_touch(param_interval_card,0xb0,origin,origin,1,0);
     assert(atomic_load(&ml_status.param_clicks)==2 && atomic_load(&ml_status.enable_request)==0);
     assert(atomic_load(&ml_status.interval_request)==20);
 
     normal_photo=0; /* Mode flipped before the next scan: old handlers must not act. */
-    send_release(param_interval_card,origin,origin,1);
+    send_touch(param_interval_card,0xb0,origin,origin,1,0);
     assert(atomic_load(&ml_status.param_clicks)==2);
     changed=0;
     inspect_param(&changed);

@@ -342,8 +342,10 @@ enum {
     PARAM_OUTLINE=0x8f0, PARAM_TAIL=0x1020, PARAM_NATIVE_BTNS=0x1f0, PARAM_NATIVE_COUNT=0x2468,
     VIEW_FRONT=0x20, VIEW_BEHIND=0x28, VIEW_FLAGS=0x40,
     FLAG_VISIBLE=0x1, FLAG_OUTLINE=0x200, FLAG_EMBEDDED=0x400,
-    TOUCH_RELEASE_SLOT=0xc0, TOUCH_HIT_POS=0xf0, TOUCH_CURRENT_POS=0xf8,
-    TOUCH_INSIDE=0x11a, PARAM_RETARGET=20
+    TOUCH_RELEASE_SLOT=0xb0, TOUCH_HIT_POS=0xf0, TOUCH_CURRENT_POS=0xf8,
+    TOUCH_RETARGET_CONDITION=0x108, TOUCH_DIRECT_EVENTS=0x118,
+    TOUCH_INSIDE=0x11a, TOUCH_AUTO_DEFLECTED=0x11b,
+    PARAM_RETARGET=20, PARAM_RETARGET_DIRECTIONS=0x0f
 };
 typedef struct {void *view,*border,*fill,*title,*value,*touch;} ParamCard;
 typedef struct {int count,w,h;} ParamGrid;
@@ -386,13 +388,15 @@ static void param_release(void *self,void *sender) {
        || !(int_at(param_pannel,VIEW_FLAGS)&FLAG_VISIBLE))return;
     ParamCard *card=self==param_toggle_card.view?&param_toggle_card:&param_interval_card;
     if(!self || self!=card->view || !sender || sender!=card->touch
-       || pointer_at(self,VIEW_PARENT)!=param_pannel
-       || !*((unsigned char *)sender+TOUCH_INSIDE))return;
+       || pointer_at(self,VIEW_PARENT)!=param_pannel)return;
+    const unsigned char *touch=sender;
+    /* 原厂移交会对旧 handler 发一次取消式释放，即使触点还在卡片内。 */
+    if(!touch[TOUCH_INSIDE] || touch[TOUCH_AUTO_DEFLECTED])return;
     /* SimpleTouchHandler 和真卡片用同一移交阈值。即使未找到接手的滚动器，
        释放点也不能把拖动末尾当成点击。位移在 handler 本地坐标系中比较。 */
     AcPoint hit,current;
-    memcpy(&hit,(char *)sender+TOUCH_HIT_POS,sizeof(hit));
-    memcpy(&current,(char *)sender+TOUCH_CURRENT_POS,sizeof(current));
+    memcpy(&hit,touch+TOUCH_HIT_POS,sizeof(hit));
+    memcpy(&current,touch+TOUCH_CURRENT_POS,sizeof(current));
     int64_t dx=(int64_t)current.x-hit.x,dy=(int64_t)current.y-hit.y;
     if(dx<=-PARAM_RETARGET || dx>=PARAM_RETARGET || dy<=-PARAM_RETARGET || dy>=PARAM_RETARGET)return;
     if(card==&param_toggle_card)param_toggle();
@@ -434,9 +438,15 @@ static int create_param_card(ParamCard *card,const char *title,uint32_t color,Pa
     ew.add(card->view,card->fill,0);
     card->title=make_text(card->view,(AcRect){0},title,0xffffffff);
     card->value=make_text(card->view,(AcRect){0},"…",color);
+    /* 同固件 DynamicTextBtn：阈值本身不启用移交，需要方向掩码；
+       直接事件模式下 +0xc0 是按下，动作只绑定真正的 OnRelease (+0xb0)。 */
     ew.touch_retarget(card->touch,PARAM_RETARGET);
+    unsigned char *touch=card->touch;
+    const uint32_t directions=PARAM_RETARGET_DIRECTIONS;
+    memcpy(touch+TOUCH_RETARGET_CONDITION,&directions,sizeof(directions));
+    touch[TOUCH_DIRECT_EVENTS]=1;
     AcSlot release={card->view,param_release};
-    memcpy((char *)card->touch+TOUCH_RELEASE_SLOT,&release,sizeof(release));
+    memcpy(touch+TOUCH_RELEASE_SLOT,&release,sizeof(release));
     ew.add(card->view,card->touch,0);
     size_param_card(card,grid.w,grid.h);
     return 1;
