@@ -2,6 +2,7 @@
 #include "../gui/ui.c"
 #include "../gui/mailbox.h"
 #include <assert.h>
+#include <sys/wait.h>
 
 MlStatus ml_status;
 char ml_ui_debug[65536];
@@ -166,8 +167,8 @@ static int range_count, range_updates, retarget_calls;
 static void *stub_cast(void *object,void *type) {
     if(!object || !type)return NULL;
     void *actual;
-    if(object==param_part(fixture_pannel,PARAM_OUTLINE))actual=ew.outline_class;
-    else if(object==param_part(fixture_pannel,PARAM_TAIL))actual=ew.param_tail_class;
+    if(fixture_pannel && object==param_part(fixture_pannel,PARAM_OUTLINE))actual=ew.outline_class;
+    else if(fixture_pannel && object==param_part(fixture_pannel,PARAM_TAIL))actual=ew.param_tail_class;
     else {
         for(int i=0;i<objects_created;i++)if(views[i].type==ew.dtbtn_class) {
             char *b=(char *)views[i].object;
@@ -176,7 +177,7 @@ static void *stub_cast(void *object,void *type) {
         }
         actual=views[view_index(object)].type;
     }
-    return actual==type || (type==ew.group_class && actual==ew.pannel_class)?object:NULL;
+    return actual==type || (type==ew.group_class && (actual==ew.pannel_class || actual==ew.liveview_class))?object:NULL;
 }
 static void *stub_next(void *parent,void *child,uint32_t filter) {
     (void)filter;
@@ -293,12 +294,12 @@ static void check_card_style(ParamCard card,int w,int h,int font) {
 static void *fixture_front_context;
 static uint32_t stub_param_ticks(void) {static uint32_t ticks;return ticks+=50;}
 static void scan_param(int32_t *changed) {
-    if(front_params_only)ml_ui_tick(&fixture_front_context,changed);
+    if(front_display)ml_ui_tick(&fixture_front_context,changed);
     else inspect_param(changed);
 }
 
 static void test_param_first_scan(int front) {
-    front_params_only=front;
+    front_display=front;
     ew.group_class=&ew.group_class;ew.pannel_class=&ew.pannel_class;ew.dtbtn_class=&ew.dtbtn_class;
     ew.outline_class=&ew.outline_class;ew.param_tail_class=&ew.param_tail_class;
     ew.rectangle_class=&ew.rectangle_class;ew.text_class=&ew.text_class;ew.touch_class=&ew.touch_class;
@@ -324,8 +325,7 @@ static void test_param_first_scan(int front) {
         set_ptr(fixture_front_context,0x4b0,root);
         stub_panel_bounds(root,(AcRect){0,0,342,342});
         ew.ticks=stub_param_ticks;
-        /* A front tick must not run Format inspection or rear synthetic commands. */
-        format_ew.ready=1;
+        /* A front tick must not run rear synthetic commands. */
         atomic_store(&ml_status.command,4);
     } else root_object=root;
     void *p=fixture_pannel=stub_object(ew.pannel_class,NULL);
@@ -502,19 +502,14 @@ static void stub_set_pressed(void *button,uint8_t state) {(void)button;assert(st
 static void stub_format_release(void *button,void *sender) {
     assert(button==stock_format_button && sender==(char *)button+0x1038);
     assert(raw_gate_fd<0 && "stock format must not change while clearing is selected");
+    int dir=raw_directory();
+    assert(dir>=0 && raw_file_state(dir,"selected")==0);
+    close(dir);
     ++native_presses;
     stock_format=stock_format==2?3:2;
     stub_format_update(button);
 }
-static void test_raw_format_cycle(void) {
-    const char *dir=getenv("RAW_TEST_DIR");
-    assert(dir && strlen(dir)<200);
-    raw_gate_dir=dir;
-    assert(!raw_compactor_online());
-    int compactor=open(dir,O_RDONLY|O_DIRECTORY);
-    assert(compactor>=0 && flock(compactor,LOCK_EX|LOCK_NB)==0 && raw_compactor_online());
-    char path[256];
-    snprintf(path,sizeof(path),"%s/selected",dir);
+static ParamCard make_format_fixture(void) {
     ew.dtbtn_class=&ew.dtbtn_class;
     ew.cast=stub_cast;ew.lock=ew.unlock=stub_lock;
     ew.is_normal_photo=stub_normal_photo;
@@ -535,8 +530,29 @@ static void test_raw_format_cycle(void) {
     ParamCard native={.view=b,.touch=(char *)b+0x1038};
     memcpy((char *)native.touch+0xb0,&release,sizeof(release));
     stub_format_update(b);
-    assert(access(path,F_OK)!=0);
     normal_photo=1;
+    return native;
+}
+
+static int mock_compactor(void) {
+    const char *dir=getenv("RAW_TEST_DIR");
+    assert(dir && strlen(dir)<200);
+    raw_gate_dir=dir;
+    int view=raw_directory();
+    assert(view>=0 && !raw_compactor_online(view));
+    int compactor=open(dir,O_RDONLY|O_DIRECTORY);
+    assert(compactor>=0 && flock(compactor,LOCK_EX|LOCK_NB)==0 && raw_compactor_online(view));
+    close(view);
+    return compactor;
+}
+
+static void test_raw_format_cycle(void) {
+    int compactor=mock_compactor();
+    ParamCard native=make_format_fixture();
+    void *p=fixture_pannel,*b=native.view;
+    char path[256];
+    snprintf(path,sizeof(path),"%s/selected",raw_gate_dir);
+    assert(access(path,F_OK)!=0);
     inspect_raw_format(p,1,NULL);
     assert(format_button==b && raw_gate_fd<0);
     AcPoint at={10,10};
@@ -571,10 +587,157 @@ static void test_raw_format_cycle(void) {
     inspect_raw_format(p,0,NULL);
     assert(!format_button && raw_gate_fd<0 && access(path,F_OK)!=0);
     assert(!strcmp(pointer_at(b,0xaa0+0x4b8),"JPEG+RAW"));
+    AcSlot release;
     memcpy(&release,(char *)native.touch+0xb0,sizeof(release));
     assert(release.method==stub_format_release);
     close(compactor);
-    assert(!raw_compactor_online());
+    int dir=raw_directory();
+    assert(dir>=0 && !raw_compactor_online(dir));
+    close(dir);
+}
+
+static void scan_format(void) {inspect_raw_format(fixture_pannel,1,NULL);}
+static void tap_format(ParamCard card) {
+    AcPoint at={20,20};
+    send_touch(card,0xb0,at,at,1,0);
+}
+static const char *format_text(ParamCard card) {return pointer_at(card.view,0xaa0+0x4b8);}
+static void exchange_display(int request,int reply,char action) {
+    char ack=0;
+    assert(write(request,&action,1)==1 && read(reply,&ack,1)==1 && ack==action);
+}
+
+static void test_shared_raw(void) {
+    stock_format=3;
+    int compactor=mock_compactor();
+    ParamCard card=make_format_fixture();
+    int dir=raw_directory(), to_front[2],to_rear[2];
+    assert(dir>=0 && pipe(to_front)==0 && pipe(to_rear)==0);
+    pid_t pid=fork();
+    assert(pid>=0);
+    if(pid==0) {
+        close(to_front[1]);close(to_rear[0]);close(compactor);
+        front_display=1;
+        char action;
+        while(read(to_front[0],&action,1)==1) {
+            if(action=='i') {
+                scan_format();
+                assert(!format_button && !strcmp(format_text(card),"JPEG+RAW"));
+            } else if(action=='a') {
+                scan_format();tap_format(card);
+                assert(raw_gate_fd>=0 && stock_format==3 && !strcmp(format_text(card),"RAW"));
+            } else if(action=='c') {
+                /* Rear revoked; a tap on our still-drawn RAW cannot re-arm. */
+                tap_format(card);
+                assert(raw_gate_fd<0 && raw_file_state(dir,"selected")==0 && !format_shows_raw);
+                assert(!strcmp(format_text(card),"JPEG+RAW") && !native_presses);
+            } else if(action=='d') {
+                scan_format();
+                assert(raw_gate_fd<0 && !strcmp(format_text(card),"RAW"));
+                AcPoint at={20,20};
+                send_touch(card,0xb0,at,(AcPoint){20,42},1,0);
+                assert(raw_file_state(dir,"selected")==1 && !native_presses);
+                tap_format(card);
+                assert(stock_format==2 && raw_file_state(dir,"selected")==0 && native_presses==1);
+            } else if(action=='p') {
+                /* Simulate the stock option notification before a fresh front RAW tap. */
+                stock_format=3;stub_format_update(card.view);
+                scan_format();tap_format(card);
+                assert(raw_gate_fd>=0 && raw_file_state(dir,"selected")==1);
+            } else if(action=='l') {
+                scan_format();
+                assert(!format_button && raw_gate_fd<0 && raw_file_state(dir,"selected")==0);
+            } else assert(0 && "unknown peer action");
+            assert(write(to_rear[1],&action,1)==1);
+        }
+        _exit(0);
+    }
+    close(to_front[0]);close(to_rear[1]);
+    exchange_display(to_front[1],to_rear[0],'i');
+    scan_format();
+    assert(raw_rear_lease>=0);
+    exchange_display(to_front[1],to_rear[0],'a');
+    scan_format();
+    assert(!strcmp(format_text(card),"RAW") && raw_gate_fd<0);
+    int guard=raw_control_lock(dir,".ui-transition");
+    assert(guard>=0);
+    tap_format(card);  /* A competing transition must not call the native release. */
+    assert(raw_file_state(dir,"selected")==1 && !native_presses);
+    close(guard);
+    tap_format(card);
+    assert(raw_file_state(dir,"selected")==0 && stock_format==2 && native_presses==1);
+    exchange_display(to_front[1],to_rear[0],'c');
+    tap_format(card);tap_format(card);
+    assert(raw_gate_fd>=0 && stock_format==3);
+    exchange_display(to_front[1],to_rear[0],'d');
+    /* Before stock notification from front arrives, restore the native label and
+       stop owning the inode. RAW must not survive on a cached display. */
+    scan_format();
+    assert(raw_gate_fd<0 && !format_shows_raw && !strcmp(format_text(card),"JPEG+RAW"));
+    exchange_display(to_front[1],to_rear[0],'p');
+    close(raw_rear_lease);raw_rear_lease=-1;
+    exchange_display(to_front[1],to_rear[0],'l');
+    close(to_front[1]);close(to_rear[0]);
+    int status=0;
+    assert(waitpid(pid,&status,0)==pid && WIFEXITED(status) && WEXITSTATUS(status)==0);
+    close(dir);close(compactor);
+}
+
+static void test_front_badge(void) {
+    front_display=1;
+    ew.group_class=&ew.group_class;ew.app_class=&ew.app_class;
+    ew.liveview_class=&ew.liveview_class;ew.pannel_class=&ew.pannel_class;
+    ew.cast=stub_cast;ew.next_view=stub_next;ew.ticks=stub_param_ticks;
+    ew.is_normal_photo=stub_normal_photo;
+    ew.new_object=stub_object;ew.lock=ew.unlock=stub_lock;ew.bounds=stub_panel_bounds;
+    ew.add=stub_add;ew.remove=stub_remove;ew.rectangle_color=ew.text_alignment=stub_color;
+    ew.load_resource=stub_resource;ew.text_font=stub_font;
+    void *root=fixture_front_context=stub_object(ew.app_class,NULL);
+    void *liveview=stub_object(ew.liveview_class,NULL);
+    stub_panel_bounds(root,(AcRect){0,0,342,342});
+    stub_panel_bounds(liveview,(AcRect){0,0,342,342});
+    set_int(liveview,VIEW_FLAGS,FLAG_VISIBLE);
+    stub_add(root,liveview,0);
+    normal_photo=1;
+    atomic_store(&ml_status.enable_cfg,1);
+    atomic_store(&ml_status.shoot_interval,20);
+    scan_param(NULL);
+    assert(!capture_badge);
+    atomic_store(&ml_status.param_config_ready,1);
+    scan_param(NULL);
+    assert(capture_badge_layer==liveview && !strcmp(label,"间隔：20 秒"));
+    stub_panel_bounds(liveview,(AcRect){0,0,120,90});
+    scan_param(NULL);
+    assert(!capture_badge_layer);
+    stub_panel_bounds(liveview,(AcRect){0,0,342,342});
+    scan_param(NULL);
+    assert(capture_badge_layer==liveview);
+    AcRect text=bounds_of(capture_badge_text);
+    assert(text.x1>0 && text.x2<342 && text.y1==60 && text.y2==100);
+    atomic_store(&ml_status.shoot_running,1);
+    atomic_store(&ml_status.shoot_next_us,now_us()+18500000);
+    scan_param(NULL);
+    assert(!strcmp(label,"19s/20 秒"));
+    atomic_store(&ml_status.shoot_next_us,now_us()-500000);
+    scan_param(NULL);
+    assert(!strcmp(label,"拍摄中/20 秒"));
+    void *p=fixture_pannel=stub_object(ew.pannel_class,NULL);
+    stub_add(root,p,0);
+    set_int(p,VIEW_FLAGS,FLAG_VISIBLE);
+    scan_param(NULL);
+    assert(!capture_badge_layer && atomic_load(&ml_status.photo_mode));
+    set_int(p,VIEW_FLAGS,0);
+    scan_param(NULL);
+    assert(capture_badge_layer==liveview);
+    normal_photo=0;
+    scan_param(NULL);
+    assert(!capture_badge_layer);
+    normal_photo=1;
+    scan_param(NULL);
+    assert(capture_badge_layer==liveview);
+    fixture_front_context=NULL;
+    scan_param(NULL);
+    assert(!capture_badge_layer && !atomic_load(&ml_status.root_ready));
 }
 
 static void check_mailbox(const char *path,const char *expected) {
@@ -615,6 +778,8 @@ int main(int argc,char **argv) {
     atomic_store(&ml_status.enable_request,-1);
 
     if(!strcmp(argv[1],"raw-format"))test_raw_format_cycle();
+    else if(!strcmp(argv[1],"shared-raw"))test_shared_raw();
+    else if(!strcmp(argv[1],"front-badge"))test_front_badge();
     else if(!strcmp(argv[1],"running-tap")) {
         atomic_store(&ml_status.enable_cfg,1);
         atomic_store(&ml_status.shoot_running,1);
