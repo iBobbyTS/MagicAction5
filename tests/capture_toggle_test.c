@@ -39,7 +39,9 @@ static void *stub_object(void *type,void *autoobject) {
     return views[objects_created++].object;
 }
 static void stub_lock(void *object) {(void)object;}
-static void stub_bounds(void *object,AcRect rect) {(void)object;(void)rect;}
+static void stub_bounds(void *object,AcRect rect) {
+    memcpy((char *)object+VIEW_BOUNDS,&rect,sizeof(rect));
+}
 static void stub_add(void *parent,void *object,int32_t pos) {
     (void)pos;
     assert(!pointer_at(object,VIEW_PARENT));
@@ -51,10 +53,30 @@ static void stub_remove(void *parent,void *object) {
     memcpy((char *)object+VIEW_PARENT,&none,sizeof(none));
     badge_removals++;
 }
-static void *stub_resource(void *resource,void *type) {(void)type;return resource;}
-static void stub_font(void *object,void *font) {(void)object;(void)font;}
 static uint8_t normal_photo;
 static uint8_t stub_normal_photo(void *self) {(void)self;return normal_photo;}
+
+static struct {int size,opacity,offset,layouts;uint32_t color,alignment;} ev_style;
+static void stub_ev_size(void *object,int32_t value) {assert(object==capture_badge);ev_style.size=value;}
+static void stub_ev_opacity(void *object,int32_t value) {assert(object==capture_badge);ev_style.opacity=value;}
+static void stub_ev_offset(void *object,int32_t value) {
+    assert(object==capture_badge && bounds_of(object).x2>bounds_of(object).x1);
+    ev_style.offset=value;
+    ev_style.layouts++;
+}
+static void stub_ev_color(void *object,uint32_t value) {assert(object==capture_badge);ev_style.color=value;}
+static void stub_ev_align(void *object,uint32_t value) {assert(object==capture_badge);ev_style.alignment=value;}
+static void stub_ev_string(void *object,void *value) {assert(object==capture_badge && value==label);}
+static void use_ev_text_stubs(void) {
+    ew.shadow_text_class=&ew.shadow_text_class;
+    ew.shadow_size=stub_ev_size;ew.group_opacity=stub_ev_opacity;ew.shadow_offset=stub_ev_offset;
+    ew.shadow_color=stub_ev_color;ew.shadow_align=stub_ev_align;ew.shadow_string=stub_ev_string;
+}
+static void assert_native_ev_style(void) {
+    assert(views[objects_created-1].type==ew.shadow_text_class);
+    assert(ev_style.size==32 && ev_style.opacity==204 && ev_style.offset==2);
+    assert(ev_style.color==0xffffffff && ev_style.alignment==0x14);
+}
 
 static void test_capture_badge(void) {
     char liveview[VIEW_BOUNDS+sizeof(AcRect)]={0};
@@ -65,9 +87,7 @@ static void test_capture_badge(void) {
     ew.bounds=stub_bounds;
     ew.add=stub_add;
     ew.remove=stub_remove;
-    ew.rectangle_color=ew.text_alignment=stub_color;
-    ew.load_resource=stub_resource;
-    ew.text_font=stub_font;
+    use_ev_text_stubs();
     int32_t changed=0;
     atomic_store(&ml_status.shoot_interval,10);
     update_capture_badge(liveview,&changed);
@@ -81,10 +101,18 @@ static void test_capture_badge(void) {
     normal_photo=1;
     update_capture_badge(liveview,&changed);
     assert(capture_badge && changed && !strcmp(label,"间隔：10 秒"));
-    void *original_badge=capture_badge,*original_text=capture_badge_text;
+    assert(objects_created==1); /* Just the stock text component, no rectangle. */
+    assert_native_ev_style();
+    void *original_badge=capture_badge;
+    AcRect rect=bounds_of(capture_badge);
+    assert(rect.x2==704 && rect.y1==130 && rect.y2==174);
     changed=0;
     update_capture_badge(liveview,&changed);
-    assert(!changed);
+    assert(!changed && ev_style.layouts==1);
+    stub_bounds(liveview,(AcRect){0,0,680,400});
+    update_capture_badge(liveview,&changed);
+    assert(changed && bounds_of(capture_badge).x2==672 && ev_style.layouts==2);
+    changed=0;
     atomic_store(&ml_status.shoot_interval,60);
     update_capture_badge(liveview,&changed);
     assert(changed && !strcmp(label,"间隔：1 分"));
@@ -117,7 +145,7 @@ static void test_capture_badge(void) {
     memcpy(next_liveview+VIEW_BOUNDS,&bounds,sizeof(bounds));
     update_capture_badge(next_liveview,NULL);
     assert(badge_removals==1 && pointer_at(original_badge,VIEW_PARENT)==next_liveview);
-    assert(capture_badge==original_badge && capture_badge_text==original_text);
+    assert(capture_badge==original_badge);
     update_capture_badge(NULL,NULL);
     assert(badge_removals==2 && !pointer_at(original_badge,VIEW_PARENT));
     atomic_store(&ml_status.shoot_next_us,0);
@@ -134,8 +162,8 @@ static void test_capture_badge(void) {
     assert(!pointer_at(original_badge,VIEW_PARENT) && badge_removals==3);
     atomic_store(&ml_status.enable_cfg,1);
     update_capture_badge(liveview,NULL);
-    assert(capture_badge==original_badge && capture_badge_text==original_text);
-    assert(pointer_at(original_badge,VIEW_PARENT)==liveview && objects_created==3);
+    assert(capture_badge==original_badge);
+    assert(pointer_at(original_badge,VIEW_PARENT)==liveview && objects_created==1);
     /* Switching modes can reuse the same native liveview object. */
     normal_photo=0;
     changed=0;
@@ -144,7 +172,7 @@ static void test_capture_badge(void) {
     assert(atomic_load(&ml_status.enable_cfg)==1);
     normal_photo=1;
     update_capture_badge(liveview,NULL);
-    assert(pointer_at(original_badge,VIEW_PARENT)==liveview && objects_created==3);
+    assert(pointer_at(original_badge,VIEW_PARENT)==liveview && objects_created==1);
     assert(!strcmp(label,"间隔：1 分"));
     atomic_store(&ml_status.shoot_running,1);
     normal_photo=0;
@@ -152,7 +180,7 @@ static void test_capture_badge(void) {
     assert(!pointer_at(original_badge,VIEW_PARENT) && atomic_load(&ml_status.shoot_running)==1);
     normal_photo=1;
     update_capture_badge(liveview,NULL);
-    assert(pointer_at(original_badge,VIEW_PARENT)==liveview && objects_created==3);
+    assert(pointer_at(original_badge,VIEW_PARENT)==liveview && objects_created==1);
     assert(!strcmp(label,"拍摄中/1 分"));
 }
 
@@ -692,8 +720,8 @@ static void test_front_badge(void) {
     ew.cast=stub_cast;ew.next_view=stub_next;ew.ticks=stub_param_ticks;
     ew.is_normal_photo=stub_normal_photo;
     ew.new_object=stub_object;ew.lock=ew.unlock=stub_lock;ew.bounds=stub_panel_bounds;
-    ew.add=stub_add;ew.remove=stub_remove;ew.rectangle_color=ew.text_alignment=stub_color;
-    ew.load_resource=stub_resource;ew.text_font=stub_font;
+    ew.add=stub_add;ew.remove=stub_remove;
+    use_ev_text_stubs();
     void *root=fixture_front_context=stub_object(ew.app_class,NULL);
     void *liveview=stub_object(ew.liveview_class,NULL),*page=stub_object(ew.front_page_class,NULL);
     void *icon=stub_object(ew.front_param_icon_class,NULL);
@@ -716,16 +744,18 @@ static void test_front_badge(void) {
     stub_add(page,icon,0);
     scan_param(NULL);
     assert(capture_badge_layer==page && !strcmp(label,"间隔：20 秒"));
-    AcRect badge=bounds_of(capture_badge),text=bounds_of(capture_badge_text);
-    assert(badge.x1==252 && badge.x2==440 && badge.y1==242 && badge.y2==286);
-    assert(text.x1==4 && text.x2==184 && text.y1==2 && text.y2==42);
+    AcRect badge=bounds_of(capture_badge);
+    assert(objects_created==5); /* Root, layer, page, icon and one stock text. */
+    assert_native_ev_style();
+    assert(badge.x1==206 && badge.x2==430 && badge.y1==242 && badge.y2==286);
     void *original_badge=capture_badge;
     stub_panel_bounds(icon,(AcRect){124,70,172,118});
     int32_t changed=0;
     scan_param(&changed);
     badge=bounds_of(capture_badge);
     assert(changed && capture_badge==original_badge && capture_badge_layer==page && !badge_removals);
-    assert(badge.x1==54 && badge.x2==242 && badge.y1==124 && badge.y2==168);
+    assert(badge.x1==6 && badge.x2==172 && badge.y1==124 && badge.y2==168);
+    assert(ev_style.layouts==2); /* Native foreground and shadow reflow at new width. */
     stub_panel_bounds(icon,(AcRect){124,360,172,408});
     scan_param(NULL);
     assert(!capture_badge_layer); /* No room below; don't overlap the button. */

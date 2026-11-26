@@ -25,7 +25,11 @@ enum {
 static struct {
     void *group_class,*rectangle_class,*text_class,*item_class,*touch_class;
     void *settings_class,*control_class,*font_class,*font_resource,*font_zh_resource,*wrapper_class,*app_class,*liveview_class;
-    void *front_page_class,*front_param_icon_class;
+    void *front_page_class,*front_param_icon_class,*shadow_text_class;
+    void (*shadow_string)(void *,void *);
+    void (*shadow_size)(void *,int32_t),(*shadow_offset)(void *,int32_t);
+    void (*shadow_color)(void *,uint32_t),(*shadow_align)(void *,uint32_t);
+    void (*group_opacity)(void *,int32_t);
     void *(*new_object)(void *,void *);
     void *(*cast)(void *,void *);
     void *(*new_string)(const char *,int32_t);
@@ -116,41 +120,39 @@ static void *find(void *type);
 static void *string(const char *text);
 static void interval_label(char *buf,size_t cap,int seconds);
 static void *front_badge_placement(void *layer,AcRect *rect);
-static void *capture_badge,*capture_badge_bg,*capture_badge_text,*capture_badge_layer;
+static void *capture_badge,*capture_badge_layer;
 static int badge_running=-1,badge_remaining=-1,badge_interval=-1;
-enum {FRONT_BADGE_WIDTH=188,FRONT_BADGE_HEIGHT=44,FRONT_BADGE_GAP=6};
+enum {BADGE_WIDTH=224,BADGE_HEIGHT=44,FRONT_BADGE_GAP=6,REAR_BADGE_MARGIN=8,REAR_BADGE_Y=130};
+/* 两屏取景页原厂 EV 读数均使用 MenuShadowText 的这组样式。 */
+enum {EV_FONT_SIZE=32,EV_OPACITY=204,EV_SHADOW_OFFSET=2,EV_RIGHT_VCENTER=0x14};
 
 static long now_us(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC,&ts);
     return ts.tv_sec*1000000L+ts.tv_nsec/1000;
 }
-static void mount_capture_badge(void *parent,const AcRect *front_rect) {
+static void place_capture_badge(AcRect rect) {
+    ew.bounds(capture_badge,rect);
+    /* 原厂 setter 根据 Bounds 重排前景字和阴影，宽度变化时也要调用。 */
+    ew.shadow_offset(capture_badge,EV_SHADOW_OFFSET);
+}
+static int mount_capture_badge(void *parent,AcRect rect) {
     if(!capture_badge) {
-        /* 只创建一次，未挂载时也保留这一组对象。 */
-        capture_badge=ew.new_object(ew.group_class,NULL);
+        /* 独立创建原厂文字对象，不复用或修改正在显示 EV 的实例。 */
+        capture_badge=ew.new_object(ew.shadow_text_class,NULL);
+        if(!capture_badge)return 0;
         ew.lock(capture_badge);
-        capture_badge_bg=ew.new_object(ew.rectangle_class,NULL);
-        ew.rectangle_color(capture_badge_bg,0x80101010);
-        ew.add(capture_badge,capture_badge_bg,0);
-        capture_badge_text=make_text(capture_badge,(AcRect){0},"…",0xff43d17a);
+        ew.shadow_size(capture_badge,EV_FONT_SIZE);
+        ew.shadow_align(capture_badge,EV_RIGHT_VCENTER);
+        ew.shadow_color(capture_badge,0xffffffff);
+        ew.group_opacity(capture_badge,EV_OPACITY);
     }
-    if(front_rect) {
-        ew.bounds(capture_badge,*front_rect);
-        ew.bounds(capture_badge_bg,(AcRect){0,0,FRONT_BADGE_WIDTH,FRONT_BADGE_HEIGHT});
-        ew.bounds(capture_badge_text,(AcRect){4,2,FRONT_BADGE_WIDTH-4,FRONT_BADGE_HEIGHT-2});
-    } else {
-        AcRect r=bounds_of(parent);
-        int width=r.x2-r.x1,height=r.y2-r.y1;
-        ew.bounds(capture_badge,(AcRect){0,0,width,height});
-        const int badge_y=124; /* 后屏保持在原厂曝光 EV 读数下方。 */
-        ew.bounds(capture_badge_bg,(AcRect){width-208,badge_y,width-8,badge_y+56});
-        ew.bounds(capture_badge_text,(AcRect){width-200,badge_y+8,width-16,badge_y+48});
-    }
+    place_capture_badge(rect);
     /* 直到拆下角标前保持宿主有效，即使它已离开当前取景树。 */
     ew.lock(parent);
     ew.add(parent,capture_badge,0);
     capture_badge_layer=parent;
+    return 1;
 }
 /* 原厂普通拍照谓词读取 GUI 已订阅的 CapMode；在已校验的固件上不使用 self。
    符号不可用时不显示依赖普通拍照模式的界面。 */
@@ -162,9 +164,18 @@ static void update_capture_badge(void *liveview,int32_t *changed) {
     int interval=atomic_load(&ml_status.shoot_interval);
     int visible=liveview && (running || (atomic_load(&ml_status.enable_cfg) && interval>0))
         && is_normal_photo();
-    AcRect front_rect={0};
-    void *host=visible && front_display?front_badge_placement(liveview,&front_rect):liveview;
-    visible=visible && host!=NULL;
+    AcRect rect={0};
+    void *host=liveview;
+    if(visible && front_display) {
+        host=front_badge_placement(liveview,&rect);
+        visible=host!=NULL;
+    } else if(visible) {
+        AcRect area=bounds_of(liveview);
+        int right=area.x2-area.x1-REAR_BADGE_MARGIN;
+        int left=right>BADGE_WIDTH?right-BADGE_WIDTH:0;
+        rect=(AcRect){left,REAR_BADGE_Y,right,REAR_BADGE_Y+BADGE_HEIGHT};
+        visible=right>EV_SHADOW_OFFSET && rect.y2<=area.y2-area.y1;
+    }
     if(capture_badge_layer && (!visible || host!=capture_badge_layer
        || pointer_at(capture_badge,VIEW_PARENT)!=capture_badge_layer)) {
         if(pointer_at(capture_badge,VIEW_PARENT)==capture_badge_layer)
@@ -175,12 +186,12 @@ static void update_capture_badge(void *liveview,int32_t *changed) {
     }
     if(!visible)return;
     if(!capture_badge_layer) {
-        mount_capture_badge(host,front_display?&front_rect:NULL);
+        if(!mount_capture_badge(host,rect))return;
         if(changed)*changed=1;
-    } else if(front_display) {
+    } else {
         AcRect old=bounds_of(capture_badge);
-        if(memcmp(&old,&front_rect,sizeof(old))) {
-            ew.bounds(capture_badge,front_rect);
+        if(memcmp(&old,&rect,sizeof(old))) {
+            place_capture_badge(rect);
             if(changed)*changed=1;
         }
     }
@@ -195,7 +206,7 @@ static void update_capture_badge(void *liveview,int32_t *changed) {
     if(!running)snprintf(buf,sizeof(buf),"间隔：%s",value);
     else if(remaining>0)snprintf(buf,sizeof(buf),"%ds/%s",remaining,value);
     else snprintf(buf,sizeof(buf),"拍摄中/%s",value);
-    ew.text_string(capture_badge_text,string(buf));
+    ew.shadow_string(capture_badge,string(buf));
     badge_running=running;
     badge_remaining=remaining;
     badge_interval=interval;
@@ -292,6 +303,13 @@ int ml_ui_prepare(int front_only) {
     RESOLVE(wrapper_class,"__vmt_TestTestApp");
     RESOLVE(app_class,"__vmt_OsmoGuiOsmoApp");
     RESOLVE(liveview_class,"__vmt_OsmoGuiLiveviewLayer");
+    RESOLVE(shadow_text_class,"__vmt_MenuShadowText");
+    RESOLVE(shadow_string,"MenuShadowText_OnSetString");
+    RESOLVE(shadow_size,"MenuShadowText_OnSetFontSize");
+    RESOLVE(shadow_align,"MenuShadowText_OnSetAlignment");
+    RESOLVE(shadow_offset,"MenuShadowText_OnSetShadowOfftet");
+    RESOLVE(shadow_color,"MenuShadowText_OnSetColor");
+    RESOLVE(group_opacity,"CoreGroup__OnSetOpacity");
     RESOLVE(font_class,"__vmt_ResourcesFont");
     RESOLVE(font_resource,"FontsSize32Default");
     RESOLVE(font_zh_resource,"FontsSize32ZH");
@@ -408,13 +426,12 @@ static void *front_badge_placement(void *layer,AcRect *rect) {
        different logical size from the 342px screen and can move with layout. */
     AcRect area=bounds_of(page),r=bounds_of(icon);
     int32_t w=area.x2-area.x1,h=area.y2-area.y1;
-    const int width=FRONT_BADGE_WIDTH,height=FRONT_BADGE_HEIGHT,margin=FRONT_BADGE_GAP;
-    if(w<width+2*margin || r.x1<0 || r.y1<0 || r.x2<=r.x1 || r.y2<=r.y1
-       || r.x2>w || r.y2>h-margin-height)return NULL;
-    int32_t x=r.x1+(r.x2-r.x1)/2-width/2,y=r.y2+margin;
+    const int margin=FRONT_BADGE_GAP;
+    if(r.x1<0 || r.y1<0 || r.x2<=r.x1 || r.y2<=r.y1 || r.x2>w
+       || r.x2<=margin+EV_SHADOW_OFFSET || r.y2>h-margin-BADGE_HEIGHT)return NULL;
+    int32_t x=r.x2-BADGE_WIDTH,y=r.y2+margin;
     if(x<margin)x=margin;
-    if(x>w-width-margin)x=w-width-margin;
-    *rect=(AcRect){x,y,x+width,y+height};
+    *rect=(AcRect){x,y,r.x2,y+BADGE_HEIGHT};
     return page;
 }
 
