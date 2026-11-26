@@ -1,5 +1,6 @@
 /* Exercise the real parameter and shutter callbacks with EW rendering stubs. */
 #include "../gui/ui.c"
+#include "../gui/mailbox.h"
 #include <assert.h>
 
 MlStatus ml_status;
@@ -289,7 +290,15 @@ static void check_card_style(ParamCard card,int w,int h,int font) {
     assert((uint32_t)int_at(card.title,0x4e8)==0x99ffffff && (uint32_t)int_at(card.value,0x4e8)==0xffffffff);
 }
 
-static void test_param_first_scan(void) {
+static void *fixture_front_context;
+static uint32_t stub_param_ticks(void) {static uint32_t ticks;return ticks+=50;}
+static void scan_param(int32_t *changed) {
+    if(front_params_only)ml_ui_tick(&fixture_front_context,changed);
+    else inspect_param(changed);
+}
+
+static void test_param_first_scan(int front) {
+    front_params_only=front;
     ew.group_class=&ew.group_class;ew.pannel_class=&ew.pannel_class;ew.dtbtn_class=&ew.dtbtn_class;
     ew.outline_class=&ew.outline_class;ew.param_tail_class=&ew.param_tail_class;
     ew.rectangle_class=&ew.rectangle_class;ew.text_class=&ew.text_class;ew.touch_class=&ew.touch_class;
@@ -308,9 +317,19 @@ static void test_param_first_scan(void) {
     param_ew.ready=1;
     ew.touch_retarget=stub_touch_retarget;
     for(int i=0;i<4;i++)ew.touch_point[i]=stub_touch_point;
-    root_object=stub_object(ew.group_class,NULL);
+    ew.app_class=&ew.app_class;ew.wrapper_class=&ew.wrapper_class;
+    void *root=stub_object(front?ew.app_class:ew.group_class,NULL);
+    if(front) {
+        fixture_front_context=stub_object(ew.wrapper_class,NULL);
+        set_ptr(fixture_front_context,0x4b0,root);
+        stub_panel_bounds(root,(AcRect){0,0,342,342});
+        ew.ticks=stub_param_ticks;
+        /* A front tick must not run Format inspection or rear synthetic commands. */
+        format_ew.ready=1;
+        atomic_store(&ml_status.command,4);
+    } else root_object=root;
     void *p=fixture_pannel=stub_object(ew.pannel_class,NULL);
-    stub_add(root_object,p,0);
+    stub_add(root,p,0);
     void *outline=param_part(p,PARAM_OUTLINE),*tail=param_part(p,PARAM_TAIL);
     set_ptr(outline,VIEW_PARENT,p);
     set_ptr(tail,VIEW_PARENT,p);
@@ -322,7 +341,7 @@ static void test_param_first_scan(void) {
     ew.is_normal_photo=stub_normal_photo;
     observer=(AcSlot){p,stub_native_outline_changed};
     int32_t changed=0;
-    inspect_param(&changed);
+    scan_param(&changed);
     assert(!param_pannel && !changed);
     void *native[3];
     for(int i=0;i<3;i++) {
@@ -333,21 +352,21 @@ static void test_param_first_scan(void) {
         layout_stock_card(native[i],160,108,34);
     }
     set_int(p,PARAM_NATIVE_COUNT,3);
-    inspect_param(&changed); /* No daemon config: do not show placeholder settings. */
+    scan_param(&changed); /* No daemon config: do not show placeholder settings. */
     assert(!param_pannel && !changed);
     atomic_store(&ml_status.enable_cfg,1);
     atomic_store(&ml_status.shoot_interval,10);
     atomic_store(&ml_status.param_config_ready,1);
     normal_photo=0;
-    inspect_param(&changed);
+    scan_param(&changed);
     assert(!param_pannel && !changed);
 
     normal_photo=1;
     set_ptr((char *)native[2]+0xaa0,0x30,NULL);
-    inspect_param(&changed);
+    scan_param(&changed);
     assert(!param_pannel && !changed && observer.method==stub_native_outline_changed);
     set_ptr((char *)native[2]+0xaa0,0x30,native[2]);
-    inspect_param(&changed);
+    scan_param(&changed);
     assert(param_pannel==p && changed && atomic_load(&ml_status.param_visible));
     assert(observer.method==param_outline_changed && range_count==5 && int_at(p,PARAM_NATIVE_COUNT)==3);
     assert(retarget_calls==2 && param_cards_in_order(p));
@@ -364,7 +383,7 @@ static void test_param_first_scan(void) {
     void *toggle=param_toggle_card.view,*interval=param_interval_card.view;
     stub_panel_bounds(interval,(AcRect){356,284,516,392});
     changed=0;
-    inspect_param(&changed);
+    scan_param(&changed);
     assert(!changed && bounds_of(interval).y1==284 && range_updates==1);
 
     /* A stock button rebuild inserts before the same anchor again. Repair order, not objects. */
@@ -374,7 +393,7 @@ static void test_param_first_scan(void) {
         layout_stock_card(native[i],272,116,38);
     }
     assert(!param_cards_in_order(p));
-    inspect_param(&changed);
+    scan_param(&changed);
     assert(changed && retarget_calls==2 && param_cards_in_order(p));
     assert(pointer_at(native[2],VIEW_FRONT)==toggle && param_interval_card.view==interval);
     assert(bounds_of(interval).y1==284 && bounds_of(interval).x2==628);
@@ -386,7 +405,7 @@ static void test_param_first_scan(void) {
     /* A typography-only update must not move the grid or replace either card. */
     layout_stock_card(native[2],272,116,32);
     changed=0;
-    inspect_param(&changed);
+    scan_param(&changed);
     assert(changed && range_updates==2 && param_interval_card.view==interval);
     check_card_style(param_interval_card,272,116,32);
 
@@ -418,22 +437,51 @@ static void test_param_first_scan(void) {
     send_touch(param_interval_card,0xb0,origin,origin,1,0);
     assert(atomic_load(&ml_status.param_clicks)==2 && atomic_load(&ml_status.enable_request)==0);
     assert(atomic_load(&ml_status.interval_request)==20);
+    if(front) {
+        assert(atomic_load(&ml_status.root_ready) && atomic_load(&ml_status.root_width)==342);
+        assert(!strcmp(views[view_index(param_interval_card.value)].text,"10 秒"));
+        assert(!format_button && raw_gate_fd<0 && !capture_badge);
+        assert(shutter_page==&shutter_page && !atomic_load(&ml_status.shutter_hooked));
+        assert(atomic_load(&ml_status.command)==4 && !gesture.active);
+        /* Rear-side or local edits are reflected only after publication by daemon. */
+        atomic_store(&ml_status.interval_request,0);
+        atomic_store(&ml_status.shoot_interval,20);
+        atomic_store(&ml_status.enable_cfg,0);
+        changed=0;
+        scan_param(&changed);
+        assert(changed && !strcmp(views[view_index(param_interval_card.value)].text,"20 秒"));
+        assert(!strcmp(views[view_index(param_toggle_card.value)].text,"关"));
+        atomic_store(&ml_status.shoot_interval,17);
+        changed=0;
+        scan_param(&changed);
+        assert(changed && !strcmp(views[view_index(param_interval_card.value)].text,"17 秒"));
+        atomic_store(&ml_status.shoot_running,1);
+        send_touch(param_interval_card,0xb0,origin,origin,1,0);
+        assert(atomic_load(&ml_status.interval_request)==0);
+        atomic_store(&ml_status.shoot_running,0);
+        atomic_store(&ml_status.param_config_ready,0);
+        send_touch(param_interval_card,0xb0,origin,origin,1,0);
+        assert(atomic_load(&ml_status.interval_request)==0 && atomic_load(&ml_status.param_clicks)==2);
+        atomic_store(&ml_status.param_config_ready,1);
+    }
 
     normal_photo=0; /* Mode flipped before the next scan: old handlers must not act. */
     send_touch(param_interval_card,0xb0,origin,origin,1,0);
     assert(atomic_load(&ml_status.param_clicks)==2);
     changed=0;
-    inspect_param(&changed);
+    scan_param(&changed);
     assert(changed && !param_pannel && !atomic_load(&ml_status.param_visible));
     assert(!pointer_at(toggle,VIEW_PARENT) && !pointer_at(interval,VIEW_PARENT));
     assert(observer.method==stub_native_outline_changed && range_count==3);
     assert(pointer_at(native[2],VIEW_FRONT)==tail);
 
     normal_photo=1;
-    inspect_param(NULL);
+    scan_param(NULL);
     assert(atomic_load(&ml_status.param_visible));
-    set_int(p,VIEW_FLAGS,0);
-    inspect_param(NULL);
+    if(front)fixture_front_context=NULL;
+    else set_int(p,VIEW_FLAGS,0);
+    scan_param(NULL);
+    if(front)assert(!atomic_load(&ml_status.root_ready) && !atomic_load(&ml_status.photo_mode));
     assert(!param_pannel && !atomic_load(&ml_status.param_visible));
     assert(observer.method==stub_native_outline_changed && int_at(p,PARAM_NATIVE_COUNT)==3);
 }
@@ -529,6 +577,32 @@ static void test_raw_format_cycle(void) {
     assert(!raw_compactor_online());
 }
 
+static void check_mailbox(const char *path,const char *expected) {
+    char buf[24];
+    int fd=open(path,O_RDONLY);
+    assert(fd>=0);
+    ssize_t n=read(fd,buf,sizeof(buf));
+    assert(n==(ssize_t)strlen(expected) && !memcmp(buf,expected,(size_t)n));
+    assert(close(fd)==0);
+}
+
+static void test_front_mailbox(void) {
+    const char *dir=getenv("RAW_TEST_DIR");
+    assert(dir && strlen(dir)<200);
+    char scratch[256],path[280];
+    snprintf(scratch,sizeof(scratch),"%s/mailbox.XXXXXX",dir);
+    assert(mkdtemp(scratch));
+    snprintf(path,sizeof(path),"%s/cmd",scratch);
+    int fd=open(path,O_CREAT|O_EXCL|O_WRONLY,0600);
+    assert(fd>=0 && write(fd,"stop\n",5)==5 && close(fd)==0);
+    assert(!ml_publish_if_empty(path,"interval 20\n",12));
+    check_mailbox(path,"stop\n");
+    assert(unlink(path)==0);
+    assert(ml_publish_if_empty(path,"interval 20\n",12));
+    check_mailbox(path,"interval 20\n");
+    assert(unlink(path)==0 && rmdir(scratch)==0); /* No leftover staging files. */
+}
+
 int main(int argc,char **argv) {
     assert(argc==2);
     param_toggle_card.value=&label_color;
@@ -584,7 +658,11 @@ int main(int argc,char **argv) {
     } else if(!strcmp(argv[1],"capture-badge")) {
         test_capture_badge();
     } else if(!strcmp(argv[1],"param-first-scan")) {
-        test_param_first_scan();
+        test_param_first_scan(0);
+    } else if(!strcmp(argv[1],"front-param")) {
+        test_param_first_scan(1);
+    } else if(!strcmp(argv[1],"front-mailbox")) {
+        test_front_mailbox();
     } else {
         assert(0 && "unknown test case");
     }

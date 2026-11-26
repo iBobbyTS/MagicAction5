@@ -1,8 +1,9 @@
 /* magiclapse GUI 插件 — 包装原厂图像加载插件获得 GUI 进程内执行权，
    在原生设置列表插入「间隔拍摄」入口并渲染控制面板。
-   机制与指纹闸继承自 action-control 已验证原型（同一后屏 GUI 二进制）。 */
+   后屏完整路径继承自 action-control，前屏只启用参数卡片。 */
 #define _GNU_SOURCE
 #include "magiclapse.h"
+#include "mailbox.h"
 #include "sha256.h"
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -22,6 +23,8 @@
 #define ML_REAL_IMAGE_PLUGIN "/usr/lib/libgui_image_loader.so"
 #endif
 #define ML_DAEMON_DIR "/run/magiclapse"
+#define ML_REAR_STATE "/run/magiclapse-gui"
+#define ML_FRONT_STATE "/run/magiclapse-gui-front"
 
 MlStatus ml_status;
 char ml_ui_debug[65536];
@@ -33,7 +36,7 @@ static pthread_once_t real_once=PTHREAD_ONCE_INIT, attach_once=PTHREAD_ONCE_INIT
 static int (*real_create)(const char *,void **);
 static void *real_library,*ew_context;
 static const uint32_t *ew_update_cycle;
-static int menu_mode;
+static int menu_mode,front_params_only;
 static char state_dir[256];
 static _Atomic int attached;
 static int enable_wake_fd=-1;
@@ -52,9 +55,11 @@ static void user_event(void *unused,int32_t *changed) {
     long expected=0;
     atomic_compare_exchange_strong(&ml_status.callback_tid,&expected,tid);
     if(expected && expected!=tid){atomic_store(&ml_status.error,4);return;}
-    void *root=NULL;
-    memcpy(&root,ew_context,sizeof(root));
-    atomic_store(&ml_status.root_ready,root!=NULL);
+    if(!front_params_only) {
+        void *root=NULL;
+        memcpy(&root,ew_context,sizeof(root));
+        atomic_store(&ml_status.root_ready,root!=NULL);
+    }
     if(menu_mode)ml_ui_tick(ew_context,changed);
 }
 
@@ -133,7 +138,7 @@ static void send_enable(int enabled) {
         }
         close(fd);
     }
-    if(!sent)send_daemon(enabled?"enable 1\n":"enable 0\n"); /* 兼容旧 daemon */
+    if(!sent && !front_params_only)send_daemon(enabled?"enable 1\n":"enable 0\n"); /* 后屏保留旧 daemon 兼容 */
 }
 
 static void *report_worker(void *unused) {
@@ -143,11 +148,11 @@ static void *report_worker(void *unused) {
     snprintf(control,sizeof(control),"%s/command",state_dir);
     static char last_status[768];int last_len=-1;
     int status_fail=0;
-    mkdir(ML_DAEMON_DIR,0777);
+    if(!front_params_only)mkdir(ML_DAEMON_DIR,0777);
     /* 自启兜底：/etc 是 automount overlay，开机 systemd 扫描 unit 时只看到
        只读底层（无 magiclapse），wants 自启永不生效；GUI 起来时 overlay 已挂载，
        此处幂等 start 一次保证 daemon 常驻（已 active 则为空操作） */
-    if(system("systemctl start magiclapse.service >/dev/null 2>&1")){}
+    if(!front_params_only && system("systemctl start magiclapse.service >/dev/null 2>&1")){}
     for(;;) {
         /* 1) GUI 侧状态报告（试跑/验证工具读） */
         char buffer[768];
@@ -183,7 +188,7 @@ static void *report_worker(void *unused) {
             atomic_store(&ml_ui_debug_ready,0);
         }
         /* 3) 验证 harness 命令（panel/close/settings/entry/dump/tap/swipe） */
-        int fd=atomic_load(&ml_status.command)?-1:open(control,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+        int fd=front_params_only || atomic_load(&ml_status.command)?-1:open(control,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
         if(fd>=0) {
             char command[96]={0};
             ssize_t count=read(fd,command,sizeof(command)-1);close(fd);
@@ -215,10 +220,16 @@ static void *report_worker(void *unused) {
         }
         /* 4) 面板/参数按钮请求 → daemon 命令（启停/间隔/配置开关） */
         int ival=atomic_exchange(&ml_status.interval_request,0);
-        if(ival>0){char c[32];int l=snprintf(c,sizeof(c),"interval %d\n",ival);send_daemon(c);(void)l;}
+        if(ival>0) {
+            char c[32];
+            int len=snprintf(c,sizeof(c),"interval %d\n",ival);
+            if(!front_params_only)send_daemon(c);
+            else if(atomic_load(&ml_status.param_config_ready))
+                (void)ml_publish_if_empty(ML_DAEMON_DIR "/cmd",c,(size_t)len);
+        }
         int en=atomic_exchange(&ml_status.enable_request,-1);
-        if(en>=0)send_enable(en);
-        int req=atomic_exchange(&ml_status.start_request,0);
+        if(en>=0 && (!front_params_only || atomic_load(&ml_status.param_config_ready)))send_enable(en);
+        int req=front_params_only?0:atomic_exchange(&ml_status.start_request,0);
         if(req==1 || req==2) {
             atomic_store(&ml_status.shoot_busy,1);
             if(req==1)send_daemon("start\n");   /* 无参：daemon 用其持久化 interval */
@@ -243,12 +254,14 @@ static void *report_worker(void *unused) {
                 atomic_store(&ml_status.shoot_next_us,next_us);
                 atomic_store(&ml_status.shoot_running,running?1:0);
                 if(have_enabled && interval>0)atomic_store(&ml_status.param_config_ready,1);
+                else if(front_params_only)atomic_store(&ml_status.param_config_ready,0);
                 if(!req)atomic_store(&ml_status.shoot_busy,0);
-            }
+            } else if(front_params_only)atomic_store(&ml_status.param_config_ready,0);
         } else {
             if(++status_fail>6) {   /* 6×500ms 无 status → daemon 不在了，状态归零 */
                 atomic_store(&ml_status.shoot_running,0);
                 atomic_store(&ml_status.shoot_next_us,0);
+                if(front_params_only)atomic_store(&ml_status.param_config_ready,0);
             }
             if(!req)atomic_store(&ml_status.shoot_busy,0);
         }
@@ -274,17 +287,24 @@ static void parse_params(const char *p) {
 static void attach_extension(void) {
     const char *mode=param_mode?param_mode:getenv("MAGICLAPSE_GUI_MODE");
     const char *directory=param_state?param_state:getenv("MAGICLAPSE_GUI_STATE");
-    if(!mode || strcmp(mode,"menu"))return;
-    if(!directory || strncmp(directory,"/run/magiclapse-gui",19) || strlen(directory)>=sizeof(state_dir))return;
+    if(!mode || !directory)return;
+    if(!strcmp(mode,"front-param") && !strcmp(directory,ML_FRONT_STATE))front_params_only=1;
+    else if(strcmp(mode,"menu") || !strcmp(directory,ML_FRONT_STATE)
+            || strncmp(directory,ML_REAR_STATE,sizeof(ML_REAR_STATE)-1)
+            || strlen(directory)>=sizeof(state_dir))return;
+    const char *expected=front_params_only
+        ?"e965fbc8588445f5fa922fd1df38ed7051198fe28a50c33e51c94246c00fdb27"
+        :"30eb933b1c2315984e150885124d277c13c1cef3194ba6c08cb3d4d1f6656db1";
+    char digest[65];
+    if(ac_sha256_file("/proc/self/exe",digest) || strcmp(digest,expected)) {
+        fprintf(stderr,"magiclapse-gui: unsupported GUI fingerprint for %s; using original plugin\n",mode);
+        return;
+    }
     mkdir(directory,0700);
     chmod(directory,0700);
     struct stat st;
     if(lstat(directory,&st) || !S_ISDIR(st.st_mode) || st.st_uid!=0 || (st.st_mode&0022))return;
     memcpy(state_dir,directory,strlen(directory)+1);
-    char digest[65];
-    if(ac_sha256_file("/proc/self/exe",digest) || strcmp(digest,"30eb933b1c2315984e150885124d277c13c1cef3194ba6c08cb3d4d1f6656db1")) {
-        fprintf(stderr,"magiclapse-gui: unsupported rear GUI fingerprint; using original plugin\n");return;
-    }
     void *(*get_service)(void)=(void *(*)(void))dlsym(RTLD_DEFAULT,"get_gui_service_handle");
     void (*register_event)(void *,AcUserEvent,void *,int32_t *)=(void (*)(void *,AcUserEvent,void *,int32_t *))dlsym(RTLD_DEFAULT,"EwGuiRegisterUserEvent");
     if(!get_service || !register_event)return;
@@ -302,7 +322,7 @@ static void attach_extension(void) {
     /* 哨兵初始化：enable_request=0 是合法值（关），不置 -1 的话每次 gui 重启
        worker 都会向 daemon 发一条 "enable 0"，静默关掉持久化配置 */
     atomic_store(&ml_status.enable_request,-1);
-    if(ml_ui_prepare()) {atomic_store(&ml_status.error,2);menu_mode=0;return;}
+    if(ml_ui_prepare(front_params_only)) {atomic_store(&ml_status.error,2);menu_mode=0;return;}
     enable_wake_fd=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
     pthread_t worker;
     if(pthread_create(&worker,NULL,report_worker,NULL)) {
@@ -314,7 +334,7 @@ static void attach_extension(void) {
     atomic_thread_fence(memory_order_release);
     register_event(ew_context,user_event,NULL,NULL);
     atomic_store(&attached,1);
-    fprintf(stderr,"magiclapse-gui: registered menu callback\n");
+    fprintf(stderr,"magiclapse-gui: registered %s callback\n",mode);
 }
 
 __attribute__((visibility("default")))

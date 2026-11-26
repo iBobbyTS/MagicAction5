@@ -1,6 +1,6 @@
 /* magiclapse GUI 插件 UI：参数面板选项（间隔拍摄开关 + 间隔时间卡片）、快门接管、
    倒计时角标；调试面板（panel 命令）保留间隔行/启停开关。
-   EW 私有字段/偏移与注入机制继承自 action-control 原型（同指纹后屏 GUI）。 */
+   后屏完整路径继承自 action-control；前屏只共用参数卡片。 */
 #define _GNU_SOURCE
 #include "magiclapse.h"
 #include <dlfcn.h>
@@ -88,7 +88,7 @@ static struct {
     int ready;
 } format_ew;
 static void prepare_raw_format(void);
-static void prepare_param_style(void);
+static int prepare_param_style(void);
 static void disarm_raw_format(void);
 
 static void *panel,*root_object;
@@ -97,6 +97,7 @@ static AcRect switch_knob_off,switch_knob_on;
 static int open_pending,close_pending,dump_pending;
 static int shown_running=-1,shown_frames=-1,shown_idx=-1;
 static uint32_t last_scan;
+static int front_params_only;
 static struct {int active;uint32_t start,duration;AcPoint from,to;} gesture;
 static size_t debug_used;
 char ml_tap_target[96];
@@ -260,7 +261,8 @@ static void dump_tree(void) {
     dump_pending=0;
 }
 
-int ml_ui_prepare(void) {
+int ml_ui_prepare(int front_only) {
+    front_params_only=front_only;
 #define RESOLVE(field,name) do {void *symbol=dlsym(RTLD_DEFAULT,name); if(!symbol)return -1; memcpy(&ew.field,&symbol,sizeof(symbol));} while(0)
     RESOLVE(group_class,"__vmt_CoreGroup");
     RESOLVE(rectangle_class,"__vmt_ViewsRectangle");
@@ -335,9 +337,9 @@ int ml_ui_prepare(void) {
 #undef RESOLVE
     void *symbol=dlsym(RTLD_DEFAULT,"ArchwayCamera_IsNormalPhoto");
     memcpy(&ew.is_normal_photo,&symbol,sizeof(symbol));
-    prepare_raw_format();
-    prepare_param_style();
-    return 0;
+    if(!front_params_only)prepare_raw_format();
+    int style_ready=prepare_param_style();
+    return front_params_only && (!ew.is_normal_photo || !style_ready)?-1:0;
 }
 
 static void *find_group(void *group,void *type,int depth,int *budget) {
@@ -398,8 +400,8 @@ static void refresh_interval_text(void);
 
 static void *param_part(void *pannel,size_t offset) {return (char *)pannel+offset;}
 
-static void prepare_param_style(void) {
-#define STYLE_SYMBOL(field,name) do {void *p=dlsym(RTLD_DEFAULT,name); if(!p)return; memcpy(&param_ew.field,&p,sizeof(p));} while(0)
+static int prepare_param_style(void) {
+#define STYLE_SYMBOL(field,name) do {void *p=dlsym(RTLD_DEFAULT,name); if(!p)return 0; memcpy(&param_ew.field,&p,sizeof(p));} while(0)
     STYLE_SYMBOL(round_class,"__vmt_MenuRoundRectangleComponent");
     STYLE_SYMBOL(idle,"ApperanceStyleControlCenterBgIdleColor");
     STYLE_SYMBOL(pressed,"ApperanceStyleControlCenterBgPressColor");
@@ -412,7 +414,7 @@ static void prepare_param_style(void) {
     STYLE_SYMBOL(text_align,"MenuAdvancedText_OnSetAlignment");
     STYLE_SYMBOL(text_color,"MenuAdvancedText_OnSetColor");
 #undef STYLE_SYMBOL
-    param_ew.ready=1;
+    return param_ew.ready=1;
 }
 
 static int param_display_state(void) {
@@ -425,13 +427,17 @@ static void param_show_state(int state) {
     param_ew.text_string(value,string(state==2?"拍摄中":state==1?"开":"关"));
     param_shown=state;
 }
+static int param_interval_seconds(void) {
+    return front_params_only?atomic_load(&ml_status.shoot_interval)
+        :ml_intervals[atomic_load(&ml_status.interval_idx)];
+}
 static void param_iv_show(void) {
     if(!param_interval_card.value)return;
     char buf[24];
-    int idx=atomic_load(&ml_status.interval_idx);
-    interval_label(buf,sizeof(buf),ml_intervals[idx]);
+    int seconds=param_interval_seconds();
+    interval_label(buf,sizeof(buf),seconds);
     param_ew.text_string(param_interval_card.value,string(buf));
-    param_iv_shown=idx;
+    param_iv_shown=seconds;
 }
 static void param_toggle(void) {
     if(atomic_load(&ml_status.shoot_busy) || atomic_load(&ml_status.shoot_running))return;
@@ -470,8 +476,20 @@ static void param_release(void *self,void *sender) {
     if(!param_pannel || !atomic_load(&ml_status.param_visible) || !is_normal_photo()
        || !(int_at(param_pannel,VIEW_FLAGS)&FLAG_VISIBLE)
        || pointer_at(self,VIEW_PARENT)!=param_pannel || !touch_tap(sender))return;
+    if(front_params_only && !atomic_load(&ml_status.param_config_ready))return;
     if(card==&param_toggle_card)param_toggle();
-    else {
+    else if(front_params_only) {
+        /* 前后屏共同读 daemon；不把尚未送达的值当成已生效。 */
+        if(atomic_load(&ml_status.shoot_running) || atomic_load(&ml_status.shoot_busy))return;
+        int interval=atomic_load(&ml_status.shoot_interval);
+        int next=0;
+        for(int i=0;i<ml_interval_count;i++)if(ml_intervals[i]==interval) {
+            next=(i+1)%ml_interval_count;
+            break;
+        }
+        atomic_fetch_add(&ml_status.param_clicks,1);
+        atomic_store(&ml_status.interval_request,ml_intervals[next]);
+    } else {
         atomic_fetch_add(&ml_status.param_clicks,1);
         cycle_interval();
         param_iv_show();
@@ -799,13 +817,13 @@ static void inspect_raw_format(void *p,int visible,int32_t *changed) {
 static void inspect_param(int32_t *changed) {
     void *p=find(ew.pannel_class);
     int photo=p && (int_at(p,VIEW_FLAGS)&FLAG_VISIBLE) && is_normal_photo();
-    inspect_raw_format(p,photo,changed);
+    if(!front_params_only)inspect_raw_format(p,photo,changed);
     atomic_store(&ml_status.photo_mode,photo);
     if(p!=param_pannel)drop_param_cards(0);
     ParamGrid grid=photo && atomic_load(&ml_status.param_config_ready)?read_param_grid(p):(ParamGrid){0};
     if(!grid.count)drop_param_cards(p && (int_at(p,VIEW_FLAGS)&FLAG_VISIBLE));
     else {
-        sync_param_interval();
+        if(!front_params_only)sync_param_interval();
         int relayout=0;
         ParamStyle style;
         int have_style=read_param_style(grid.sample,&style);
@@ -846,11 +864,23 @@ static void inspect_param(int32_t *changed) {
                 param_outline_changed(p,param_part(p,PARAM_OUTLINE));
                 if(changed)*changed=1;
             }
-            if(param_iv_shown!=atomic_load(&ml_status.interval_idx))param_iv_show();
+            if(param_iv_shown!=param_interval_seconds()) {
+                param_iv_show();
+                if(changed)*changed=1;
+            }
         }
     }
     if(atomic_exchange(&ml_status.param_visible,param_pannel!=NULL)!=(param_pannel!=NULL) && changed)
         *changed=1;
+}
+
+static void refresh_param_toggle(int32_t *changed) {
+    if(!param_pannel || !param_toggle_card.value)return;
+    int state=param_display_state();
+    if(state!=param_shown) {
+        param_show_state(state);
+        if(changed)*changed=1;
+    }
 }
 
 static void find_three(void *group,void *ta,void *tb,void *tc,void **oa,void **ob,void **oc,int depth,int *budget,int *panel_alive) {
@@ -1084,9 +1114,29 @@ static void start_gesture(int command) {
 
 void ml_ui_tick(void *context,int32_t *changed) {
     void *outer=pointer_at(context,0);
-    if(!outer) {disarm_raw_format();unhook_format_button();return;}
-    void *application=ew.cast(outer,ew.wrapper_class)?pointer_at(outer,0x4b0):outer;
+    void *application=outer && ew.cast(outer,ew.wrapper_class)?pointer_at(outer,0x4b0):outer;
     void *root=application?ew.cast(application,ew.app_class):NULL;
+    if(front_params_only) {
+        if(root!=root_object) {
+            drop_param_cards(0);
+            root_object=root;
+            last_scan=0;
+            atomic_store(&ml_status.param_visible,0);
+            atomic_store(&ml_status.photo_mode,0);
+        }
+        atomic_store(&ml_status.root_ready,root!=NULL);
+        if(!root)return;
+        uint32_t now=ew.ticks();
+        if(!last_scan || now-last_scan>=50) {
+            AcRect r=bounds_of(root);
+            atomic_store(&ml_status.root_width,r.x2-r.x1);
+            atomic_store(&ml_status.root_height,r.y2-r.y1);
+            inspect_param(changed);
+            last_scan=now;
+        }
+        refresh_param_toggle(changed);
+        return; /* 不在前屏挂快门、RAW、角标或使用后屏调试手势。 */
+    }
     if(!root) {disarm_raw_format();unhook_format_button();return;}
     if(root_object && root!=root_object) {disarm_raw_format();unhook_format_button();hide_panel();}
     root_object=root;
@@ -1170,12 +1220,6 @@ void ml_ui_tick(void *context,int32_t *changed) {
         }
     } else if(!panel) shown_running=-1;
     /* 参数面板小按钮：跟随 daemon（拍摄中/配置开/关）三态刷新 */
-    if(param_toggle_card.value) {
-        int state=param_display_state();
-        if(state!=param_shown) {
-            param_show_state(state);
-            if(changed)*changed=1;
-        }
-    }
+    refresh_param_toggle(changed);
     if(dump_pending)dump_tree();
 }

@@ -3,8 +3,8 @@
 #include <stdint.h>
 #include <stdatomic.h>
 
-/* 私有 EW 字段偏移仅对本机后屏 GUI 指纹（30eb933b…，plugin.c 校验）有效。
-   结构与偏移继承自 action-control 已验证的原型。 */
+/* 私有 EW 字段只在 plugin.c 校验过的屏幕/程序组合中使用。
+   前屏只使用经静态比对的参数卡片路径。 */
 typedef struct { int32_t x1,y1,x2,y2; } AcRect;
 typedef struct { int32_t x,y; } AcPoint;
 typedef struct { void *object; void (*method)(void *,void *); } AcSlot;
@@ -60,7 +60,7 @@ extern MlStatus ml_status;
 extern char ml_ui_debug[65536];
 extern _Atomic int ml_ui_debug_ready;
 
-int ml_ui_prepare(void);
+int ml_ui_prepare(int front_params_only);
 void ml_request_enable(int enabled);
 void ml_ui_tick(void *ew_context,int32_t *changed);
 
