@@ -365,6 +365,97 @@ static void test_param_first_scan(void) {
     assert(observer.method==stub_native_outline_changed && int_at(p,PARAM_NATIVE_COUNT)==3);
 }
 
+/* This test pins the audited stock owner, command ID and embedded release slot
+   independently of the constants used by the plugin. Only native rendering is stubbed. */
+static unsigned char fixture_metadata[0x1200];
+static int stock_format=2;
+static void *stock_format_button;
+static void *stub_meta(void *object,void *type) {(void)object;(void)type;return fixture_metadata;}
+static void *stub_variant(void *resource) {(void)resource;return "RAW";}
+static int32_t stub_format_int(void *option) {assert(option==fixture_metadata+0xf68);return stock_format;}
+static int32_t stub_option_count(void *option) {assert(option==fixture_metadata+0xf68);return 2;}
+static int32_t stub_option_value(void *option,int32_t idx) {assert(option==fixture_metadata+0xf68);return 2+idx;}
+static void stub_format_label(void *view,void *text) {set_ptr(view,0x4b8,text);}
+static void stub_format_update(void *button) {stub_format_label((char *)button+0xaa0,stock_format==2?"JPEG":"JPEG+RAW");}
+static void stub_set_pressed(void *button,uint8_t state) {(void)button;assert(state==0);}
+static void stub_format_release(void *button,void *sender) {
+    assert(button==stock_format_button && sender==(char *)button+0x1038);
+    assert(raw_gate_fd<0 && "stock format must not change while clearing is selected");
+    ++native_presses;
+    stock_format=stock_format==2?3:2;
+    stub_format_update(button);
+}
+static void test_raw_format_cycle(void) {
+    const char *dir=getenv("RAW_TEST_DIR");
+    assert(dir && strlen(dir)<200);
+    raw_gate_dir=dir;
+    assert(!raw_compactor_online());
+    int compactor=open(dir,O_RDONLY|O_DIRECTORY);
+    assert(compactor>=0 && flock(compactor,LOCK_EX|LOCK_NB)==0 && raw_compactor_online());
+    char path[256];
+    snprintf(path,sizeof(path),"%s/selected",dir);
+    ew.dtbtn_class=&ew.dtbtn_class;
+    ew.cast=stub_cast;ew.lock=ew.unlock=stub_lock;
+    ew.is_normal_photo=stub_normal_photo;
+    format_ew.ready=1;
+    format_ew.auto_object=stub_meta;format_ew.variant_string=stub_variant;
+    format_ew.get_int=stub_format_int;format_ew.count=stub_option_count;format_ew.value=stub_option_value;
+    format_ew.release=stub_format_release;format_ew.update=stub_format_update;
+    format_ew.pressed=stub_set_pressed;format_ew.label=stub_format_label;
+    void *p=fixture_pannel=stub_object(&fixture_pannel,NULL);
+    void *b=stock_format_button=stub_object(ew.dtbtn_class,NULL);
+    void *unrelated=stub_object(ew.dtbtn_class,NULL);
+    set_ptr(b,0x30,p);set_int(b,0x40,1);
+    set_ptr(unrelated,0x30,p);set_int(unrelated,0x40,1);
+    set_ptr(p,0x1f0,unrelated);set_ptr(p,0x1f8,b);set_int(p,0x2468,2);set_int(p,0x40,1);
+    set_int(fixture_metadata+0xf68,0x60,703);
+    set_ptr(b,0x170,fixture_metadata+0xf68);
+    AcSlot release={b,stub_format_release};
+    ParamCard native={.view=b,.touch=(char *)b+0x1038};
+    memcpy((char *)native.touch+0xb0,&release,sizeof(release));
+    stub_format_update(b);
+    assert(access(path,F_OK)!=0);
+    normal_photo=1;
+    inspect_raw_format(p,1,NULL);
+    assert(format_button==b && raw_gate_fd<0);
+    AcPoint at={10,10};
+    send_touch(native,0xb0,at,at,1,0);
+    assert(stock_format==3 && native_presses==1 && raw_gate_fd<0 && access(path,F_OK)!=0);
+    send_touch(native,0xb0,at,at,1,1);
+    send_touch(native,0xb0,at,(AcPoint){10,30},1,0);
+    assert(raw_gate_fd<0 && native_presses==1);
+    set_int(b,0x1110,1);
+    send_touch(native,0xb0,at,at,1,0);
+    assert(raw_gate_fd<0 && native_presses==1);
+    set_int(b,0x1110,0);
+    send_touch(native,0xb0,at,at,1,0);
+    assert(stock_format==3 && native_presses==1 && raw_gate_fd>=0);
+    assert(!strcmp(pointer_at(b,0xaa0+0x4b8),"RAW"));
+    int gate=open(path,O_RDONLY);
+    assert(gate>=0 && flock(gate,LOCK_SH|LOCK_NB)!=0);
+    /* Closing/reopening the panel must not change the user's selection. */
+    inspect_raw_format(p,0,NULL);
+    assert(!format_button && raw_gate_fd>=0);
+    inspect_raw_format(p,1,NULL);
+    assert(format_button==b && !strcmp(pointer_at(b,0xaa0+0x4b8),"RAW"));
+    send_touch(native,0xb0,at,at,1,0);
+    assert(stock_format==2 && native_presses==2 && raw_gate_fd<0 && access(path,F_OK)!=0);
+    assert(flock(gate,LOCK_SH|LOCK_NB)==0);
+    close(gate);
+    assert(!strcmp(pointer_at(b,0xaa0+0x4b8),"JPEG"));
+    send_touch(native,0xb0,at,at,1,0);
+    send_touch(native,0xb0,at,at,1,0);
+    assert(raw_gate_fd>=0 && stock_format==3);
+    normal_photo=0;
+    inspect_raw_format(p,0,NULL);
+    assert(!format_button && raw_gate_fd<0 && access(path,F_OK)!=0);
+    assert(!strcmp(pointer_at(b,0xaa0+0x4b8),"JPEG+RAW"));
+    memcpy(&release,(char *)native.touch+0xb0,sizeof(release));
+    assert(release.method==stub_format_release);
+    close(compactor);
+    assert(!raw_compactor_online());
+}
+
 int main(int argc,char **argv) {
     assert(argc==2);
     param_toggle_card.value=&label_color;
@@ -375,7 +466,8 @@ int main(int argc,char **argv) {
     ew.text_color=stub_color;
     atomic_store(&ml_status.enable_request,-1);
 
-    if(!strcmp(argv[1],"running-tap")) {
+    if(!strcmp(argv[1],"raw-format"))test_raw_format_cycle();
+    else if(!strcmp(argv[1],"running-tap")) {
         atomic_store(&ml_status.enable_cfg,1);
         atomic_store(&ml_status.shoot_running,1);
         param_show_state(param_display_state());

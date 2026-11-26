@@ -4,10 +4,16 @@
 #define _GNU_SOURCE
 #include "magiclapse.h"
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 enum {
     VIEW_PARENT=0x30, VIEW_BOUNDS=0x50,
@@ -70,6 +76,19 @@ static struct {
     void (*touch_point[4])(void *,AcPoint);
     void (*touch_retarget)(void *,int32_t);
 } ew;
+
+/* Optional on top of the verified rear-GUI ABI; a missing symbol leaves stock Format intact. */
+static struct {
+    void *metadata_auto,*metadata_class,*raw_label;
+    void *(*auto_object)(void *,void *);
+    void *(*variant_string)(void *);
+    int32_t (*get_int)(void *),(*count)(void *),(*value)(void *,int32_t);
+    void (*release)(void *,void *),(*update)(void *),(*label)(void *,void *);
+    void (*pressed)(void *,uint8_t);
+    int ready;
+} format_ew;
+static void prepare_raw_format(void);
+static void disarm_raw_format(void);
 
 static void *panel,*root_object;
 static void *interval_text,*status_text,*switch_track,*switch_knob;
@@ -315,6 +334,7 @@ int ml_ui_prepare(void) {
 #undef RESOLVE
     void *symbol=dlsym(RTLD_DEFAULT,"ArchwayCamera_IsNormalPhoto");
     memcpy(&ew.is_normal_photo,&symbol,sizeof(symbol));
+    prepare_raw_format();
     return 0;
 }
 
@@ -383,22 +403,23 @@ static void param_toggle(void) {
     /* 只改配置；显示等待 daemon 确认。 */
     ml_request_enable(!atomic_load(&ml_status.enable_cfg));
 }
-static void param_release(void *self,void *sender) {
-    if(!param_pannel || !atomic_load(&ml_status.param_visible) || !is_normal_photo()
-       || !(int_at(param_pannel,VIEW_FLAGS)&FLAG_VISIBLE))return;
-    ParamCard *card=self==param_toggle_card.view?&param_toggle_card:&param_interval_card;
-    if(!self || self!=card->view || !sender || sender!=card->touch
-       || pointer_at(self,VIEW_PARENT)!=param_pannel)return;
-    const unsigned char *touch=sender;
+static int touch_tap(const unsigned char *touch) {
     /* 原厂移交会对旧 handler 发一次取消式释放，即使触点还在卡片内。 */
-    if(!touch[TOUCH_INSIDE] || touch[TOUCH_AUTO_DEFLECTED])return;
+    if(!touch[TOUCH_INSIDE] || touch[TOUCH_AUTO_DEFLECTED])return 0;
     /* SimpleTouchHandler 和真卡片用同一移交阈值。即使未找到接手的滚动器，
        释放点也不能把拖动末尾当成点击。位移在 handler 本地坐标系中比较。 */
     AcPoint hit,current;
     memcpy(&hit,touch+TOUCH_HIT_POS,sizeof(hit));
     memcpy(&current,touch+TOUCH_CURRENT_POS,sizeof(current));
     int64_t dx=(int64_t)current.x-hit.x,dy=(int64_t)current.y-hit.y;
-    if(dx<=-PARAM_RETARGET || dx>=PARAM_RETARGET || dy<=-PARAM_RETARGET || dy>=PARAM_RETARGET)return;
+    return dx>-PARAM_RETARGET && dx<PARAM_RETARGET && dy>-PARAM_RETARGET && dy<PARAM_RETARGET;
+}
+static void param_release(void *self,void *sender) {
+    if(!param_pannel || !atomic_load(&ml_status.param_visible) || !is_normal_photo()
+       || !(int_at(param_pannel,VIEW_FLAGS)&FLAG_VISIBLE))return;
+    ParamCard *card=self==param_toggle_card.view?&param_toggle_card:&param_interval_card;
+    if(!self || self!=card->view || !sender || sender!=card->touch
+       || pointer_at(self,VIEW_PARENT)!=param_pannel || !touch_tap(sender))return;
     if(card==&param_toggle_card)param_toggle();
     else {
         atomic_fetch_add(&ml_status.param_clicks,1);
@@ -533,9 +554,169 @@ static void insert_param_cards(void *pannel) {
         ew.embedded(view,1);
     }
 }
+/* Photo PRO Format is a stock cycle, not a popup. Keep its option model and only
+   interpose on the one confirmed release slot: JPEG → JPEG+RAW → RAW → JPEG.
+   The third position is display/policy only; no unsupported enum reaches DJI. */
+enum {
+    PHOTO_FORMAT_OPTION=0xf68, FORMAT_CHOICE=0x170, FORMAT_VALUE_LABEL=0xaa0,
+    FORMAT_TOUCH=0x1038, FORMAT_BLOCKED=0x1110, FORMAT_DISABLED=0x1153,
+    FORMAT_BEHAVIOR=0x1218, FORMAT_CMD=0x60, PHOTO_FORMAT_CMD=703,
+    ADV_TEXT_FORMAT_STRING=0x4b8,
+    FORMAT_JPEG=2, FORMAT_JPEG_RAW=3
+};
+static const char *raw_gate_dir="/run/magiclapse-gui/raw-format";
+static int raw_gate_fd=-1;
+static void *format_button,*format_panel;
+
+static void prepare_raw_format(void) {
+#define FORMAT_SYMBOL(field,name) do {void *p=dlsym(RTLD_DEFAULT,name); if(!p)return; memcpy(&format_ew.field,&p,sizeof(p));} while(0)
+    FORMAT_SYMBOL(metadata_auto,"MetaDatagMetadata");
+    FORMAT_SYMBOL(metadata_class,"__vmt_MetaDataMetadataClass");
+    FORMAT_SYMBOL(auto_object,"EwGetAutoObject");
+    FORMAT_SYMBOL(variant_string,"EwGetVariantOfString");
+    FORMAT_SYMBOL(raw_label,"Stringssid_image_photo_format_raw");
+    FORMAT_SYMBOL(get_int,"DjiDataBaseItem__GetInt");
+    FORMAT_SYMBOL(count,"DjiDataBaseItem__GetOptionNum");
+    FORMAT_SYMBOL(value,"DjiDataBaseItem__GetOptionInt");
+    FORMAT_SYMBOL(release,"ImageSettingDynamicTextBtn_OnRelease");
+    FORMAT_SYMBOL(update,"ImageSettingDynamicTextBtn_UpdateViewState");
+    FORMAT_SYMBOL(pressed,"ImageSettingDynamicTextBtn_OnSetPressed");
+    FORMAT_SYMBOL(label,"MenuAdvancedText_OnSetFormatString");
+#undef FORMAT_SYMBOL
+    format_ew.ready=1;
+}
+static void *photo_format_option(void) {
+    if(!format_ew.ready)return NULL;
+    void *metadata=format_ew.auto_object(format_ew.metadata_auto,format_ew.metadata_class);
+    return metadata?(char *)metadata+PHOTO_FORMAT_OPTION:NULL;
+}
+static int supported_format(void *option) {
+    return option && int_at(option,FORMAT_CMD)==PHOTO_FORMAT_CMD && format_ew.count(option)==2
+        && format_ew.value(option,0)==FORMAT_JPEG && format_ew.value(option,1)==FORMAT_JPEG_RAW;
+}
+static int raw_compactor_online(void) {
+    int dir=open(raw_gate_dir,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(dir<0)return 0;
+    struct stat st;
+    /* An old version (or a stopped service leaving a directory) cannot enable RAW. */
+    int ready=!fstat(dir,&st) && st.st_uid==geteuid() && (st.st_mode&0777)==0700
+        && flock(dir,LOCK_SH|LOCK_NB)<0 && errno==EWOULDBLOCK;
+    close(dir);
+    return ready;
+}
+static int arm_raw_format(void) {
+    char stage[256],path[256];
+    /* Publish a fresh locked inode atomically; an orphaned file cannot authorize writes. */
+    if(!raw_compactor_online())return 0;
+    snprintf(stage,sizeof(stage),"%s/.selected.XXXXXX",raw_gate_dir);
+    snprintf(path,sizeof(path),"%s/selected",raw_gate_dir);
+    int fd=mkstemp(stage);
+    if(fd<0)return 0;
+    if(fcntl(fd,F_SETFD,FD_CLOEXEC) || flock(fd,LOCK_EX|LOCK_NB) || rename(stage,path)) {
+        (void)unlink(stage);
+        close(fd);
+        return 0;
+    }
+    raw_gate_fd=fd;
+    return 1;
+}
+static void disarm_raw_format(void) {
+    if(raw_gate_fd<0)return;
+    char path[256];
+    snprintf(path,sizeof(path),"%s/selected",raw_gate_dir);
+    struct stat own,current;
+    if(!fstat(raw_gate_fd,&own) && !lstat(path,&current) && own.st_dev==current.st_dev && own.st_ino==current.st_ino)
+        (void)unlink(path);
+    close(raw_gate_fd);
+    raw_gate_fd=-1;
+    if(format_button)format_ew.update(format_button);
+}
+static void raw_format_release(void *self,void *sender) {
+    if(self!=format_button || !self)return;
+    const char *button=self;
+    void *option=photo_format_option();
+    if(!is_normal_photo() || pointer_at(self,VIEW_PARENT)!=format_panel
+       || pointer_at(self,FORMAT_CHOICE)!=option || !supported_format(option) || int_at(self,FORMAT_BEHAVIOR)) {
+        disarm_raw_format();
+        format_ew.release(self,sender);
+        return;
+    }
+    if(sender!=button+FORMAT_TOUCH || !touch_tap(sender)) {format_ew.pressed(self,0);return;}
+    if(!(int_at(self,VIEW_FLAGS)&FLAG_VISIBLE) || !(int_at(format_panel,VIEW_FLAGS)&FLAG_VISIBLE)
+       || int_at(self,FORMAT_BLOCKED) || button[FORMAT_DISABLED]) {format_ew.pressed(self,0);return;}
+    if(atomic_load(&ml_status.shoot_busy) || atomic_load(&ml_status.shoot_running)) {
+        format_ew.pressed(self,0);
+        return;
+    }
+    if(raw_gate_fd>=0)disarm_raw_format();
+    else if(format_ew.get_int(option)==FORMAT_JPEG_RAW) {
+        void *label=format_ew.variant_string(format_ew.raw_label);
+        if(label && arm_raw_format()) {
+            format_ew.pressed(self,0);
+            format_ew.label((char *)self+FORMAT_VALUE_LABEL,label);
+            return;
+        }
+    }
+    format_ew.release(self,sender);
+}
+static void unhook_format_button(void) {
+    if(!format_button)return;
+    void *slot_address=(char *)format_button+FORMAT_TOUCH+TOUCH_RELEASE_SLOT;
+    AcSlot slot;
+    memcpy(&slot,slot_address,sizeof(slot));
+    if(slot.object==format_button && slot.method==raw_format_release) {
+        slot.method=format_ew.release;
+        memcpy(slot_address,&slot,sizeof(slot));
+    }
+    if(raw_gate_fd>=0)format_ew.update(format_button);
+    ew.unlock(format_button);
+    format_button=format_panel=NULL;
+}
+static void inspect_raw_format(void *p,int visible,int32_t *changed) {
+    if(!format_ew.ready || (!visible && !format_button && raw_gate_fd<0))return;
+    int photo=visible || is_normal_photo();
+    void *option=photo?photo_format_option():NULL,*candidate=NULL;
+    int supported=supported_format(option);
+    if(raw_gate_fd>=0 && (!supported || format_ew.get_int(option)!=FORMAT_JPEG_RAW)) {
+        disarm_raw_format();
+        if(changed)*changed=1;
+    }
+    if(visible && supported) {
+        int fits=int_at(p,PARAM_NATIVE_COUNT);
+        for(int i=0;i<fits && i<16;i++) {
+            void *b=pointer_at(p,PARAM_NATIVE_BTNS+i*sizeof(void *));
+            if(!b || !ew.cast(b,ew.dtbtn_class) || pointer_at(b,VIEW_PARENT)!=p
+               || pointer_at(b,FORMAT_CHOICE)!=option || int_at(b,FORMAT_BEHAVIOR))continue;
+            candidate=b;
+            break;
+        }
+    }
+    if(candidate!=format_button || (candidate && p!=format_panel))unhook_format_button();
+    if(candidate && !format_button) {
+        void *slot_address=(char *)candidate+FORMAT_TOUCH+TOUCH_RELEASE_SLOT;
+        AcSlot slot;
+        memcpy(&slot,slot_address,sizeof(slot));
+        if(slot.object==candidate && slot.method==format_ew.release) {
+            ew.lock(candidate);
+            format_button=candidate;format_panel=p;
+            slot.method=raw_format_release;
+            memcpy(slot_address,&slot,sizeof(slot));
+        }
+    }
+    if(raw_gate_fd>=0 && format_button) {
+        /* A stock refresh (including language/rotation) can redraw the native value. */
+        void *label=(char *)format_button+FORMAT_VALUE_LABEL;
+        void *before=pointer_at(label,ADV_TEXT_FORMAT_STRING);
+        void *text=format_ew.variant_string(format_ew.raw_label);
+        if(text)format_ew.label(label,text);
+        if(changed && before!=pointer_at(label,ADV_TEXT_FORMAT_STRING))*changed=1;
+    }
+}
+
 static void inspect_param(int32_t *changed) {
     void *p=find(ew.pannel_class);
     int photo=p && (int_at(p,VIEW_FLAGS)&FLAG_VISIBLE) && is_normal_photo();
+    inspect_raw_format(p,photo,changed);
     atomic_store(&ml_status.photo_mode,photo);
     if(p!=param_pannel)drop_param_cards(0);
     ParamGrid grid=photo && atomic_load(&ml_status.param_config_ready)?read_param_grid(p):(ParamGrid){0};
@@ -811,11 +992,11 @@ static void start_gesture(int command) {
 
 void ml_ui_tick(void *context,int32_t *changed) {
     void *outer=pointer_at(context,0);
-    if(!outer)return;
+    if(!outer) {disarm_raw_format();unhook_format_button();return;}
     void *application=ew.cast(outer,ew.wrapper_class)?pointer_at(outer,0x4b0):outer;
     void *root=application?ew.cast(application,ew.app_class):NULL;
-    if(!root)return;
-    if(root_object && root!=root_object) {hide_panel();}
+    if(!root) {disarm_raw_format();unhook_format_button();return;}
+    if(root_object && root!=root_object) {disarm_raw_format();unhook_format_button();hide_panel();}
     root_object=root;
     uint32_t now=ew.ticks();
     if(!last_scan || now-last_scan>=50) {

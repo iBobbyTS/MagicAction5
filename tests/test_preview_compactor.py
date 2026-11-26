@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Focused tests use disposable synthetic JPEG/DNG/index files, no camera writes."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import ctypes.util
+import fcntl
 import os
+from queue import Queue
 from pathlib import Path
 import sqlite3
 import struct
@@ -199,6 +202,103 @@ class PairTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'pair changed'):
             exp.apply(lambda: None)
         self.assertEqual(self.j.read_bytes(),self.orig)
+
+
+    def test_deselection_at_final_gate_keeps_original_and_removes_staging(self):
+        exp = self.prepared()
+        path = self.root/'selected'
+        with raw_owner(path) as owner, closing(pc.open_raw_gate(path)) as reader:
+            def guard():
+                pc.require_raw_gate(reader)
+                fcntl.flock(owner, fcntl.LOCK_UN)
+            with (patch.object(pc, 'RAW_GATE', path), self.assertRaises(pc.MediaUnavailable)):
+                exp.apply(guard, lambda: pc.require_raw_gate(reader))
+        self.assertEqual(self.j.read_bytes(), self.orig)
+        self.assertFalse(list(self.j.parent.glob('.magiclapse-preview-*')))
+
+    @unittest.skipUnless(sys.platform == 'linux', 'requires real Linux inotify')
+    def test_raw_only_rearms_after_off_and_never_backfills(self):
+        gate = self.root/'run/raw-format/selected'
+        marker = self.root/'install-opt-in'
+        mountinfo = self.root/'mountinfo'
+        marker.touch()
+        mountinfo.touch()
+        events = Queue()
+
+        def snapshot(number):
+            j = self.j.with_name(f'DJI_20261125160000_{number}_D_A00.JPG')
+            d = j.with_suffix('.DNG')
+            self.scr.with_name(j.with_suffix('.SCR').name).write_bytes(self.preview)
+            self.thm.with_name(j.with_suffix('.THM').name).write_bytes(self.thumb)
+            with closing(sqlite3.connect(self.db)) as conn, conn:
+                base = number * 2
+                conn.executemany('INSERT INTO gis_info_table VALUES (?,?,?,0,?,1)',
+                                 [(str(j), number, number, base), (str(d), number, number, base+1)])
+                conn.executemany('INSERT INTO image_info_table SELECT ?,thm_offset,thm_size,scr_offset,scr_size '
+                                 'FROM image_info_table WHERE ID=?', [(base, 1), (base+1, 2)])
+            return j, d
+
+        def ready(event):
+            # Any unexpected compaction makes the sequence fail; do not filter events.
+            self.assertEqual(events.get(timeout=5)[0], event)
+
+        stock, pending, authorized = map(snapshot, (422, 423, 424))
+        with (patch.object(pc, 'RAW_GATE', gate), patch.object(pc, 'OPT_IN', marker),
+              patch.object(pc, 'MOUNTINFO', mountinfo),
+              patch.object(pc, 'mount_id', return_value=('test', 'device', self.root.stat().st_dev)),
+              patch.object(pc, 'emit', side_effect=lambda event, **kw: events.put((event,kw))),
+              ThreadPoolExecutor(max_workers=1) as workers):
+            job = workers.submit(pc.watch_media, self.root, apply=True, seconds=12, once=True)
+            ready('waiting_raw')
+            stock[0].write_bytes(self.orig)
+            sample_dng(stock[1], self.preview, (7296,5472), (960,720))
+            with raw_owner(gate) as first:
+                ready('armed')
+                pending[0].write_bytes(self.orig)
+                gate.unlink()
+                fcntl.flock(first, fcntl.LOCK_UN)
+                ready('disarmed')
+            ready('waiting_raw')
+            sample_dng(pending[1], self.preview, (7296,5472), (960,720))
+            with raw_owner(gate):
+                ready('armed')
+                dng_stamp = sample_dng(authorized[1], self.preview, (7296,5472), (960,720))
+                self.assertEqual(dng_stamp, 4096)
+                original_dng = pc.current_version(authorized[1])
+                authorized[0].write_bytes(self.orig)
+                event, details = events.get(timeout=5)
+                self.assertEqual((event, details['path']), ('compacted', str(authorized[0])))
+                self.assertTrue(job.result(timeout=5))
+        self.assertEqual(pc.current_version(authorized[1]), original_dng)
+        self.assertLess(authorized[0].stat().st_size, len(self.orig))
+        for j in (self.j, stock[0], pending[0]):
+            self.assertEqual(j.read_bytes(), self.orig)
+
+
+def raw_owner(path):
+    stage = path.with_name('.selection-fixture')
+    fd = os.open(stage, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    f = os.fdopen(fd, 'wb')
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.replace(stage, path)
+        return f
+    except BaseException:
+        f.close()
+        raise
+
+
+class RawGateTest(unittest.TestCase):
+    def test_requires_live_lock_and_same_generation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'selected'
+            self.assertIsNone(pc.open_raw_gate(path))
+            with raw_owner(path), closing(pc.open_raw_gate(path)) as first:
+                self.assertTrue(pc.raw_gate_held(first, path))
+                with raw_owner(path), closing(pc.open_raw_gate(path)) as replacement:
+                    self.assertFalse(pc.raw_gate_held(first, path))
+                    self.assertTrue(pc.raw_gate_held(replacement, path))
+                self.assertIsNone(pc.open_raw_gate(path))  # GUI exited; stale marker remains.
 
 
 class PairQueueTest(unittest.TestCase):

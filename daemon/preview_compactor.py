@@ -2,6 +2,7 @@
 """Opt-in Action 5 Pro post-save JPG compaction; leaves DNG and the native index intact."""
 import argparse
 from collections import namedtuple
+from contextlib import contextmanager, nullcontext
 import ctypes as C
 import hashlib
 import json
@@ -176,6 +177,7 @@ def version(st):
 MEDIA = Path('/mnt/media_rw/emulated')
 MOUNTINFO = Path('/proc/self/mountinfo')
 OPT_IN = Path('/data/magiclapse/preview-compaction.enabled')
+RAW_GATE = Path('/run/magiclapse-gui/raw-format/selected')
 DO_NOT_DISTURB = 0.30  # quiet after the last CLOSE_WRITE; never substitutes for the index
 PAIR_TIMEOUT = 20.0
 MAX_JPG = 32 * 1024 * 1024
@@ -360,7 +362,7 @@ class Prepared:
         require(self.stamps == (current_version(self.jpg),current_version(self.dng)), 'pair changed')
         require(all(current_version(p) == stamp for p,stamp in self.side_versions), 'preview sidecars changed')
 
-    def apply(self, guard):
+    def apply(self, guard, authorize=lambda: None):
         # Replacement is same-directory and only after verifying the written staged bytes.
         folder = os.open(self.jpg.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         tmp = None
@@ -392,6 +394,7 @@ class Prepared:
                 require(os.path.samestat(dir_st,self.jpg.parent.lstat()), 'staging directory moved')
                 require(version(os.fstat(f.fileno())) == version(os.stat(tmp,dir_fd=folder,follow_symlinks=False)),
                         'staging file changed')
+                authorize()  # Last check before the irreversible replacement.
                 os.replace(tmp,self.jpg.name,src_dir_fd=folder,dst_dir_fd=folder)
                 tmp = None
             try:
@@ -484,9 +487,8 @@ class Watch:
             raise OSError(C.get_errno(),'inotify_init1')
         self.paths = {}
 
-    def add(self, path):
-        mask = MODIFY|ATTRIB|CLOSE|MOVED_FROM|MOVED_TO|CREATE|DELETE|0xc00|0x03000000
-        wd = self.lib.inotify_add_watch(self.fd,os.fsencode(path),mask)
+    def add(self, path, mask=MODIFY|ATTRIB|CLOSE|MOVED_FROM|MOVED_TO|CREATE|DELETE):
+        wd = self.lib.inotify_add_watch(self.fd,os.fsencode(path),mask|0xc00|0x03000000)
         if wd < 0:
             raise OSError(C.get_errno(),str(path))
         self.paths[wd] = path
@@ -523,26 +525,129 @@ def wait_events(changes, watch, timeout):
     return bool(readable)
 
 
-def watch_media(media, apply=False, seconds=None, once=False):
-    deadline = None if seconds is None else time.monotonic() + seconds
-    # Open before the initial snapshot and keep the same descriptor across all mounts.
-    with MOUNTINFO.open('rb') as changes:
-        while remaining(deadline) != 0:
-            try:
-                mid = mount_id(media)
-            except MediaUnavailable as exc:
-                emit('waiting_mount', reason=str(exc))
-                wait_events(changes, None, remaining(deadline))
-                continue
-            try:
-                return watch_volume(media, mid, changes, apply, deadline, once)
-            except (MediaUnavailable, FileNotFoundError) as exc:
-                # The next observation gets new watch descriptors and starts with no pairs.
-                emit('disarmed', reason=str(exc))
+# The camera's trimmed Python does not ship the fcntl extension. Use the same
+# libc flock and Linux lock bits as the GUI, through the existing ctypes runtime.
+LOCK_SH, LOCK_EX, LOCK_NB, LOCK_UN = 1, 2, 4, 8
+_flock = C.CDLL(None, use_errno=True).flock
+_flock.argtypes = [C.c_int, C.c_int]
+_flock.restype = C.c_int
+
+
+def flock(fd, mode):
+    if _flock(fd, mode) != 0:
+        err = C.get_errno()
+        raise OSError(err, os.strerror(err))
+
+
+def raw_gate_held(f, path):
+    """A stale marker (even after a GUI crash) is never a live selection."""
+    try:
+        st = os.fstat(f.fileno())
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
+                or stat.S_IMODE(st.st_mode) != 0o600 or st.st_size != 0
+                or not os.path.samestat(st, path.lstat())):
+            return False
+        try:
+            flock(f.fileno(), LOCK_SH | LOCK_NB)
+        except BlockingIOError:
+            return True
+        flock(f.fileno(), LOCK_UN)
+    except OSError:
+        pass
     return False
 
 
-def watch_volume(media, mid, changes, apply, deadline, once):
+def open_raw_gate(path):
+    try:
+        f = read_file(path)
+    except OSError:
+        return None
+    if raw_gate_held(f, path):
+        return f
+    f.close()
+    return None
+
+
+def require_raw_gate(f):
+    if not raw_gate_held(f, RAW_GATE):
+        raise MediaUnavailable('RAW was deselected; discard pending photos')
+
+
+@contextmanager
+def watch_raw_gate():
+    # Start before the GUI if necessary, without touching the persistent opt-in.
+    # Use a dedicated directory so status.json updates do not wake the compactor.
+    for p in (RAW_GATE.parent.parent, RAW_GATE.parent):
+        p.mkdir(mode=0o700, exist_ok=True)
+        st = p.lstat()
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid()
+                and stat.S_IMODE(st.st_mode) == 0o700, 'unsafe RAW selection directory')
+    fd = os.open(RAW_GATE.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        watch = Watch()
+        try:
+            watch.add(RAW_GATE.parent, MOVED_TO | DELETE)
+            # Signal readiness only after enrolling the watch.
+            flock(fd, LOCK_EX | LOCK_NB)
+            yield watch
+        finally:
+            watch.close()
+    finally:
+        os.close(fd)
+
+
+def wait_apply_events(changes, watch, control, timeout):
+    media_fds = [watch.fd] if watch else []
+    ready, _, _ = select.select(media_fds + [control.fd], [], [changes], timeout)
+    if control.fd in ready:
+        try:
+            for _ in control.read():
+                pass  # A wakeup only: the held inode, not the event, authorizes work.
+        except MediaUnavailable as exc:
+            raise RuntimeError("RAW selection watch was interrupted") from exc
+    return bool(watch and watch.fd in ready)
+
+
+def watch_media(media, apply=False, seconds=None, once=False):
+    deadline = None if seconds is None else time.monotonic() + seconds
+    control_context = watch_raw_gate() if apply else nullcontext()
+    waiting_raw = False
+    # Keep the mountinfo descriptor across both storage and RAW transitions.
+    with MOUNTINFO.open('rb') as changes, control_context as control:
+        def wait(watch, timeout):
+            if control:
+                return wait_apply_events(changes, watch, control, timeout)
+            return wait_events(changes, watch, timeout)
+
+        while remaining(deadline) != 0:
+            gate = open_raw_gate(RAW_GATE) if apply else None
+            if apply and gate is None:
+                if not waiting_raw:
+                    emit('waiting_raw')
+                waiting_raw = True
+                wait(None, remaining(deadline))
+                continue
+            waiting_raw = False
+            try:
+                try:
+                    mid = mount_id(media)
+                except MediaUnavailable as exc:
+                    emit('waiting_mount', reason=str(exc))
+                    wait(None, remaining(deadline))
+                    continue
+                try:
+                    return watch_volume(media, mid, wait, gate, deadline, once)
+                except (MediaUnavailable, FileNotFoundError) as exc:
+                    # A new mount or a new RAW selection starts with no pending pairs.
+                    emit('disarmed', reason=str(exc))
+            finally:
+                if gate is not None:
+                    gate.close()
+    return False
+
+
+def watch_volume(media, mid, wait, gate, deadline, once):
+    apply = gate is not None
     device = mid[2]
     root = media/'DCIM'
     misc = media/'MISC'
@@ -557,8 +662,8 @@ def watch_volume(media, mid, changes, apply, deadline, once):
                 if is_photo(p):
                     queue.protected.add(p.with_suffix('.JPG'))
 
-    def drain(wait):
-        ready = wait_events(changes, watch, wait)
+    def drain(timeout):
+        ready = wait(watch, timeout)
         guard_mount()
         if not ready:
             return
@@ -588,6 +693,7 @@ def watch_volume(media, mid, changes, apply, deadline, once):
             raise MediaUnavailable('media mount changed; discard pending photos')
         if apply:
             require(OPT_IN.is_file() and not OPT_IN.is_symlink(),'compaction is not opted in')
+            require_raw_gate(gate)
 
     try:
         watch.add(media)
@@ -606,7 +712,7 @@ def watch_volume(media, mid, changes, apply, deadline, once):
             if not waiting_layout:
                 emit('waiting_layout', volume=str(media))
                 waiting_layout = True
-            if wait_events(changes, watch, remaining(deadline)):
+            if wait(watch, remaining(deadline)):
                 for _ in watch.read():
                     pass  # no photo directories were enrolled yet
         else:
@@ -635,7 +741,7 @@ def watch_volume(media, mid, changes, apply, deadline, once):
                             guard_mount()
                             require(queue.closed(jpg) == closed, 'a newer event invalidated the pair')
                             require(index.rows(jpg,dng) == rows,'stock index changed')
-                        pair.apply(guard)
+                        pair.apply(guard, lambda: require_raw_gate(gate))
                 except Pending:
                     continue
                 except (OSError, ValueError, struct.error) as exc:
@@ -658,7 +764,7 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--check-device',action='store_true')
     mode.add_argument('--audit',action='store_true',help='observe and validate; never replace photos')
-    mode.add_argument('--apply',action='store_true',help='requires explicit opt-in marker')
+    mode.add_argument('--apply',action='store_true',help='requires the install opt-in and a live RAW selection')
     parser.add_argument('--seconds',type=int)
     parser.add_argument('--once',action='store_true')
     args = parser.parse_args()

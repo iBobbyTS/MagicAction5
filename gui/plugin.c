@@ -55,7 +55,7 @@ static void user_event(void *unused,int32_t *changed) {
     void *root=NULL;
     memcpy(&root,ew_context,sizeof(root));
     atomic_store(&ml_status.root_ready,root!=NULL);
-    if(root && menu_mode)ml_ui_tick(ew_context,changed);
+    if(menu_mode)ml_ui_tick(ew_context,changed);
 }
 
 /* —— 文件小工具：原子写（临时+改名）、读小文件 —— */
