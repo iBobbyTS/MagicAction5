@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'daemon'))
 import preview_compactor as pc
@@ -241,6 +242,44 @@ class PairQueueTest(unittest.TestCase):
         q.protected.add(jpg)
         q.event(jpg,pc.CREATE|pc.CLOSE,1,0)
         self.assertNotIn(jpg,q.waiting)
+
+
+class MediaRetryTest(unittest.TestCase):
+    def test_absent_mount_retries_and_next_attempt_arms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            media = Path(tmp)
+            dcim = media/'DCIM'
+            dcf = dcim/'DJI_001'
+            dcf.mkdir(parents=True)
+            (media/'MISC').mkdir()
+            opt_in = media/'opt-in'
+            opt_in.touch()
+            mounted = f'203 48 8:13 / {media} rw - exfat /dev/sda13 rw'
+            with (patch.object(pc, 'MEDIA', media), patch.object(pc, 'OPT_IN', opt_in),
+                  patch.object(sys, 'argv', ['preview_compactor.py', '--apply', '--seconds', '1']),
+                  patch.object(pc, 'device_check'), patch.object(pc, 'emit') as emit,
+                  patch.object(Path, 'read_text', side_effect=['', mounted]),
+                  patch.object(pc, 'Index'), patch.object(pc, 'Watch') as watch):
+                self.assertEqual(pc.main(), 75)
+                emit.assert_called_once_with('retry', reason='internal exFAT volume not mounted')
+                watch.assert_not_called()
+                emit.reset_mock()
+                watch.return_value.paths = {1: dcim, 2: dcf}
+                with patch.object(pc.time, 'monotonic', side_effect=[0, 2]):
+                    self.assertEqual(pc.main(), 0)
+                emit.assert_called_once_with('armed', apply=True, volume=str(media), directories=1)
+                self.assertEqual([call.args[0] for call in watch.return_value.add.call_args_list], [dcim, dcf])
+                watch.return_value.close.assert_called_once()
+
+    def test_wrong_filesystem_and_readonly_media_are_not_retryable(self):
+        for opts, fs in (('rw', 'ext4'), ('ro', 'exfat')):
+            with self.subTest(opts=opts, fs=fs):
+                line = f'203 48 8:13 / {pc.MEDIA} {opts} - {fs} /dev/sda13 {opts}'
+                with (patch.object(pc, 'device_check'), patch.object(pc, 'emit') as emit,
+                      patch.object(sys, 'argv', ['preview_compactor.py', '--audit']),
+                      patch.object(Path, 'read_text', return_value=line)):
+                    self.assertEqual(pc.main(), 78)
+                    self.assertEqual(emit.call_args.args[0], 'refused')
 
 
 class InstallerGateTest(unittest.TestCase):

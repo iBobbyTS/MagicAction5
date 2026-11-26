@@ -191,6 +191,10 @@ class Pending(Exception):
     """The original still exists; retry only inside the current observation window."""
 
 
+class MediaUnavailable(RuntimeError):
+    """Transient mount absence or replacement; discard the current observation."""
+
+
 def sha_file(path):
     h = hashlib.sha256()
     with read_file(path) as f:
@@ -215,10 +219,11 @@ def mount_id(media):
     for line in Path('/proc/self/mountinfo').read_text().splitlines():
         left, right = line.split(' - ', 1)
         fields = left.split()
-        if fields[4] == str(media) and right.split()[0] == 'exfat':
+        if fields[4] == str(media):
+            require(right.split()[0] == 'exfat', 'unexpected internal media filesystem')
             require('rw' in fields[5].split(','), 'internal media is not writable')
             return fields[0], fields[2], media.stat().st_dev
-    raise ValueError('internal exFAT volume not mounted')
+    raise MediaUnavailable('internal exFAT volume not mounted')
 
 
 class Index:
@@ -539,7 +544,7 @@ def watch_media(media, apply=False, seconds=None, once=False):
 
     def guard_mount():
         if mount_id(media) != mid:
-            raise RuntimeError('media mount changed; discard pending photos')
+            raise MediaUnavailable('media mount changed; discard pending photos')
         if apply:
             require(OPT_IN.is_file() and not OPT_IN.is_symlink(),'compaction is not opted in')
 
@@ -607,6 +612,9 @@ def main():
             require(OPT_IN.is_file() and not OPT_IN.is_symlink(),'compaction is not opted in')
         success = watch_media(MEDIA,args.apply,args.seconds,args.once)
         return 0 if not args.once or success else 3
+    except MediaUnavailable as exc:
+        emit('retry',reason=str(exc))
+        return 75  # EX_TEMPFAIL; the service retries, unlike configuration refusal below.
     except ValueError as exc:
         emit('refused',reason=str(exc))
         return 78
