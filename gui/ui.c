@@ -1,4 +1,4 @@
-/* magiclapse GUI 插件 UI：参数面板选项（间隔拍摄开关 + 间隔循环条）、快门接管、
+/* magiclapse GUI 插件 UI：参数面板选项（间隔拍摄开关 + 间隔时间卡片）、快门接管、
    倒计时角标；调试面板（panel 命令）保留间隔行/启停开关。
    EW 私有字段/偏移与注入机制继承自 action-control 原型（同指纹后屏 GUI）。 */
 #define _GNU_SOURCE
@@ -28,6 +28,9 @@ static struct {
     uint32_t (*ticks)(void);
     void (*bounds)(void *,AcRect);
     void (*add)(void *,void *,int32_t);
+    void (*add_behind)(void *,void *,void *);
+    void (*attach_observer)(AcSlot,void *,int32_t);
+    void (*detach_observer)(AcSlot,void *);
     void (*remove)(void *,void *);
     void *(*next_view)(void *,void *,uint32_t);
     void (*embedded)(void *,int32_t);
@@ -57,13 +60,15 @@ static struct {
     void (*open_settings)(void *,void *);
     void (*native_snapshot)(void *,void *);
     uint8_t (*is_normal_photo)(void *);
-    void *pannel_class,*dtbtn_class,*aod_class,*adv_text_class;
+    void *pannel_class,*dtbtn_class,*aod_class,*adv_text_class,*outline_class,*param_tail_class;
+    void (*param_native_outline_changed)(void *,void *);
     void (*group_visible)(void *,int32_t);
     void (*pannel_show)(void *);
     void (*pannel_hide)(void *);
     int32_t (*touch_hit)(void *,int32_t,int32_t,AcPoint);
     int32_t (*touch_move)(void *,int32_t,AcPoint);
     void (*touch_point[4])(void *,AcPoint);
+    void (*touch_retarget)(void *,int32_t);
 } ew;
 
 static void *panel,*root_object;
@@ -260,6 +265,9 @@ int ml_ui_prepare(void) {
     RESOLVE(bounds,"CoreRectView__OnSetBounds");
     RESOLVE(add,"CoreGroup__Add");
     RESOLVE(remove,"CoreGroup__Remove");
+    RESOLVE(add_behind,"CoreGroup__AddBehind");
+    RESOLVE(attach_observer,"EwAttachObjObserver");
+    RESOLVE(detach_observer,"EwDetachObjObserver");
     RESOLVE(next_view,"CoreGroup_FindNextView");
     RESOLVE(embedded,"CoreGroup_OnSetEmbedded");
     RESOLVE(text_string,"ViewsText_OnSetString");
@@ -289,6 +297,9 @@ int ml_ui_prepare(void) {
     RESOLVE(native_snapshot,"CameraCtrlCameraCtrlPage_OnPressSnapshot");
     RESOLVE(pannel_class,"__vmt_ImageSettingImageSettingPannel");
     RESOLVE(dtbtn_class,"__vmt_ImageSettingDynamicTextBtn");
+    RESOLVE(outline_class,"__vmt_DjiWebView2Outline");
+    RESOLVE(param_tail_class,"__vmt_DjiWebView2Image");
+    RESOLVE(param_native_outline_changed,"ImageSettingImageSettingPannel_onOutlinePosChg");
     RESOLVE(aod_class,"__vmt_LiveviewAodPage");
     RESOLVE(adv_text_class,"__vmt_MenuAdvancedText");
     RESOLVE(group_visible,"CoreGroup__OnSetVisible");
@@ -296,6 +307,7 @@ int ml_ui_prepare(void) {
     RESOLVE(pannel_hide,"ImageSettingImageSettingPannel_HideThisPage");
     RESOLVE(touch_hit,"CoreRoot__DriveMultiTouchHitting");
     RESOLVE(touch_move,"CoreRoot__DriveMultiTouchMovement");
+    RESOLVE(touch_retarget,"CoreSimpleTouchHandler_OnSetRetargetOffset");
     RESOLVE(touch_point[0],"CoreQuadView__OnSetPoint1");
     RESOLVE(touch_point[1],"CoreQuadView__OnSetPoint2");
     RESOLVE(touch_point[2],"CoreQuadView__OnSetPoint3");
@@ -324,211 +336,238 @@ static void *find(void *type) {int budget=4096;return find_group(root_object,typ
 static void configure_item(void *item,const char *title,void *self,void (*method)(void *,void *));
 static void *make_text(void *parent,AcRect rect,const char *text,uint32_t color);
 
-/* —— 参数面板（ImageSettingPannel）选项：间隔拍摄开关 + 间隔循环切换条 ——
-   面板常驻 MenuLayer（HideThisPage 仅 SetVisible 0），按钮挂进去自动跟随显隐；
-   refreshBtns 只 Remove 其内部数组(+0x1f0)记录的按钮，不动外部子节点；
-   照片/延时模式 3 个真按钮（2×2 网格），右下空位 (532,228,692,336) 插入开关，
-   其下加一条横向间隔条（单击循环 5→10→…→240→5）；视频模式 6 满格时隐藏。 */
-static void *param_pannel,*param_btn,*param_value_text;
-static int param_shown=-1;   /* 参数按钮当前显示态（-1 未知；2=拍摄中 1=配置开 0=关） */
-static void *param_strip,*param_iv_text;
-static int param_iv_shown=-1;      /* 间隔条当前显示的下标 */
-static int param_iv_acked=1;       /* daemon 间隔与本地下标一致（本地请求在途时锁定，防回跳） */
+/* EW 的 Outline 是同级布局标记，不是 Group。原厂按钮紧邻滚动区尾部的
+   插入锚点；两张卡片追加在同一 Embedded 序列，不冒充 DynamicTextBtn。 */
+enum {
+    PARAM_OUTLINE=0x8f0, PARAM_TAIL=0x1020, PARAM_NATIVE_BTNS=0x1f0, PARAM_NATIVE_COUNT=0x2468,
+    VIEW_FRONT=0x20, VIEW_BEHIND=0x28, VIEW_FLAGS=0x40,
+    FLAG_VISIBLE=0x1, FLAG_OUTLINE=0x200, FLAG_EMBEDDED=0x400,
+    TOUCH_RELEASE_SLOT=0xc0, TOUCH_HIT_POS=0xf0, TOUCH_CURRENT_POS=0xf8,
+    TOUCH_INSIDE=0x11a, PARAM_RETARGET=20
+};
+typedef struct {void *view,*border,*fill,*title,*value,*touch;} ParamCard;
+typedef struct {int count,w,h;} ParamGrid;
+static void *param_pannel;
+static ParamCard param_toggle_card,param_interval_card;
+static int param_shown=-1, param_iv_shown=-1;
+static int param_iv_acked=1;       /* daemon 未确认本地调档时避免显示回跳 */
 static void cycle_interval(void);
 static void refresh_interval_text(void);
 
-/* 显示优先级：拍摄中 > 配置开 > 关 */
+static void *param_part(void *pannel,size_t offset) {return (char *)pannel+offset;}
+
 static int param_display_state(void) {
     if(atomic_load(&ml_status.shoot_running))return 2;
     return atomic_load(&ml_status.enable_cfg)?1:0;
 }
 static void param_show_state(int state) {
-    if(!param_value_text)return;
-    switch(state) {
-        case 2: ew.text_string(param_value_text,string("拍摄中"));
-                ew.text_color(param_value_text,0xff9a9a9a);break;
-        case 1: ew.text_string(param_value_text,string("开"));
-                ew.text_color(param_value_text,0xff43d17a);break;
-        default:ew.text_string(param_value_text,string("关"));
-                ew.text_color(param_value_text,0xff9a9a9a);break;
-    }
+    void *value=param_toggle_card.value;
+    if(!value)return;
+    ew.text_string(value,string(state==2?"拍摄中":state==1?"开":"关"));
+    ew.text_color(value,state==1?0xff43d17a:0xff9a9a9a);
     param_shown=state;
 }
-
-static int count_class_children(void *group,void *type) {
-    int n=0;void *child=NULL;
-    while((child=ew.next_view(group,child,0)))
-        if(ew.cast(child,type))n++;
-    return n;
+static void param_iv_show(void) {
+    if(!param_interval_card.value)return;
+    char buf[24];
+    int idx=atomic_load(&ml_status.interval_idx);
+    interval_label(buf,sizeof(buf),ml_intervals[idx]);
+    ew.text_string(param_interval_card.value,string(buf));
+    param_iv_shown=idx;
 }
-static void param_slot(void *self,void *sender) {
-    (void)sender;
-    if(self!=param_btn || atomic_load(&ml_status.shoot_busy)
-       || atomic_load(&ml_status.shoot_running))return;
+static void param_toggle(void) {
+    if(atomic_load(&ml_status.shoot_busy) || atomic_load(&ml_status.shoot_running))return;
     atomic_fetch_add(&ml_status.param_clicks,1);
-    /* 只在空闲时改配置；显示等待 daemon 确认，不先翻转。 */
+    /* 只改配置；显示等待 daemon 确认。 */
     ml_request_enable(!atomic_load(&ml_status.enable_cfg));
 }
-/* 槽位随页面布局：横屏(712×400) 右下格；竖屏(400×712) 第 4 行。
-   真按钮网格：横屏 2 列(x=356/532,y=104/228/…)、竖屏单列(x=108,y=104/236/368/…) */
-static AcRect param_slot_rect(void *pannel) {
-    AcRect p=bounds_of(pannel);
-    if(p.x2-p.x1 > p.y2-p.y1)return (AcRect){532,228,692,336};
-    return (AcRect){108,500,380,616};
-}
-/* 间隔条槽位：开关按钮正下方（横屏跨两列 / 竖屏单列宽），网格结束 y+8 起 */
-static AcRect param_strip_rect(void *pannel) {
-    AcRect p=bounds_of(pannel);
-    if(p.x2-p.x1 > p.y2-p.y1)return (AcRect){356,344,692,396};
-    return (AcRect){108,628,380,692};
-}
-static void param_iv_show(void) {
-    if(!param_iv_text)return;
-    char buf[24];
-    interval_label(buf,sizeof(buf),ml_intervals[atomic_load(&ml_status.interval_idx)]);
-    ew.text_string(param_iv_text,string(buf));
-    param_iv_shown=atomic_load(&ml_status.interval_idx);
-}
-static void param_iv_slot(void *self,void *sender) {
-    (void)sender;
-    if(self!=param_strip)return;
-    atomic_fetch_add(&ml_status.param_clicks,1);
-    cycle_interval();
-    param_iv_show();
-}
-/* 间隔条：开关同款边框/底色，左侧标题白、右侧当前值绿；点击循环切档 */
-static void make_param_strip(void *pannel) {
-    AcRect slot=param_strip_rect(pannel);
-    param_strip=ew.new_object(ew.group_class,NULL);
-    if(!param_strip)return;
-    ew.lock(param_strip);
-    ew.bounds(param_strip,slot);
-    int w=slot.x2-slot.x1,h=slot.y2-slot.y1;
-    void *border=ew.new_object(ew.rectangle_class,NULL);
-    ew.bounds(border,(AcRect){0,0,w,h});
-    ew.rectangle_color(border,0xff55555c);
-    ew.add(param_strip,border,0);
-    void *fill=ew.new_object(ew.rectangle_class,NULL);
-    ew.bounds(fill,(AcRect){3,3,w-3,h-3});
-    ew.rectangle_color(fill,0xff232327);
-    ew.add(param_strip,fill,0);
-    make_text(param_strip,(AcRect){14,4,150,h-4},"间隔时间",0xffffffff);
-    param_iv_text=make_text(param_strip,(AcRect){w-170,4,w-14,h-4},"…",0xff43d17a);
-    param_iv_show();
-    void *blocker=ew.new_object(ew.touch_class,NULL);
-    ew.bounds(blocker,(AcRect){0,0,w,h});
-    AcPoint corners[]={{0,0},{w,0},{w,h},{0,h}};
-    for(int i=0;i<4;i++)ew.touch_point[i](blocker,corners[i]);
-    AcSlot press={param_strip,param_iv_slot};
-    memcpy((char *)blocker+0xc0,&press,sizeof(press));
-    ew.add(param_strip,blocker,0);
-    int top=0;void *c=NULL;
-    while((c=ew.next_view(pannel,c,0)))top++;
-    ew.add(pannel,param_strip,top);
-}
-/* 仿制条目：视觉按钮挂 Pannel 内，跟随面板显隐；独立触摸槽处理点击。
-   真 DynamicTextBtn 会触发页面重排而关闭面板。EW 子视图使用相对坐标。 */
-static void make_param_button(void *pannel) {
-    AcRect slot=param_slot_rect(pannel);
-    param_btn=ew.new_object(ew.group_class,NULL);
-    if(!param_btn)return;
-    ew.lock(param_btn);
-    ew.bounds(param_btn,slot);
-    int w=slot.x2-slot.x1,h=slot.y2-slot.y1;
-    void *border=ew.new_object(ew.rectangle_class,NULL);
-    ew.bounds(border,(AcRect){0,0,w,h});
-    ew.rectangle_color(border,0xff55555c);
-    ew.add(param_btn,border,0);
-    void *fill=ew.new_object(ew.rectangle_class,NULL);
-    ew.bounds(fill,(AcRect){3,3,w-3,h-3});
-    ew.rectangle_color(fill,0xff232327);
-    ew.add(param_btn,fill,0);
-    /* 初值 = daemon 状态（配置态优先级低于拍摄态；重开/gui 重启自动恢复） */
-    param_value_text=make_text(param_btn,(AcRect){16,58,w-16,h-8},"…",0xff9a9a9a);
-    param_shown=param_display_state();
-    param_show_state(param_shown);
-    make_text(param_btn,(AcRect){16,10,w-16,54},"间隔拍摄",0xffffffff);
-    /* 点击：内嵌 SimpleTouchHandler + 直写事件槽（HandleEvent 经 EwSignal 调
-       handler+0xa0 / +0xc0 的 slot——EW 工程编译期绑定的属性，运行时可写） */
-    void *blocker=ew.new_object(ew.touch_class,NULL);
-    ew.bounds(blocker,(AcRect){0,0,w,h});
-    AcPoint corners[]={{0,0},{w,0},{w,h},{0,h}};
-    for(int i=0;i<4;i++)ew.touch_point[i](blocker,corners[i]);
-    AcSlot press={param_btn,param_slot};
-    memcpy((char *)blocker+0xc0,&press,sizeof(press));
-    ew.add(param_btn,blocker,0);
-    int top=0;void *c=NULL;
-    while((c=ew.next_view(pannel,c,0)))top++;
-    ew.add(pannel,param_btn,top);
-
-}
-static void drop_param_button(void) {
-    if(param_btn){ew.unlock(param_btn);param_btn=NULL;}
-    param_value_text=NULL;
-    param_shown=-1;
-    if(param_strip){ew.unlock(param_strip);param_strip=NULL;}
-    param_iv_text=NULL;
-    param_iv_shown=-1;
-    atomic_store(&ml_status.param_visible,0);
-}
-static int view_in_group(void *group,void *view) {
-    void *c=NULL;
-    while((c=ew.next_view(group,c,0)))if(c==view)return 1;
-    return 0;
+static void param_release(void *self,void *sender) {
+    if(!param_pannel || !atomic_load(&ml_status.param_visible) || !is_normal_photo()
+       || !(int_at(param_pannel,VIEW_FLAGS)&FLAG_VISIBLE))return;
+    ParamCard *card=self==param_toggle_card.view?&param_toggle_card:&param_interval_card;
+    if(!self || self!=card->view || !sender || sender!=card->touch
+       || pointer_at(self,VIEW_PARENT)!=param_pannel
+       || !*((unsigned char *)sender+TOUCH_INSIDE))return;
+    /* SimpleTouchHandler 和真卡片用同一移交阈值。即使未找到接手的滚动器，
+       释放点也不能把拖动末尾当成点击。位移在 handler 本地坐标系中比较。 */
+    AcPoint hit,current;
+    memcpy(&hit,(char *)sender+TOUCH_HIT_POS,sizeof(hit));
+    memcpy(&current,(char *)sender+TOUCH_CURRENT_POS,sizeof(current));
+    int64_t dx=(int64_t)current.x-hit.x,dy=(int64_t)current.y-hit.y;
+    if(dx<=-PARAM_RETARGET || dx>=PARAM_RETARGET || dy<=-PARAM_RETARGET || dy>=PARAM_RETARGET)return;
+    if(card==&param_toggle_card)param_toggle();
+    else {
+        atomic_fetch_add(&ml_status.param_clicks,1);
+        cycle_interval();
+        param_iv_show();
+    }
 }
 
-static void inspect_param(int32_t *changed) {
-    void *pannel=find(ew.pannel_class);
-    if(!pannel) {
-        param_pannel=NULL;drop_param_button();
-        atomic_store(&ml_status.photo_mode,0);
+static void size_param_card(ParamCard *card,int w,int h) {
+    AcRect old=bounds_of(card->view);
+    ew.bounds(card->view,(AcRect){old.x1,old.y1,old.x1+w,old.y1+h});
+    ew.bounds(card->border,(AcRect){0,0,w,h});
+    ew.bounds(card->fill,(AcRect){3,3,w-3,h-3});
+    ew.bounds(card->title,(AcRect){8,8,w-8,h/2});
+    ew.bounds(card->value,(AcRect){8,h/2+2,w-8,h-8});
+    AcPoint corners[]={{0,0},{w,0},{w,h},{0,h}};
+    for(int i=0;i<4;i++)ew.touch_point[i](card->touch,corners[i]);
+}
+static void drop_param_card(ParamCard *card) {
+    if(!card->view)return;
+    if(pointer_at(card->view,VIEW_PARENT)==param_pannel && param_pannel)
+        ew.remove(param_pannel,card->view);
+    ew.unlock(card->view);
+    *card=(ParamCard){0};
+}
+static int create_param_card(ParamCard *card,const char *title,uint32_t color,ParamGrid grid) {
+    card->view=ew.new_object(ew.group_class,NULL);
+    if(!card->view)return 0;
+    ew.lock(card->view);
+    card->border=ew.new_object(ew.rectangle_class,NULL);
+    card->fill=ew.new_object(ew.rectangle_class,NULL);
+    card->touch=ew.new_object(ew.touch_class,NULL);
+    if(!card->border || !card->fill || !card->touch) {drop_param_card(card);return 0;}
+    ew.rectangle_color(card->border,0xff55555c);
+    ew.rectangle_color(card->fill,0xff232327);
+    ew.add(card->view,card->border,0);
+    ew.add(card->view,card->fill,0);
+    card->title=make_text(card->view,(AcRect){0},title,0xffffffff);
+    card->value=make_text(card->view,(AcRect){0},"…",color);
+    ew.touch_retarget(card->touch,PARAM_RETARGET);
+    AcSlot release={card->view,param_release};
+    memcpy((char *)card->touch+TOUCH_RELEASE_SLOT,&release,sizeof(release));
+    ew.add(card->view,card->touch,0);
+    size_param_card(card,grid.w,grid.h);
+    return 1;
+}
+
+static ParamGrid read_param_grid(void *pannel) {
+    void *outline=param_part(pannel,PARAM_OUTLINE),*tail=param_part(pannel,PARAM_TAIL);
+    int n=int_at(pannel,PARAM_NATIVE_COUNT);
+    if(n<1 || n>4 || !ew.cast(outline,ew.outline_class) || !ew.cast(tail,ew.param_tail_class)
+       || pointer_at(outline,VIEW_PARENT)!=pannel || pointer_at(tail,VIEW_PARENT)!=pannel)
+        return (ParamGrid){0};
+    /* 对照原厂数组与 Outline 实际扫描的兄弟链；不接受另一组布局或瞬态重建。 */
+    void *c=pointer_at(outline,VIEW_FRONT),*last=NULL;
+    int i=0;
+    for(int budget=32;c && c!=tail && budget;--budget,c=pointer_at(c,VIEW_FRONT)) {
+        if(c==param_toggle_card.view || c==param_interval_card.view)continue;
+        int f=int_at(c,VIEW_FLAGS);
+        if(f&FLAG_OUTLINE)return (ParamGrid){0};
+        if(!(f&FLAG_EMBEDDED))continue;
+        if(i>=n || c!=pointer_at(pannel,PARAM_NATIVE_BTNS+i*sizeof(void *))
+           || !(f&FLAG_VISIBLE) || !ew.cast(c,ew.dtbtn_class))return (ParamGrid){0};
+        last=c;
+        ++i;
+    }
+    if(c!=tail || i!=n)return (ParamGrid){0};
+    AcRect r=bounds_of(last);
+    int w=r.x2-r.x1,h=r.y2-r.y1;
+    return w>=128 && w<=512 && h>=80 && h<=256?(ParamGrid){n,w,h}:(ParamGrid){0};
+}
+static int param_cards_in_order(void *pannel) {
+    void *tail=param_part(pannel,PARAM_TAIL);
+    return param_toggle_card.view && param_interval_card.view
+        && pointer_at(tail,VIEW_BEHIND)==param_interval_card.view
+        && pointer_at(param_interval_card.view,VIEW_BEHIND)==param_toggle_card.view
+        && pointer_at(param_toggle_card.view,VIEW_PARENT)==pannel
+        && pointer_at(param_interval_card.view,VIEW_PARENT)==pannel;
+}
+static void param_outline_changed(void *self,void *sender) {
+    /* 仅在原厂的 Outline 观察者内临时扩展计数。该回调只做布局失效和
+       UpdatePosition（算滚动下界），不遍历按钮数组；其余原厂逻辑看到原计数。 */
+    if(!self || self!=param_pannel || !param_cards_in_order(self) || !is_normal_photo()
+       || !(int_at(self,VIEW_FLAGS)&FLAG_VISIBLE)) {
+        ew.param_native_outline_changed(self,sender);
         return;
     }
-    if(pannel!=param_pannel) {param_pannel=pannel;drop_param_button();}
-    /* EW autoobject 池可能复用同地址：地址相同也要验证按钮仍在本 Pannel
-       子链上（面板关闭=整页从树移除，按钮成孤儿后新页可能落在原地址） */
-    if(param_btn && !view_in_group(pannel,param_btn))drop_param_button();
-    /* Pannel flags bit0 = 可见；显隐跟随（挂 Pannel 内部本可继承显隐，
-       但整页移除时按钮随页消失，此处统一管理显示条件） */
-    int pvisible=(int_at(pannel,0x40)&1)!=0;
-    int photo=pvisible && is_normal_photo();
+    ParamGrid grid=read_param_grid(self);
+    if(!grid.count) {ew.param_native_outline_changed(self,sender);return;}
+    int32_t visible_count=grid.count+2, native_count=grid.count;
+    void *count=param_part(self,PARAM_NATIVE_COUNT);
+    memcpy(count,&visible_count,sizeof(visible_count));
+    ew.param_native_outline_changed(self,sender);
+    memcpy(count,&native_count,sizeof(native_count));
+}
+static void drop_param_cards(int restore_position) {
+    if(!param_pannel)return;
+    void *p=param_pannel,*outline=param_part(p,PARAM_OUTLINE);
+    drop_param_card(&param_toggle_card);
+    drop_param_card(&param_interval_card);
+    ew.detach_observer((AcSlot){p,param_outline_changed},outline);
+    ew.attach_observer((AcSlot){p,ew.param_native_outline_changed},outline,0);
+    if(restore_position)ew.param_native_outline_changed(p,outline);
+    param_pannel=NULL;
+    param_shown=param_iv_shown=-1;
+    ew.unlock(p);
+}
+static void sync_param_interval(void) {
+    int di=atomic_load(&ml_status.shoot_interval);
+    int idx=atomic_load(&ml_status.interval_idx);
+    if(di>0 && di==ml_intervals[idx])param_iv_acked=1;
+    else if(param_iv_acked && di>0) {
+        for(int i=0;i<ml_interval_count;i++)
+            if(ml_intervals[i]==di){atomic_store(&ml_status.interval_idx,i);break;}
+        refresh_interval_text();
+    }
+}
+static void insert_param_cards(void *pannel) {
+    void *tail=param_part(pannel,PARAM_TAIL);
+    ParamCard *cards[]={&param_toggle_card,&param_interval_card};
+    /* refreshBtns 只摘原厂数组中的节点；重建后将两张卡片移回原厂末尾。 */
+    for(size_t i=0;i<sizeof(cards)/sizeof(*cards);i++) {
+        void *view=cards[i]->view;
+        if(pointer_at(view,VIEW_PARENT)==pannel)ew.remove(pannel,view);
+        ew.add_behind(pannel,view,tail);
+        ew.embedded(view,1);
+    }
+}
+static void inspect_param(int32_t *changed) {
+    void *p=find(ew.pannel_class);
+    int photo=p && (int_at(p,VIEW_FLAGS)&FLAG_VISIBLE) && is_normal_photo();
     atomic_store(&ml_status.photo_mode,photo);
-    int n=count_class_children(pannel,ew.dtbtn_class);
-    /* 结构无法区分照片/延时，模式以原厂 GUI 为准。原厂条目与配置初值
-       均就绪才挂载；条目数仍用于防止布局重叠。 */
-    int want=photo && n>0 && n<=4 && atomic_load(&ml_status.param_config_ready);
-    if(param_strip || want) {
-        /* 在首次创建间隔条前先同步；本地调档在途时仍不回跳。 */
-        int di=atomic_load(&ml_status.shoot_interval);
-        int idx_now=atomic_load(&ml_status.interval_idx);
-        if(di>0 && di==ml_intervals[idx_now])param_iv_acked=1;
-        else if(param_iv_acked && di>0) {
-            for(int i=0;i<ml_interval_count;i++)
-                if(ml_intervals[i]==di){atomic_store(&ml_status.interval_idx,i);break;}
-            refresh_interval_text();
+    if(p!=param_pannel)drop_param_cards(0);
+    ParamGrid grid=photo && atomic_load(&ml_status.param_config_ready)?read_param_grid(p):(ParamGrid){0};
+    if(!grid.count)drop_param_cards(p && (int_at(p,VIEW_FLAGS)&FLAG_VISIBLE));
+    else {
+        sync_param_interval();
+        int relayout=0;
+        if(!param_pannel) {
+            if(create_param_card(&param_toggle_card,"间隔拍摄",0xff9a9a9a,grid)
+               && create_param_card(&param_interval_card,"间隔时间",0xff43d17a,grid)) {
+                param_show_state(param_display_state());
+                param_iv_show();
+                ew.lock(p);
+                param_pannel=p;
+                void *outline=param_part(p,PARAM_OUTLINE);
+                ew.detach_observer((AcSlot){p,ew.param_native_outline_changed},outline);
+                ew.attach_observer((AcSlot){p,param_outline_changed},outline,0);
+            } else {
+                drop_param_card(&param_toggle_card);
+                drop_param_card(&param_interval_card);
+            }
+        }
+        if(param_pannel) {
+            ParamCard *cards[]={&param_toggle_card,&param_interval_card};
+            for(size_t i=0;i<sizeof(cards)/sizeof(*cards);i++) {
+                AcRect r=bounds_of(cards[i]->view);
+                if(r.x2-r.x1!=grid.w || r.y2-r.y1!=grid.h) {
+                    size_param_card(cards[i],grid.w,grid.h);
+                    relayout=1;
+                }
+            }
+            if(!param_cards_in_order(p)) {insert_param_cards(p);relayout=1;}
+            if(!param_cards_in_order(p))drop_param_cards(1);
+            else if(relayout) {
+                param_outline_changed(p,param_part(p,PARAM_OUTLINE));
+                if(changed)*changed=1;
+            }
+            if(param_iv_shown!=atomic_load(&ml_status.interval_idx))param_iv_show();
         }
     }
-    if(want && !param_btn) {
-        make_param_button(pannel);
-    }
-    if(want && param_btn && !param_strip)make_param_strip(pannel);
-    if(param_btn) {
-        /* refreshLayout/CoreOutline/页面旋转：校正回当前布局的槽位 */
-        AcRect slot=param_slot_rect(pannel);
-        AcRect r=bounds_of(param_btn);
-        if(r.x1!=slot.x1||r.y1!=slot.y1||r.x2!=slot.x2||r.y2!=slot.y2)
-            ew.bounds(param_btn,slot);
-        ew.group_visible(param_btn,want);
-        if(atomic_exchange(&ml_status.param_visible,want)!=want && changed)*changed=1;
-    }
-    if(param_strip) {
-        AcRect ss=param_strip_rect(pannel);
-        AcRect sr=bounds_of(param_strip);
-        if(sr.x1!=ss.x1||sr.y1!=ss.y1||sr.x2!=ss.x2||sr.y2!=ss.y2)
-            ew.bounds(param_strip,ss);
-        ew.group_visible(param_strip,want);
-        if(atomic_load(&ml_status.interval_idx)!=param_iv_shown)param_iv_show();
-    }
+    if(atomic_exchange(&ml_status.param_visible,param_pannel!=NULL)!=(param_pannel!=NULL) && changed)
+        *changed=1;
 }
 
 static void find_three(void *group,void *ta,void *tb,void *tc,void **oa,void **ob,void **oc,int depth,int *budget,int *panel_alive) {
@@ -848,7 +887,7 @@ void ml_ui_tick(void *context,int32_t *changed) {
         }
     } else if(!panel) shown_running=-1;
     /* 参数面板小按钮：跟随 daemon（拍摄中/配置开/关）三态刷新 */
-    if(param_value_text) {
+    if(param_toggle_card.value) {
         int state=param_display_state();
         if(state!=param_shown) {
             param_show_state(state);

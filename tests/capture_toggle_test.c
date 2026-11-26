@@ -25,11 +25,10 @@ static void stub_text(void *object,void *text) {(void)object;(void)text;}
 static void stub_color(void *object,uint32_t color) {(void)object;label_color=color;}
 
 static struct {
-    unsigned char object[0xe0]; /* Through the touch handler's slot at 0xc0. */
+    _Alignas(8) unsigned char object[0x2500]; /* Embed the real panel ABI in the test fixture. */
     void *type;
-    int visible;
     char text[32];
-} views[24];
+} views[64];
 static int objects_created,badge_removals;
 static void *stub_object(void *type,void *autoobject) {
     (void)autoobject;
@@ -160,9 +159,15 @@ static int view_index(void *object) {
     assert(0 && "unknown EW view");
     return -1;
 }
+static void *fixture_pannel;
+static AcSlot observer;
+static int range_count, range_updates, retarget_calls;
 static void *stub_cast(void *object,void *type) {
     if(!object || !type)return NULL;
-    void *actual=views[view_index(object)].type;
+    void *actual;
+    if(object==param_part(fixture_pannel,PARAM_OUTLINE))actual=ew.outline_class;
+    else if(object==param_part(fixture_pannel,PARAM_TAIL))actual=ew.param_tail_class;
+    else actual=views[view_index(object)].type;
     return actual==type || (type==ew.group_class && actual==ew.pannel_class)?object:NULL;
 }
 static void *stub_next(void *parent,void *child,uint32_t filter) {
@@ -174,64 +179,175 @@ static void *stub_next(void *parent,void *child,uint32_t filter) {
 static void stub_panel_bounds(void *object,AcRect rect) {
     memcpy((char *)object+VIEW_BOUNDS,&rect,sizeof(rect));
 }
-static void stub_visible(void *object,int32_t visible) {views[view_index(object)].visible=visible;}
+static void set_ptr(void *object,size_t offset,void *value) {
+    memcpy((char *)object+offset,&value,sizeof(value));
+}
+static void set_int(void *object,size_t offset,int32_t value) {
+    memcpy((char *)object+offset,&value,sizeof(value));
+}
+static void stub_insert_behind(void *parent,void *view,void *tail) {
+    assert(!pointer_at(view,VIEW_PARENT) && pointer_at(tail,VIEW_PARENT)==parent);
+    void *behind=pointer_at(tail,VIEW_BEHIND);
+    assert(behind);
+    set_ptr(behind,VIEW_FRONT,view);
+    set_ptr(view,VIEW_BEHIND,behind);
+    set_ptr(view,VIEW_FRONT,tail);
+    set_ptr(tail,VIEW_BEHIND,view);
+    set_ptr(view,VIEW_PARENT,parent);
+}
+static void stub_panel_remove(void *parent,void *view) {
+    assert(pointer_at(view,VIEW_PARENT)==parent);
+    void *front=pointer_at(view,VIEW_FRONT),*behind=pointer_at(view,VIEW_BEHIND);
+    assert(front && behind);
+    set_ptr(front,VIEW_BEHIND,behind);
+    set_ptr(behind,VIEW_FRONT,front);
+    set_ptr(view,VIEW_BEHIND,NULL);
+    set_ptr(view,VIEW_FRONT,NULL);
+    set_ptr(view,VIEW_PARENT,NULL);
+}
+static void stub_embedded(void *v,int32_t yes) {
+    set_int(v,VIEW_FLAGS,FLAG_VISIBLE|(yes?FLAG_EMBEDDED:0));
+}
 static void stub_panel_text(void *object,void *text) {
     snprintf(views[view_index(object)].text,sizeof(views[0].text),"%s",(char *)text);
 }
 static void stub_touch_point(void *object,AcPoint point) {(void)object;(void)point;}
+static void stub_touch_retarget(void *object,int32_t offset) {
+    assert(views[view_index(object)].type==ew.touch_class && offset==20);
+    ++retarget_calls;
+}
+static void stub_native_outline_changed(void *p,void *outline) {
+    assert(p==fixture_pannel && outline==param_part(p,PARAM_OUTLINE));
+    ++range_updates;
+    range_count=int_at(p,PARAM_NATIVE_COUNT);
+}
+static void stub_attach_observer(AcSlot slot,void *outline,int32_t enable) {
+    assert(!observer.method && outline==param_part(fixture_pannel,PARAM_OUTLINE) && !enable);
+    observer=slot;
+}
+static void stub_detach_observer(AcSlot slot,void *outline) {
+    assert(slot.object==observer.object && slot.method==observer.method);
+    assert(outline==param_part(fixture_pannel,PARAM_OUTLINE));
+    observer=(AcSlot){0};
+}
+static void send_release(ParamCard card,AcPoint hit,AcPoint current,int inside) {
+    memcpy((char *)card.touch+TOUCH_HIT_POS,&hit,sizeof(hit));
+    memcpy((char *)card.touch+TOUCH_CURRENT_POS,&current,sizeof(current));
+    *((unsigned char *)card.touch+TOUCH_INSIDE)=inside;
+    AcSlot slot;
+    memcpy(&slot,(char *)card.touch+TOUCH_RELEASE_SLOT,sizeof(slot));
+    assert(slot.object==card.view && slot.method);
+    slot.method(slot.object,card.touch);
+}
 
 static void test_param_first_scan(void) {
-    param_btn=param_value_text=NULL;
     ew.group_class=&ew.group_class;ew.pannel_class=&ew.pannel_class;ew.dtbtn_class=&ew.dtbtn_class;
+    ew.outline_class=&ew.outline_class;ew.param_tail_class=&ew.param_tail_class;
+    ew.rectangle_class=&ew.rectangle_class;ew.text_class=&ew.text_class;ew.touch_class=&ew.touch_class;
     ew.new_object=stub_object;ew.cast=stub_cast;ew.next_view=stub_next;
     ew.lock=ew.unlock=stub_lock;ew.bounds=stub_panel_bounds;ew.add=stub_add;
-    ew.group_visible=stub_visible;ew.text_string=stub_panel_text;
-    ew.rectangle_color=ew.text_alignment=stub_color;
-    ew.load_resource=stub_resource;ew.text_font=stub_font;
+    ew.add_behind=stub_insert_behind;ew.remove=stub_panel_remove;ew.embedded=stub_embedded;
+    ew.attach_observer=stub_attach_observer;ew.detach_observer=stub_detach_observer;
+    ew.param_native_outline_changed=stub_native_outline_changed;
+    ew.text_string=stub_panel_text;ew.rectangle_color=ew.text_alignment=stub_color;
+    ew.load_resource=stub_resource;ew.text_font=stub_font;ew.touch_retarget=stub_touch_retarget;
     for(int i=0;i<4;i++)ew.touch_point[i]=stub_touch_point;
     root_object=stub_object(ew.group_class,NULL);
-    void *pannel=stub_object(ew.pannel_class,NULL);
-    stub_add(root_object,pannel,0);
-    stub_panel_bounds(pannel,(AcRect){0,0,712,400});
-    uint32_t flags=1;
-    memcpy((char *)pannel+0x40,&flags,sizeof(flags));
+    void *p=fixture_pannel=stub_object(ew.pannel_class,NULL);
+    stub_add(root_object,p,0);
+    void *outline=param_part(p,PARAM_OUTLINE),*tail=param_part(p,PARAM_TAIL);
+    set_ptr(outline,VIEW_PARENT,p);
+    set_ptr(tail,VIEW_PARENT,p);
+    set_ptr(outline,VIEW_FRONT,tail);
+    set_ptr(tail,VIEW_BEHIND,outline);
+    set_int(outline,VIEW_FLAGS,FLAG_OUTLINE);
+    set_int(p,VIEW_FLAGS,FLAG_VISIBLE);
     normal_photo=1;
     ew.is_normal_photo=stub_normal_photo;
+    observer=(AcSlot){p,stub_native_outline_changed};
     int32_t changed=0;
     inspect_param(&changed);
-    assert(!param_btn && !param_strip && !changed);
-    for(int i=0;i<3;i++)stub_add(pannel,stub_object(ew.dtbtn_class,NULL),i);
-    inspect_param(&changed); /* No daemon config yet: do not show placeholder settings. */
-    assert(!param_btn && !param_strip && !changed);
+    assert(!param_pannel && !changed);
+    void *native[3];
+    for(int i=0;i<3;i++) {
+        native[i]=stub_object(ew.dtbtn_class,NULL);
+        set_ptr(p,PARAM_NATIVE_BTNS+i*sizeof(void *),native[i]);
+        stub_insert_behind(p,native[i],tail);
+        stub_embedded(native[i],1);
+        stub_panel_bounds(native[i],(AcRect){0,0,160,108});
+    }
+    set_int(p,PARAM_NATIVE_COUNT,3);
+    inspect_param(&changed); /* No daemon config: do not show placeholder settings. */
+    assert(!param_pannel && !changed);
     atomic_store(&ml_status.enable_cfg,1);
     atomic_store(&ml_status.shoot_interval,10);
     atomic_store(&ml_status.param_config_ready,1);
     normal_photo=0;
-    inspect_param(&changed); /* Same native rows in another mode: do not mount or flash. */
-    assert(!param_btn && !param_strip && !changed);
+    inspect_param(&changed);
+    assert(!param_pannel && !changed);
+
     normal_photo=1;
-    inspect_param(&changed); /* First eligible scan; no daemon profile or elapsed time. */
-    assert(param_btn && param_strip && changed && atomic_load(&ml_status.param_visible));
-    assert(views[view_index(param_btn)].visible && views[view_index(param_strip)].visible);
-    assert(!strcmp(views[view_index(param_value_text)].text,"开"));
-    assert(!strcmp(views[view_index(param_iv_text)].text,"10 秒"));
-    normal_photo=0; /* Non-photo with the same native children and the same panel object. */
+    inspect_param(&changed);
+    assert(param_pannel==p && changed && atomic_load(&ml_status.param_visible));
+    assert(observer.method==param_outline_changed && range_count==5 && int_at(p,PARAM_NATIVE_COUNT)==3);
+    assert(retarget_calls==2 && param_cards_in_order(p));
+    assert(pointer_at(native[2],VIEW_FRONT)==param_toggle_card.view);
+    assert(int_at(param_toggle_card.view,VIEW_FLAGS)&FLAG_EMBEDDED);
+    assert(!strcmp(views[view_index(param_toggle_card.value)].text,"开"));
+    assert(!strcmp(views[view_index(param_interval_card.value)].text,"10 秒"));
+
+    /* Native coordinates may move freely; an unchanged panel scan must not reset them. */
+    void *toggle=param_toggle_card.view,*interval=param_interval_card.view;
+    stub_panel_bounds(interval,(AcRect){356,284,516,392});
     changed=0;
     inspect_param(&changed);
-    assert(changed && !atomic_load(&ml_status.param_visible));
-    assert(!views[view_index(param_btn)].visible && !views[view_index(param_strip)].visible);
+    assert(!changed && bounds_of(interval).y1==284 && range_updates==1);
+
+    /* A stock button rebuild inserts before the same anchor again. Repair order, not objects. */
+    for(int i=0;i<3;i++)stub_panel_remove(p,native[i]);
+    for(int i=0;i<3;i++) {
+        stub_insert_behind(p,native[i],tail);
+        stub_panel_bounds(native[i],(AcRect){0,0,272,116});
+    }
+    assert(!param_cards_in_order(p));
+    inspect_param(&changed);
+    assert(changed && retarget_calls==2 && param_cards_in_order(p));
+    assert(pointer_at(native[2],VIEW_FRONT)==toggle && param_interval_card.view==interval);
+    assert(bounds_of(interval).y1==284 && bounds_of(interval).x2==628);
+    assert(range_count==5 && range_updates==2 && int_at(p,PARAM_NATIVE_COUNT)==3);
+
+    /* Larger drags or a release outside either card must not mutate the daemon state. */
+    AcPoint origin={40,60};
+    send_release(param_toggle_card,origin,(AcPoint){40,38},1);
+    send_release(param_interval_card,origin,origin,0);
+    assert(atomic_load(&ml_status.param_clicks)==0 && atomic_load(&ml_status.enable_request)==-1);
+    send_release(param_toggle_card,origin,(AcPoint){41,59},1);
+    send_release(param_interval_card,origin,origin,1);
+    assert(atomic_load(&ml_status.param_clicks)==2 && atomic_load(&ml_status.enable_request)==0);
+    assert(atomic_load(&ml_status.interval_request)==20);
+
+    normal_photo=0; /* Mode flipped before the next scan: old handlers must not act. */
+    send_release(param_interval_card,origin,origin,1);
+    assert(atomic_load(&ml_status.param_clicks)==2);
+    changed=0;
+    inspect_param(&changed);
+    assert(changed && !param_pannel && !atomic_load(&ml_status.param_visible));
+    assert(!pointer_at(toggle,VIEW_PARENT) && !pointer_at(interval,VIEW_PARENT));
+    assert(observer.method==stub_native_outline_changed && range_count==3);
+    assert(pointer_at(native[2],VIEW_FRONT)==tail);
+
     normal_photo=1;
     inspect_param(NULL);
     assert(atomic_load(&ml_status.param_visible));
-    ew.is_normal_photo=NULL;
+    set_int(p,VIEW_FLAGS,0);
     inspect_param(NULL);
-    assert(!atomic_load(&ml_status.param_visible));
+    assert(!param_pannel && !atomic_load(&ml_status.param_visible));
+    assert(observer.method==stub_native_outline_changed && int_at(p,PARAM_NATIVE_COUNT)==3);
 }
 
 int main(int argc,char **argv) {
     assert(argc==2);
-    param_btn=&param_btn;
-    param_value_text=&param_value_text;
+    param_toggle_card.value=&label_color;
     shutter_page=&shutter_page;
     original_snapshot=(AcSlot){shutter_page,native_press};
     ew.new_string=stub_string;
@@ -243,13 +359,13 @@ int main(int argc,char **argv) {
         atomic_store(&ml_status.enable_cfg,1);
         atomic_store(&ml_status.shoot_running,1);
         param_show_state(param_display_state());
-        param_slot(param_btn,NULL);
+        param_toggle();
         assert(!strcmp(label,"拍摄中"));
         assert(label_color==0xff9a9a9a);
         assert(atomic_load(&ml_status.enable_request)==-1);
         atomic_store(&ml_status.shoot_running,0);
         atomic_store(&ml_status.shoot_busy,1);
-        param_slot(param_btn,NULL);
+        param_toggle();
         assert(atomic_load(&ml_status.enable_request)==-1);
         atomic_store(&ml_status.shoot_busy,0);
         param_show_state(param_display_state());
@@ -270,12 +386,12 @@ int main(int argc,char **argv) {
     } else if(!strcmp(argv[1],"idle-tap")) {
         param_show_state(param_display_state());
         assert(!strcmp(label,"关"));
-        param_slot(param_btn,NULL);
+        param_toggle();
         assert(atomic_load(&ml_status.enable_request)==1 && !strcmp(label,"关"));
         atomic_store(&ml_status.enable_cfg,1);
         param_show_state(param_display_state());
         assert(!strcmp(label,"开"));
-        param_slot(param_btn,NULL);
+        param_toggle();
         assert(atomic_load(&ml_status.enable_request)==0 && !strcmp(label,"开"));
         atomic_store(&ml_status.enable_cfg,0);
         param_show_state(param_display_state());

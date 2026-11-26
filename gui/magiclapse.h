@@ -44,8 +44,8 @@ typedef struct {
     _Atomic int start_request;    /* GUI 线程置位：1=start 2=stop，worker 清零 */
     _Atomic int interval_request; /* GUI 线程置位秒值，worker 写入 cmd 后清零 */
     /* 参数面板（ImageSettingPannel）里的试验选项 */
-    _Atomic int param_visible;    /* 假按钮当前显示（照片档且面板按钮≤4） */
-    _Atomic int param_clicks;     /* 假按钮点击计数 */
+    _Atomic int param_visible;    /* 两张卡片已挂入普通照片的原厂滚动布局 */
+    _Atomic int param_clicks;     /* 卡片点击计数（不含滑动） */
     _Atomic int photo_mode;       /* 诊断：参数面板可见，且原厂 GUI 为普通拍照模式 */
     _Atomic int param_config_ready; /* worker 已收到有效的开关和间隔初值 */
     /* 快门接管（配置语义：enabled 时原生快门启停间隔拍摄） */
