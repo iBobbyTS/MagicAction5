@@ -244,42 +244,113 @@ class PairQueueTest(unittest.TestCase):
         self.assertNotIn(jpg,q.waiting)
 
 
-class MediaRetryTest(unittest.TestCase):
-    def test_absent_mount_retries_and_next_attempt_arms(self):
+class MediaEventTest(unittest.TestCase):
+    def test_mountinfo_is_only_registered_for_priority_events(self):
+        watch = type('WatchStub', (), {'fd': 11})()
+        with patch.object(pc.select, 'select', return_value=([], [], [10])) as select_:
+            self.assertFalse(pc.wait_events(10, watch, None))
+            select_.assert_called_once_with([11], [], [10], None)
+
+    def test_waits_for_volume_and_layout_then_rearms_without_carrying_pairs(self):
         with tempfile.TemporaryDirectory() as tmp:
-            media = Path(tmp)
-            dcim = media/'DCIM'
+            root = Path(tmp)
+            media = root/'volume'
+            media.mkdir()
+            mountinfo = root/'mountinfo'
+            mountinfo.touch()
+            dcim, misc = media/'DCIM', media/'MISC'
             dcf = dcim/'DJI_001'
-            dcf.mkdir(parents=True)
-            (media/'MISC').mkdir()
-            opt_in = media/'opt-in'
-            opt_in.touch()
-            mounted = f'203 48 8:13 / {media} rw - exfat /dev/sda13 rw'
-            with (patch.object(pc, 'MEDIA', media), patch.object(pc, 'OPT_IN', opt_in),
-                  patch.object(sys, 'argv', ['preview_compactor.py', '--apply', '--seconds', '1']),
-                  patch.object(pc, 'device_check'), patch.object(pc, 'emit') as emit,
-                  patch.object(Path, 'read_text', side_effect=['', mounted]),
-                  patch.object(pc, 'Index'), patch.object(pc, 'Watch') as watch):
-                self.assertEqual(pc.main(), 75)
-                emit.assert_called_once_with('retry', reason='internal exFAT volume not mounted')
-                watch.assert_not_called()
-                emit.reset_mock()
-                watch.return_value.paths = {1: dcim, 2: dcf}
-                with patch.object(pc.time, 'monotonic', side_effect=[0, 2]):
-                    self.assertEqual(pc.main(), 0)
-                emit.assert_called_once_with('armed', apply=True, volume=str(media), directories=1)
-                self.assertEqual([call.args[0] for call in watch.return_value.add.call_args_list], [dcim, dcf])
-                watch.return_value.close.assert_called_once()
+            jpg = dcf/(STEM+'.JPG')
+            dng = jpg.with_suffix('.DNG')
+            traces, watches, queues = [], [], []
+            clock = 0
+
+            class FakeWatch:
+                def __init__(self):
+                    self.paths, self.events = {}, []
+                    watches.append(self)
+
+                def add(self, path):
+                    self.paths[len(self.paths)] = path
+
+                def read(self):
+                    events, self.events = self.events, []
+                    return iter(events)
+
+                def close(self):
+                    traces.append('closed')
+
+            def mounted(ident):
+                mountinfo.write_text(f'{ident} 48 8:13 / {media} rw - exfat /dev/sda13 rw')
+
+            def make_queue():
+                queue = queue_type()
+                queues.append(queue)
+                return queue
+
+            def wait(changes, watch, delay):
+                nonlocal clock
+                fds.add(changes.fileno())
+                step = len(waits)
+                waits.append((watch, delay))
+                if step == 0:  # first mount, but the empty volume has no stock layout
+                    self.assertIsNone(watch)
+                    mounted(203)
+                elif step == 1:
+                    self.assertEqual(list(watch.paths.values()), [media])
+                    dcf.mkdir(parents=True)
+                    misc.mkdir()
+                    watch.events = [(media, 'DCIM', pc.CREATE | pc.ISDIR)]
+                    return True
+                elif step == 2:
+                    self.assertEqual(list(watch.paths.values()), [media, dcim, dcf])
+                    jpg.touch()
+                    watch.events = [(dcf, jpg.name, pc.CREATE | pc.CLOSE)]
+                    return True
+                elif step == 3:
+                    self.assertEqual(delay, 0.25)  # a pair is pending, not an idle mount poll
+                    self.assertIn(jpg, queues[0].waiting)
+                    mountinfo.write_text('')
+                    watch.events = [(dcf, dng.name, pc.CREATE | pc.CLOSE)]
+                    return True  # mount loss takes priority over concurrent file events
+                elif step == 4:
+                    self.assertIsNone(watch)
+                    self.assertEqual(traces[-2:], ['disarmed', 'waiting_mount'])
+                    self.assertFalse(any(label == 'eligible' for label in traces))
+                    mounted(204)
+                elif step == 5:
+                    self.assertIsNot(watch, watches[0])
+                    self.assertNotIn(jpg, queues[1].waiting)
+                    self.assertIn(jpg, queues[1].protected)  # old file is never backfilled
+                    self.assertEqual(delay, 10)  # the audit deadline, not a periodic timer
+                    clock = 10
+                else:
+                    self.fail('unexpected additional wait')
+                return False
+
+            queue_type, waits, fds = pc.PairQueue, [], set()
+            with (patch.object(pc, 'MOUNTINFO', mountinfo), patch.object(pc, 'Watch', FakeWatch),
+                  patch.object(pc, 'Index') as index, patch.object(pc, 'PairQueue', make_queue),
+                  patch.object(pc, 'emit', side_effect=lambda event, **_: traces.append(event)),
+                  patch.object(pc, 'wait_events', wait), patch.object(pc.time, 'monotonic', lambda: clock)):
+                self.assertFalse(pc.watch_media(media, seconds=10))
+                index.return_value.rows.assert_not_called()
+            self.assertEqual(len(fds), 1)
+            self.assertEqual(traces, ['waiting_mount', 'waiting_layout', 'armed', 'closed',
+                                      'disarmed', 'waiting_mount', 'armed', 'closed'])
 
     def test_wrong_filesystem_and_readonly_media_are_not_retryable(self):
-        for opts, fs in (('rw', 'ext4'), ('ro', 'exfat')):
-            with self.subTest(opts=opts, fs=fs):
-                line = f'203 48 8:13 / {pc.MEDIA} {opts} - {fs} /dev/sda13 {opts}'
-                with (patch.object(pc, 'device_check'), patch.object(pc, 'emit') as emit,
-                      patch.object(sys, 'argv', ['preview_compactor.py', '--audit']),
-                      patch.object(Path, 'read_text', return_value=line)):
-                    self.assertEqual(pc.main(), 78)
-                    self.assertEqual(emit.call_args.args[0], 'refused')
+        with tempfile.TemporaryDirectory() as tmp:
+            mountinfo = Path(tmp)/'mountinfo'
+            for opts, fs in (('rw', 'ext4'), ('ro', 'exfat')):
+                with self.subTest(opts=opts, fs=fs):
+                    mountinfo.write_text(f'203 48 8:13 / {pc.MEDIA} {opts} - {fs} /dev/sda13 {opts}')
+                    with (patch.object(pc, 'device_check'), patch.object(pc, 'emit') as emit,
+                          patch.object(sys, 'argv', ['preview_compactor.py', '--audit']),
+                          patch.object(pc, 'MOUNTINFO', mountinfo), patch.object(pc, 'wait_events') as wait):
+                        self.assertEqual(pc.main(), 78)
+                        self.assertEqual(emit.call_args.args[0], 'refused')
+                        wait.assert_not_called()
 
 
 class InstallerGateTest(unittest.TestCase):

@@ -174,6 +174,7 @@ def version(st):
 
 # This version was verified with the AC204 internal exFAT store and index schema 19.
 MEDIA = Path('/mnt/media_rw/emulated')
+MOUNTINFO = Path('/proc/self/mountinfo')
 OPT_IN = Path('/data/magiclapse/preview-compaction.enabled')
 DO_NOT_DISTURB = 0.30  # quiet after the last CLOSE_WRITE; never substitutes for the index
 PAIR_TIMEOUT = 20.0
@@ -192,7 +193,7 @@ class Pending(Exception):
 
 
 class MediaUnavailable(RuntimeError):
-    """Transient mount absence or replacement; discard the current observation."""
+    """Transient loss of the mount or of a continuous observation of its files."""
 
 
 def sha_file(path):
@@ -216,7 +217,7 @@ def device_check():
 
 def mount_id(media):
     # Refuse a stale directory on the underlying root filesystem after eject/unmount.
-    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+    for line in MOUNTINFO.read_text().splitlines():
         left, right = line.split(' - ', 1)
         fields = left.split()
         if fields[4] == str(media):
@@ -490,10 +491,11 @@ class Watch:
             raise OSError(C.get_errno(),str(path))
         self.paths[wd] = path
 
-    def read(self, timeout):
-        if not select.select([self.fd],[],[],timeout)[0]:
+    def read(self):
+        try:
+            data = os.read(self.fd,65536)
+        except BlockingIOError:
             return
-        data = os.read(self.fd,65536)
         off = 0
         while off < len(data):
             wd,mask,_,n = IN_EVENT.unpack_from(data,off)
@@ -501,19 +503,50 @@ class Watch:
             name = os.fsdecode(data[off:off+n].split(b'\0',1)[0])
             off += n
             if mask & INVALID or wd not in self.paths:
-                raise RuntimeError('media watch was interrupted; discard entire queue')
+                raise MediaUnavailable('media watch was interrupted; discard entire queue')
             yield self.paths[wd],name,mask
 
     def close(self):
         os.close(self.fd)
 
 
+def remaining(deadline, cap=None):
+    if deadline is None:
+        return cap
+    left = max(0, deadline - time.monotonic())
+    return left if cap is None else min(left, cap)
+
+
+def wait_events(changes, watch, timeout):
+    # mountinfo is always readable. Mount changes signal POLLPRI, not POLLIN.
+    readable, _, _ = select.select([watch.fd] if watch else [], [], [changes], timeout)
+    return bool(readable)
+
+
 def watch_media(media, apply=False, seconds=None, once=False):
-    mid = mount_id(media)
+    deadline = None if seconds is None else time.monotonic() + seconds
+    # Open before the initial snapshot and keep the same descriptor across all mounts.
+    with MOUNTINFO.open('rb') as changes:
+        while remaining(deadline) != 0:
+            try:
+                mid = mount_id(media)
+            except MediaUnavailable as exc:
+                emit('waiting_mount', reason=str(exc))
+                wait_events(changes, None, remaining(deadline))
+                continue
+            try:
+                return watch_volume(media, mid, changes, apply, deadline, once)
+            except (MediaUnavailable, FileNotFoundError) as exc:
+                # The next observation gets new watch descriptors and starts with no pairs.
+                emit('disarmed', reason=str(exc))
+    return False
+
+
+def watch_volume(media, mid, changes, apply, deadline, once):
     device = mid[2]
     root = media/'DCIM'
-    require(is_stock_dir(root,device) and is_stock_dir(media/'MISC',device),'unexpected media paths')
-    index = Index(media/'MISC'/'AC004.db',device)
+    misc = media/'MISC'
+    index = Index(misc/'AC004.db',device)
     queue, watch = PairQueue(), Watch()
 
     def add(folder):
@@ -525,9 +558,17 @@ def watch_media(media, apply=False, seconds=None, once=False):
                     queue.protected.add(p.with_suffix('.JPG'))
 
     def drain(wait):
+        ready = wait_events(changes, watch, wait)
+        guard_mount()
+        if not ready:
+            return
         now = time.monotonic()
-        for folder,name,mask in watch.read(wait):
+        for folder,name,mask in watch.read():
             p = folder/name
+            if folder == media:
+                if p in (root, misc) and mask & (DELETE | MOVED_FROM | MOVED_TO):
+                    raise MediaUnavailable('stock directory changed; discard pending photos')
+                continue
             if folder == root:
                 if mask & ISDIR and DCF_DIR.fullmatch(name) and mask & (CREATE|MOVED_TO):
                     add(p)
@@ -549,15 +590,35 @@ def watch_media(media, apply=False, seconds=None, once=False):
             require(OPT_IN.is_file() and not OPT_IN.is_symlink(),'compaction is not opted in')
 
     try:
+        watch.add(media)
+        # A freshly formatted volume can be mounted before the stock layout exists.
+        waiting_layout = False
+        while remaining(deadline) != 0:
+            guard_mount()
+            missing = False
+            for path in (root, misc):
+                try:
+                    require(is_stock_dir(path,device),'unexpected media paths')
+                except FileNotFoundError:
+                    missing = True
+            if not missing:
+                break
+            if not waiting_layout:
+                emit('waiting_layout', volume=str(media))
+                waiting_layout = True
+            if wait_events(changes, watch, remaining(deadline)):
+                for _ in watch.read():
+                    pass  # no photo directories were enrolled yet
+        else:
+            return False
         watch.add(root)
         for folder in sorted(root.iterdir()):
             if DCF_DIR.fullmatch(folder.name):
                 add(folder)
-        emit('armed', apply=apply, volume=str(media), directories=len(watch.paths)-1)
-        started = time.monotonic()
-        while seconds is None or time.monotonic()-started < seconds:
-            drain(0.25 if queue.waiting else 1.0)
-            guard_mount()
+        guard_mount()
+        emit('armed', apply=apply, volume=str(media), directories=len(watch.paths)-2)
+        while remaining(deadline) != 0:
+            drain(remaining(deadline, 0.25 if queue.waiting else None))
             for jpg, closed in queue.due(time.monotonic()):
                 dng = jpg.with_suffix('.DNG')
                 try:
@@ -612,9 +673,6 @@ def main():
             require(OPT_IN.is_file() and not OPT_IN.is_symlink(),'compaction is not opted in')
         success = watch_media(MEDIA,args.apply,args.seconds,args.once)
         return 0 if not args.once or success else 3
-    except MediaUnavailable as exc:
-        emit('retry',reason=str(exc))
-        return 75  # EX_TEMPFAIL; the service retries, unlike configuration refusal below.
     except ValueError as exc:
         emit('refused',reason=str(exc))
         return 78
