@@ -167,7 +167,14 @@ static void *stub_cast(void *object,void *type) {
     void *actual;
     if(object==param_part(fixture_pannel,PARAM_OUTLINE))actual=ew.outline_class;
     else if(object==param_part(fixture_pannel,PARAM_TAIL))actual=ew.param_tail_class;
-    else actual=views[view_index(object)].type;
+    else {
+        for(int i=0;i<objects_created;i++)if(views[i].type==ew.dtbtn_class) {
+            char *b=(char *)views[i].object;
+            if(object==b+0x1d0)return type==param_ew.round_class?object:NULL;
+            if(object==b+0x5a8 || object==b+0xaa0)return type==ew.adv_text_class?object:NULL;
+        }
+        actual=views[view_index(object)].type;
+    }
     return actual==type || (type==ew.group_class && actual==ew.pannel_class)?object:NULL;
 }
 static void *stub_next(void *parent,void *child,uint32_t filter) {
@@ -247,6 +254,41 @@ static void send_touch(ParamCard card,size_t slot_offset,AcPoint hit,AcPoint cur
     }
 }
 
+static const uint32_t stock_idle=0xcc242424,stock_pressed=0xcc515151;
+static void stub_round_color(void *view,uint32_t color) {set_int(view,0x3bc,color);}
+static void stub_round_radius(void *view,int32_t radius) {set_int(view,0x3b8,radius);}
+static void stub_text_align(void *view,uint32_t align) {set_int(view,0x4e0,align);}
+static void stub_text_size(void *view,int32_t size) {set_int(view,0x4e4,size);}
+static void stub_text_color(void *view,uint32_t color) {set_int(view,0x4e8,color);}
+static void stub_text_gap(void *view,int32_t gap) {set_int(view,0x4f0,gap);}
+static void layout_stock_card(void *card,int w,int h,int font) {
+    /* Use stock firmware offsets; the plugin must read values, not assume preset colors or dimensions. */
+    char *b=card;
+    void *background=b+0x1d0,*title=b+0x5a8,*value=b+0xaa0;
+    set_ptr(background,0x30,card);set_ptr(title,0x30,card);set_ptr(value,0x30,card);
+    stub_panel_bounds(card,(AcRect){0,0,w,h});
+    stub_panel_bounds(background,(AcRect){0,0,w,h});
+    stub_round_radius(background,12);
+    stub_panel_bounds(title,(AcRect){8,14,w-8,h/2});
+    stub_panel_bounds(value,(AcRect){8,h/2,w-8,h-14});
+    stub_text_align(title,0x12);stub_text_align(value,0x12);
+    stub_text_size(title,font);stub_text_size(value,font+2);
+    stub_text_gap(title,3);stub_text_gap(value,4);
+    stub_text_color(title,0x99ffffff);stub_text_color(value,0xffffffff);
+}
+static void check_card_style(ParamCard card,int w,int h,int font) {
+    assert(views[view_index(card.background)].type==param_ew.round_class);
+    assert(views[view_index(card.title)].type==ew.adv_text_class);
+    assert(views[view_index(card.value)].type==ew.adv_text_class);
+    AcRect bg=bounds_of(card.background),title=bounds_of(card.title),value=bounds_of(card.value);
+    assert(bg.x2==w && bg.y2==h && int_at(card.background,0x3b8)==12);
+    assert(title.y1==14 && title.x2==w-8 && value.y1==h/2 && value.y2==h-14);
+    assert(int_at(card.title,0x4e0)==0x12 && int_at(card.value,0x4e0)==0x12);
+    assert(int_at(card.title,0x4e4)==font && int_at(card.value,0x4e4)==font+2);
+    assert(int_at(card.title,0x4f0)==3 && int_at(card.value,0x4f0)==4);
+    assert((uint32_t)int_at(card.title,0x4e8)==0x99ffffff && (uint32_t)int_at(card.value,0x4e8)==0xffffffff);
+}
+
 static void test_param_first_scan(void) {
     ew.group_class=&ew.group_class;ew.pannel_class=&ew.pannel_class;ew.dtbtn_class=&ew.dtbtn_class;
     ew.outline_class=&ew.outline_class;ew.param_tail_class=&ew.param_tail_class;
@@ -256,8 +298,15 @@ static void test_param_first_scan(void) {
     ew.add_behind=stub_insert_behind;ew.remove=stub_panel_remove;ew.embedded=stub_embedded;
     ew.attach_observer=stub_attach_observer;ew.detach_observer=stub_detach_observer;
     ew.param_native_outline_changed=stub_native_outline_changed;
-    ew.text_string=stub_panel_text;ew.rectangle_color=ew.text_alignment=stub_color;
-    ew.load_resource=stub_resource;ew.text_font=stub_font;ew.touch_retarget=stub_touch_retarget;
+    ew.adv_text_class=&ew.adv_text_class;
+    param_ew.round_class=&param_ew.round_class;
+    param_ew.idle=&stock_idle;param_ew.pressed=&stock_pressed;
+    param_ew.round_bounds=stub_panel_bounds;param_ew.round_radius=stub_round_radius;
+    param_ew.round_color=stub_round_color;param_ew.text_string=stub_panel_text;
+    param_ew.text_align=stub_text_align;param_ew.text_color=stub_text_color;
+    param_ew.text_size=stub_text_size;param_ew.text_gap=stub_text_gap;
+    param_ew.ready=1;
+    ew.touch_retarget=stub_touch_retarget;
     for(int i=0;i<4;i++)ew.touch_point[i]=stub_touch_point;
     root_object=stub_object(ew.group_class,NULL);
     void *p=fixture_pannel=stub_object(ew.pannel_class,NULL);
@@ -281,7 +330,7 @@ static void test_param_first_scan(void) {
         set_ptr(p,PARAM_NATIVE_BTNS+i*sizeof(void *),native[i]);
         stub_insert_behind(p,native[i],tail);
         stub_embedded(native[i],1);
-        stub_panel_bounds(native[i],(AcRect){0,0,160,108});
+        layout_stock_card(native[i],160,108,34);
     }
     set_int(p,PARAM_NATIVE_COUNT,3);
     inspect_param(&changed); /* No daemon config: do not show placeholder settings. */
@@ -294,12 +343,20 @@ static void test_param_first_scan(void) {
     assert(!param_pannel && !changed);
 
     normal_photo=1;
+    set_ptr((char *)native[2]+0xaa0,0x30,NULL);
+    inspect_param(&changed);
+    assert(!param_pannel && !changed && observer.method==stub_native_outline_changed);
+    set_ptr((char *)native[2]+0xaa0,0x30,native[2]);
     inspect_param(&changed);
     assert(param_pannel==p && changed && atomic_load(&ml_status.param_visible));
     assert(observer.method==param_outline_changed && range_count==5 && int_at(p,PARAM_NATIVE_COUNT)==3);
     assert(retarget_calls==2 && param_cards_in_order(p));
     assert(pointer_at(native[2],VIEW_FRONT)==param_toggle_card.view);
     assert(int_at(param_toggle_card.view,VIEW_FLAGS)&FLAG_EMBEDDED);
+    check_card_style(param_toggle_card,160,108,34);
+    check_card_style(param_interval_card,160,108,34);
+    assert(!strcmp(views[view_index(param_toggle_card.title)].text,"间隔拍摄"));
+    assert(!strcmp(views[view_index(param_interval_card.title)].text,"间隔时间"));
     assert(!strcmp(views[view_index(param_toggle_card.value)].text,"开"));
     assert(!strcmp(views[view_index(param_interval_card.value)].text,"10 秒"));
 
@@ -314,7 +371,7 @@ static void test_param_first_scan(void) {
     for(int i=0;i<3;i++)stub_panel_remove(p,native[i]);
     for(int i=0;i<3;i++) {
         stub_insert_behind(p,native[i],tail);
-        stub_panel_bounds(native[i],(AcRect){0,0,272,116});
+        layout_stock_card(native[i],272,116,38);
     }
     assert(!param_cards_in_order(p));
     inspect_param(&changed);
@@ -322,6 +379,16 @@ static void test_param_first_scan(void) {
     assert(pointer_at(native[2],VIEW_FRONT)==toggle && param_interval_card.view==interval);
     assert(bounds_of(interval).y1==284 && bounds_of(interval).x2==628);
     assert(range_count==5 && range_updates==2 && int_at(p,PARAM_NATIVE_COUNT)==3);
+    check_card_style(param_toggle_card,272,116,38);
+    check_card_style(param_interval_card,272,116,38);
+    assert(pointer_at(p,0x1f0+2*sizeof(void *))==native[2] && views[view_index(toggle)].type==ew.group_class);
+
+    /* A typography-only update must not move the grid or replace either card. */
+    layout_stock_card(native[2],272,116,32);
+    changed=0;
+    inspect_param(&changed);
+    assert(changed && range_updates==2 && param_interval_card.view==interval);
+    check_card_style(param_interval_card,272,116,32);
 
     AcPoint origin={40,60};
     ParamCard cards[]={param_toggle_card,param_interval_card};
@@ -330,9 +397,15 @@ static void test_param_first_scan(void) {
         send_touch(card,0xc0,origin,origin,1,0); /* Initial contact on the card. */
         assert(atomic_load(&ml_status.param_clicks)==0 && "touch-down must not activate the card");
         assert(int_at(card.touch,0x108)==0x0f && ((unsigned char *)card.touch)[0x118]==1);
+        assert((uint32_t)int_at(card.background,0x3bc)==stock_pressed);
+        send_touch(card,0x80,origin,origin,0,0);
+        assert((uint32_t)int_at(card.background,0x3bc)==stock_idle);
+        send_touch(card,0x90,origin,origin,1,0);
+        assert((uint32_t)int_at(card.background,0x3bc)==stock_pressed);
 
         /* Native transfer can send a cancelled release while still inside the card. */
         send_touch(card,0xb0,origin,origin,1,1);
+        assert((uint32_t)int_at(card.background,0x3bc)==stock_idle);
         send_touch(card,0xb0,origin,(AcPoint){40,40},1,0); /* Upward drag. */
         send_touch(card,0xb0,origin,(AcPoint){40,80},1,0); /* Downward drag. */
         send_touch(card,0xb0,origin,origin,0,0);           /* Release outside. */
@@ -459,6 +532,7 @@ static void test_raw_format_cycle(void) {
 int main(int argc,char **argv) {
     assert(argc==2);
     param_toggle_card.value=&label_color;
+    param_ew.text_string=stub_text;
     shutter_page=&shutter_page;
     original_snapshot=(AcSlot){shutter_page,native_press};
     ew.new_string=stub_string;
@@ -473,7 +547,6 @@ int main(int argc,char **argv) {
         param_show_state(param_display_state());
         param_toggle();
         assert(!strcmp(label,"拍摄中"));
-        assert(label_color==0xff9a9a9a);
         assert(atomic_load(&ml_status.enable_request)==-1);
         atomic_store(&ml_status.shoot_running,0);
         atomic_store(&ml_status.shoot_busy,1);

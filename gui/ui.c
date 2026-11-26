@@ -88,6 +88,7 @@ static struct {
     int ready;
 } format_ew;
 static void prepare_raw_format(void);
+static void prepare_param_style(void);
 static void disarm_raw_format(void);
 
 static void *panel,*root_object;
@@ -335,6 +336,7 @@ int ml_ui_prepare(void) {
     void *symbol=dlsym(RTLD_DEFAULT,"ArchwayCamera_IsNormalPhoto");
     memcpy(&ew.is_normal_photo,&symbol,sizeof(symbol));
     prepare_raw_format();
+    prepare_param_style();
     return 0;
 }
 
@@ -356,19 +358,37 @@ static void *find(void *type) {int budget=4096;return find_group(root_object,typ
 static void configure_item(void *item,const char *title,void *self,void (*method)(void *,void *));
 static void *make_text(void *parent,AcRect rect,const char *text,uint32_t color);
 
-/* EW 的 Outline 是同级布局标记，不是 Group。原厂按钮紧邻滚动区尾部的
-   插入锚点；两张卡片追加在同一 Embedded 序列，不冒充 DynamicTextBtn。 */
+/* 两张间隔卡片参与原厂 Outline 排版，但只复用 DynamicTextBtn 的
+   渲染组件和样式，不进入原厂按钮数组，也不绑定原厂参数。 */
 enum {
     PARAM_OUTLINE=0x8f0, PARAM_TAIL=0x1020, PARAM_NATIVE_BTNS=0x1f0, PARAM_NATIVE_COUNT=0x2468,
     VIEW_FRONT=0x20, VIEW_BEHIND=0x28, VIEW_FLAGS=0x40,
     FLAG_VISIBLE=0x1, FLAG_OUTLINE=0x200, FLAG_EMBEDDED=0x400,
-    TOUCH_RELEASE_SLOT=0xb0, TOUCH_HIT_POS=0xf0, TOUCH_CURRENT_POS=0xf8,
+    TOUCH_LEAVE_SLOT=0x80, TOUCH_ENTER_SLOT=0x90, TOUCH_RELEASE_SLOT=0xb0,
+    TOUCH_PRESS_SLOT=0xc0, TOUCH_HIT_POS=0xf0, TOUCH_CURRENT_POS=0xf8,
     TOUCH_RETARGET_CONDITION=0x108, TOUCH_DIRECT_EVENTS=0x118,
     TOUCH_INSIDE=0x11a, TOUCH_AUTO_DEFLECTED=0x11b,
-    PARAM_RETARGET=20, PARAM_RETARGET_DIRECTIONS=0x0f
+    PARAM_RETARGET=20, PARAM_RETARGET_DIRECTIONS=0x0f,
+    DTBTN_BACKGROUND=0x1d0, DTBTN_TITLE=0x5a8, DTBTN_VALUE=0xaa0,
+    ROUND_RADIUS=0x3b8, ADV_TEXT_ALIGN=0x4e0, ADV_TEXT_SIZE=0x4e4,
+    ADV_TEXT_COLOR=0x4e8, ADV_TEXT_GAP=0x4f0
 };
-typedef struct {void *view,*border,*fill,*title,*value,*touch;} ParamCard;
-typedef struct {int count,w,h;} ParamGrid;
+typedef struct {void *view,*background,*title,*value,*touch;} ParamCard;
+typedef struct {int count,w,h;void *sample;} ParamGrid;
+typedef struct {AcRect bounds;uint32_t align,color;int32_t size,gap;} ParamTextStyle;
+typedef struct {AcRect background;int32_t radius;ParamTextStyle title,value;} ParamStyle;
+static struct {
+    void *round_class;
+    const uint32_t *idle,*pressed;
+    void (*round_bounds)(void *,AcRect);
+    void (*round_radius)(void *,int32_t);
+    void (*round_color)(void *,uint32_t);
+    void (*text_string)(void *,void *);
+    void (*text_size)(void *,int32_t),(*text_gap)(void *,int32_t);
+    void (*text_align)(void *,uint32_t),(*text_color)(void *,uint32_t);
+    int ready;
+} param_ew;
+static ParamStyle param_style;
 static void *param_pannel;
 static ParamCard param_toggle_card,param_interval_card;
 static int param_shown=-1, param_iv_shown=-1;
@@ -378,6 +398,23 @@ static void refresh_interval_text(void);
 
 static void *param_part(void *pannel,size_t offset) {return (char *)pannel+offset;}
 
+static void prepare_param_style(void) {
+#define STYLE_SYMBOL(field,name) do {void *p=dlsym(RTLD_DEFAULT,name); if(!p)return; memcpy(&param_ew.field,&p,sizeof(p));} while(0)
+    STYLE_SYMBOL(round_class,"__vmt_MenuRoundRectangleComponent");
+    STYLE_SYMBOL(idle,"ApperanceStyleControlCenterBgIdleColor");
+    STYLE_SYMBOL(pressed,"ApperanceStyleControlCenterBgPressColor");
+    STYLE_SYMBOL(round_bounds,"MenuRoundRectangleComponent_OnSetBounds");
+    STYLE_SYMBOL(round_radius,"MenuRoundRectangleComponent_OnSetRadius");
+    STYLE_SYMBOL(round_color,"MenuRoundRectangleComponent_OnSetColor");
+    STYLE_SYMBOL(text_string,"MenuAdvancedText_OnSetFormatString");
+    STYLE_SYMBOL(text_size,"MenuAdvancedText_OnSetFontSize");
+    STYLE_SYMBOL(text_gap,"MenuAdvancedText_OnSetTextGap");
+    STYLE_SYMBOL(text_align,"MenuAdvancedText_OnSetAlignment");
+    STYLE_SYMBOL(text_color,"MenuAdvancedText_OnSetColor");
+#undef STYLE_SYMBOL
+    param_ew.ready=1;
+}
+
 static int param_display_state(void) {
     if(atomic_load(&ml_status.shoot_running))return 2;
     return atomic_load(&ml_status.enable_cfg)?1:0;
@@ -385,8 +422,7 @@ static int param_display_state(void) {
 static void param_show_state(int state) {
     void *value=param_toggle_card.value;
     if(!value)return;
-    ew.text_string(value,string(state==2?"拍摄中":state==1?"开":"关"));
-    ew.text_color(value,state==1?0xff43d17a:0xff9a9a9a);
+    param_ew.text_string(value,string(state==2?"拍摄中":state==1?"开":"关"));
     param_shown=state;
 }
 static void param_iv_show(void) {
@@ -394,7 +430,7 @@ static void param_iv_show(void) {
     char buf[24];
     int idx=atomic_load(&ml_status.interval_idx);
     interval_label(buf,sizeof(buf),ml_intervals[idx]);
-    ew.text_string(param_interval_card.value,string(buf));
+    param_ew.text_string(param_interval_card.value,string(buf));
     param_iv_shown=idx;
 }
 static void param_toggle(void) {
@@ -414,11 +450,25 @@ static int touch_tap(const unsigned char *touch) {
     int64_t dx=(int64_t)current.x-hit.x,dy=(int64_t)current.y-hit.y;
     return dx>-PARAM_RETARGET && dx<PARAM_RETARGET && dy>-PARAM_RETARGET && dy<PARAM_RETARGET;
 }
-static void param_release(void *self,void *sender) {
-    if(!param_pannel || !atomic_load(&ml_status.param_visible) || !is_normal_photo()
-       || !(int_at(param_pannel,VIEW_FLAGS)&FLAG_VISIBLE))return;
+static ParamCard *param_touch_card(void *self,void *sender) {
     ParamCard *card=self==param_toggle_card.view?&param_toggle_card:&param_interval_card;
-    if(!self || self!=card->view || !sender || sender!=card->touch
+    return self && sender && self==card->view && sender==card->touch?card:NULL;
+}
+static void param_leave(void *self,void *sender) {
+    ParamCard *card=param_touch_card(self,sender);
+    if(card)param_ew.round_color(card->background,*param_ew.idle);
+}
+static void param_enter(void *self,void *sender) {
+    ParamCard *card=param_touch_card(self,sender);
+    if(card && param_pannel && pointer_at(self,VIEW_PARENT)==param_pannel && touch_tap(sender))
+        param_ew.round_color(card->background,*param_ew.pressed);
+}
+static void param_release(void *self,void *sender) {
+    ParamCard *card=param_touch_card(self,sender);
+    if(!card)return;
+    param_ew.round_color(card->background,*param_ew.idle);
+    if(!param_pannel || !atomic_load(&ml_status.param_visible) || !is_normal_photo()
+       || !(int_at(param_pannel,VIEW_FLAGS)&FLAG_VISIBLE)
        || pointer_at(self,VIEW_PARENT)!=param_pannel || !touch_tap(sender))return;
     if(card==&param_toggle_card)param_toggle();
     else {
@@ -428,13 +478,41 @@ static void param_release(void *self,void *sender) {
     }
 }
 
-static void size_param_card(ParamCard *card,int w,int h) {
+static int usable_style_bounds(AcRect r) {
+    return r.x1>=-512 && r.y1>=-256 && r.x2<=1024 && r.y2<=512 && r.x1<r.x2 && r.y1<r.y2;
+}
+static ParamTextStyle read_param_text_style(void *view) {
+    return (ParamTextStyle){bounds_of(view),int_at(view,ADV_TEXT_ALIGN),int_at(view,ADV_TEXT_COLOR),
+                            int_at(view,ADV_TEXT_SIZE),int_at(view,ADV_TEXT_GAP)};
+}
+static int read_param_style(void *sample,ParamStyle *style) {
+    if(!param_ew.ready || !sample)return 0;
+    /* 取当前布局的局部边界和标量样式；不复制 EW 对象、图片或观察者。 */
+    void *bg=param_part(sample,DTBTN_BACKGROUND),*title=param_part(sample,DTBTN_TITLE),
+         *value=param_part(sample,DTBTN_VALUE);
+    if(!ew.cast(bg,param_ew.round_class) || !ew.cast(title,ew.adv_text_class)
+       || !ew.cast(value,ew.adv_text_class) || pointer_at(bg,VIEW_PARENT)!=sample
+       || pointer_at(title,VIEW_PARENT)!=sample || pointer_at(value,VIEW_PARENT)!=sample)return 0;
+    *style=(ParamStyle){bounds_of(bg),int_at(bg,ROUND_RADIUS),
+                        read_param_text_style(title),read_param_text_style(value)};
+    return usable_style_bounds(style->background) && usable_style_bounds(style->title.bounds)
+        && usable_style_bounds(style->value.bounds);
+}
+static void apply_param_text_style(void *view,ParamTextStyle style) {
+    ew.bounds(view,style.bounds);
+    param_ew.text_align(view,style.align);
+    param_ew.text_color(view,style.color);
+    param_ew.text_size(view,style.size);
+    param_ew.text_gap(view,style.gap);
+}
+static void size_param_card(ParamCard *card,ParamGrid grid,const ParamStyle *style) {
     AcRect old=bounds_of(card->view);
+    int w=grid.w,h=grid.h;
     ew.bounds(card->view,(AcRect){old.x1,old.y1,old.x1+w,old.y1+h});
-    ew.bounds(card->border,(AcRect){0,0,w,h});
-    ew.bounds(card->fill,(AcRect){3,3,w-3,h-3});
-    ew.bounds(card->title,(AcRect){8,8,w-8,h/2});
-    ew.bounds(card->value,(AcRect){8,h/2+2,w-8,h-8});
+    param_ew.round_bounds(card->background,style->background);
+    param_ew.round_radius(card->background,style->radius);
+    apply_param_text_style(card->title,style->title);
+    apply_param_text_style(card->value,style->value);
     AcPoint corners[]={{0,0},{w,0},{w,h},{0,h}};
     for(int i=0;i<4;i++)ew.touch_point[i](card->touch,corners[i]);
 }
@@ -445,31 +523,36 @@ static void drop_param_card(ParamCard *card) {
     ew.unlock(card->view);
     *card=(ParamCard){0};
 }
-static int create_param_card(ParamCard *card,const char *title,uint32_t color,ParamGrid grid) {
+static int create_param_card(ParamCard *card,const char *title,ParamGrid grid,const ParamStyle *style) {
     card->view=ew.new_object(ew.group_class,NULL);
     if(!card->view)return 0;
     ew.lock(card->view);
-    card->border=ew.new_object(ew.rectangle_class,NULL);
-    card->fill=ew.new_object(ew.rectangle_class,NULL);
+    card->background=ew.new_object(param_ew.round_class,NULL);
+    card->title=ew.new_object(ew.adv_text_class,NULL);
+    card->value=ew.new_object(ew.adv_text_class,NULL);
     card->touch=ew.new_object(ew.touch_class,NULL);
-    if(!card->border || !card->fill || !card->touch) {drop_param_card(card);return 0;}
-    ew.rectangle_color(card->border,0xff55555c);
-    ew.rectangle_color(card->fill,0xff232327);
-    ew.add(card->view,card->border,0);
-    ew.add(card->view,card->fill,0);
-    card->title=make_text(card->view,(AcRect){0},title,0xffffffff);
-    card->value=make_text(card->view,(AcRect){0},"…",color);
-    /* 同固件 DynamicTextBtn：阈值本身不启用移交，需要方向掩码；
-       直接事件模式下 +0xc0 是按下，动作只绑定真正的 OnRelease (+0xb0)。 */
+    if(!card->background || !card->title || !card->value || !card->touch) {
+        drop_param_card(card);
+        return 0;
+    }
+    ew.add(card->view,card->background,0);
+    ew.add(card->view,card->title,0);
+    ew.add(card->view,card->value,0);
+    param_ew.round_color(card->background,*param_ew.idle);
+    param_ew.text_string(card->title,string(title));
+    /* 保持原厂拖动移交；按下只改底色，只有有效释放才改设置。 */
     ew.touch_retarget(card->touch,PARAM_RETARGET);
     unsigned char *touch=card->touch;
     const uint32_t directions=PARAM_RETARGET_DIRECTIONS;
     memcpy(touch+TOUCH_RETARGET_CONDITION,&directions,sizeof(directions));
     touch[TOUCH_DIRECT_EVENTS]=1;
-    AcSlot release={card->view,param_release};
+    AcSlot leave={card->view,param_leave},enter={card->view,param_enter},release={card->view,param_release};
+    memcpy(touch+TOUCH_LEAVE_SLOT,&leave,sizeof(leave));
+    memcpy(touch+TOUCH_ENTER_SLOT,&enter,sizeof(enter));
+    memcpy(touch+TOUCH_PRESS_SLOT,&enter,sizeof(enter));
     memcpy(touch+TOUCH_RELEASE_SLOT,&release,sizeof(release));
     ew.add(card->view,card->touch,0);
-    size_param_card(card,grid.w,grid.h);
+    size_param_card(card,grid,style);
     return 1;
 }
 
@@ -495,7 +578,7 @@ static ParamGrid read_param_grid(void *pannel) {
     if(c!=tail || i!=n)return (ParamGrid){0};
     AcRect r=bounds_of(last);
     int w=r.x2-r.x1,h=r.y2-r.y1;
-    return w>=128 && w<=512 && h>=80 && h<=256?(ParamGrid){n,w,h}:(ParamGrid){0};
+    return w>=128 && w<=512 && h>=80 && h<=256?(ParamGrid){n,w,h,last}:(ParamGrid){0};
 }
 static int param_cards_in_order(void *pannel) {
     void *tail=param_part(pannel,PARAM_TAIL);
@@ -724,9 +807,12 @@ static void inspect_param(int32_t *changed) {
     else {
         sync_param_interval();
         int relayout=0;
-        if(!param_pannel) {
-            if(create_param_card(&param_toggle_card,"间隔拍摄",0xff9a9a9a,grid)
-               && create_param_card(&param_interval_card,"间隔时间",0xff43d17a,grid)) {
+        ParamStyle style;
+        int have_style=read_param_style(grid.sample,&style);
+        if(!param_pannel && have_style) {
+            if(create_param_card(&param_toggle_card,"间隔拍摄",grid,&style)
+               && create_param_card(&param_interval_card,"间隔时间",grid,&style)) {
+                param_style=style;
                 param_show_state(param_display_state());
                 param_iv_show();
                 ew.lock(p);
@@ -741,11 +827,17 @@ static void inspect_param(int32_t *changed) {
         }
         if(param_pannel) {
             ParamCard *cards[]={&param_toggle_card,&param_interval_card};
-            for(size_t i=0;i<sizeof(cards)/sizeof(*cards);i++) {
-                AcRect r=bounds_of(cards[i]->view);
-                if(r.x2-r.x1!=grid.w || r.y2-r.y1!=grid.h) {
-                    size_param_card(cards[i],grid.w,grid.h);
-                    relayout=1;
+            if(have_style) {
+                int restyle=memcmp(&style,&param_style,sizeof(style))!=0;
+                for(size_t i=0;i<sizeof(cards)/sizeof(*cards);i++) {
+                    AcRect r=bounds_of(cards[i]->view);
+                    int resize=r.x2-r.x1!=grid.w || r.y2-r.y1!=grid.h;
+                    if(resize || restyle)size_param_card(cards[i],grid,&style);
+                    relayout|=resize;
+                }
+                if(restyle) {
+                    param_style=style;
+                    if(changed)*changed=1;
                 }
             }
             if(!param_cards_in_order(p)) {insert_param_cards(p);relayout=1;}
