@@ -16,6 +16,35 @@ class EndOfInput(BaseException):
 
 
 class CaptureToggleTest(unittest.TestCase):
+    def test_shutter_start_rejects_video_or_unknown_mode(self):
+        for command in ("startdelay", "startphoto"):
+            for profile in (1, None):
+                with self.subTest(command=command, profile=profile):
+                    camera = ml.Camera()
+                    camera.lib = Mock()
+                    camera.lib.camera_set_mode_profile.return_value = -1
+                    camera.connect = Mock(return_value=True)
+                    camera.profile = Mock(return_value=profile)
+                    camera.close = Mock()
+                    with (
+                        patch.object(ml, "Camera", return_value=camera),
+                        patch.object(ml, "open", mock_open(read_data='{"enabled": 1}'), create=True),
+                        patch.object(ml, "read_cmd", side_effect=[command, EndOfInput]),
+                        patch.object(ml, "log"),
+                        patch.object(ml, "write_status") as report,
+                        patch.object(ml.threading, "Thread"),
+                        patch.object(ml.time, "sleep"),
+                        patch.object(ml.select, "select"),
+                        self.assertRaises(EndOfInput),
+                    ):
+                        ml.run(Mock())
+                    camera.connect.assert_called_once_with()
+                    camera.profile.assert_called_once_with()
+                    camera.lib.camera_set_mode_profile.assert_not_called()
+                    camera.lib.camera_set_picture_storage_format.assert_not_called()
+                    camera.close.assert_called_once_with()
+                    self.assertTrue(all(not call.args[0] for call in report.call_args_list))
+
     def test_enable_changes_only_when_idle(self):
         camera = Mock()
         camera.prepare.return_value = (True, "")
@@ -136,6 +165,7 @@ class CaptureToggleTest(unittest.TestCase):
                     patch.object(ml, "open", files, create=True),
                     patch.object(ml, "log"),
                     patch.object(ml.time, "time", return_value=100.0),
+                    patch.object(ml.time, "monotonic", return_value=100.0),
                     patch.object(ml.select, "select", side_effect=[([10], [], []), EndOfInput]),
                     self.assertRaises(EndOfInput),
                 ):

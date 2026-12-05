@@ -819,7 +819,7 @@ int main(int argc,char **argv) {
     param_toggle_card.value=&label_color;
     param_ew.text_string=stub_text;
     shutter_page=&shutter_page;
-    original_snapshot=(AcSlot){shutter_page,native_press};
+    ew.native_snapshot=native_press;
     ew.new_string=stub_string;
     ew.text_string=stub_text;
     ew.text_color=stub_color;
@@ -843,18 +843,24 @@ int main(int argc,char **argv) {
         param_show_state(param_display_state());
         assert(!strcmp(label,"开"));
     } else if(!strcmp(argv[1],"shutter")) {
+        ew.is_normal_photo=stub_normal_photo;
+        normal_photo=1;
         /* Idle/off still passes through; running/off must stop. */
         snapshot_hook(shutter_page,NULL);
         assert(native_presses==1 && atomic_load(&ml_status.start_request)==0);
         atomic_store(&ml_status.shoot_running,1);
         snapshot_hook(shutter_page,NULL);
-        assert(native_presses==1 && atomic_load(&ml_status.start_request)==2);
+        assert(native_presses==1 && atomic_load(&ml_status.start_request)==ML_STOP);
         atomic_store(&ml_status.shoot_busy,0);
         atomic_store(&ml_status.start_request,0);
         atomic_store(&ml_status.shoot_running,0);
         atomic_store(&ml_status.enable_cfg,1);
+        normal_photo=0;
         snapshot_hook(shutter_page,NULL);
-        assert(native_presses==1 && atomic_load(&ml_status.start_request)==1);
+        assert(native_presses==2 && atomic_load(&ml_status.start_request)==0);
+        normal_photo=1;
+        snapshot_hook(shutter_page,NULL);
+        assert(native_presses==2 && atomic_load(&ml_status.start_request)==ML_START_SHUTTER);
     } else if(!strcmp(argv[1],"idle-tap")) {
         param_show_state(param_display_state());
         assert(!strcmp(label,"关"));

@@ -41,7 +41,7 @@ typedef struct {
     _Atomic int shoot_interval;   /* 当前间隔（秒） */
     _Atomic int shoot_busy;       /* 启停请求在途 */
     _Atomic int interval_idx;     /* GUI 侧间隔阶梯下标 */
-    _Atomic int start_request;    /* GUI 线程置位：1=start 2=stop，worker 清零 */
+    _Atomic int start_request;    /* GUI 线程置位，worker 取走并清零 */
     _Atomic int interval_request; /* GUI 线程置位秒值，worker 写入 cmd 后清零 */
     /* 参数面板（ImageSettingPannel）里的试验选项 */
     _Atomic int param_visible;    /* 两张卡片已挂入普通照片的原厂滚动布局 */
@@ -67,5 +67,6 @@ void ml_ui_tick(void *ew_context,int32_t *changed);
 
 /* 间隔阶梯（秒），与 daemon 共享语义 */
 extern const int ml_intervals[];
+enum {ML_START_MANUAL=1,ML_STOP,ML_START_SHUTTER};
 extern const int ml_interval_count;
 #endif

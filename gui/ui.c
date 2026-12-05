@@ -111,8 +111,6 @@ char ml_tap_target[96];
 
 /* 原生快门接管：拍摄中始终可停；空闲时由 enabled 决定是否启动间隔拍摄。 */
 static void *shutter_page;         /* hook 所在的 CameraCtrlPage（兼作 slot.object 校验） */
-static size_t shutter_slot_off;    /* snapshot slot 在页面对象内的偏移 */
-static AcSlot original_snapshot;
 
 /* —— 主页面间隔拍摄角标：空闲显示间隔，拍摄中显示倒计时 —— */
 static AcRect bounds_of(void *object);
@@ -216,16 +214,15 @@ static void update_capture_badge(void *liveview,int32_t *changed) {
 }
 
 static void snapshot_hook(void *self,void *sender) {
-    if(self==shutter_page && !atomic_load(&ml_status.shoot_busy)) {
+    if(self==shutter_page && is_normal_photo() && !atomic_load(&ml_status.shoot_busy)) {
         int running=atomic_load(&ml_status.shoot_running);
         if(running || atomic_load(&ml_status.enable_cfg)) {
-            atomic_store(&ml_status.start_request,running?2:1);
+            atomic_store(&ml_status.start_request,running?ML_STOP:ML_START_SHUTTER);
             atomic_store(&ml_status.shoot_busy,1);
             return;
         }
     }
-    original_snapshot.method(original_snapshot.object,sender);
-    (void)self;
+    ew.native_snapshot(self,sender);
 }
 
 /* 页面对象内找 {page,&OnPressSnapshot} 形态的 slot 并置换。
@@ -233,13 +230,13 @@ static void snapshot_hook(void *self,void *sender) {
    snapshot_hook 的 self==shutter_page 校验挡掉一切残留调用 */
 static void hook_shutter(void *page) {
     if(!page || shutter_page==page)return;
-    shutter_page=NULL;shutter_slot_off=0;original_snapshot=(AcSlot){0};
+    shutter_page=NULL;
     atomic_store(&ml_status.shutter_hooked,0);
     char *p=(char *)page;
     for(size_t off=0x40;off<0x4000;off+=8) {
         AcSlot slot;memcpy(&slot,p+off,sizeof(slot));
         if(slot.object==page && slot.method==ew.native_snapshot) {
-            shutter_page=page;shutter_slot_off=off;original_snapshot=slot;
+            shutter_page=page;
             slot.method=snapshot_hook;
             memcpy(p+off,&slot,sizeof(slot));
             atomic_store(&ml_status.shutter_hooked,1);
@@ -1091,7 +1088,7 @@ static void switch_slot(void *self,void *sender) {
     atomic_fetch_add(&ml_status.clicks,1);
     if(atomic_load(&ml_status.shoot_busy))return;
     int on=atomic_load(&ml_status.shoot_running);
-    atomic_store(&ml_status.start_request,on?2:1);
+    atomic_store(&ml_status.start_request,on?ML_STOP:ML_START_MANUAL);
     ew.text_string(status_text,string(on?"停止中…":"启动中…"));
     ew.text_color(status_text,0xffe0a53a);
     if(switch_track)ew.rectangle_color(switch_track,0xffe0a53a);
