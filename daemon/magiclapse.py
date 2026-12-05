@@ -28,6 +28,8 @@ LIB = "/usr/lib/libdcam_camera_service_client.so"
 LIB_SHA = "98731a8252ee1d1e557af05e3369d33192b9c25142e97513c774f47c16bf27fa"
 RUN = "/run/magiclapse"
 CFG_DIR = "/data/magiclapse"
+DLOG_RUN = "/run/magiclapse-dlog"
+DLOG_FORMAT = bytes.fromhex("0a03000000")
 PHOTO_MODE = 5
 FMT_JPEG_RAW = 2
 
@@ -68,6 +70,12 @@ class Camera:
             "camera_get_picture_format": [C.c_void_p, C.POINTER(C.c_ubyte)],
             "camera_set_picture_format": [C.c_void_p, C.POINTER(C.c_ubyte)],
             "camera_get_capture_state": [C.c_void_p, C.POINTER(C.c_int)],
+            "camera_get_record_state": [C.c_void_p, C.POINTER(C.c_int)],
+            "camera_get_advance_mode": [C.c_void_p, C.POINTER(C.c_int)],
+            "camera_get_digital_effect": [C.c_void_p, C.POINTER(C.c_ubyte)],
+            "camera_set_digital_effect": [C.c_void_p, C.POINTER(C.c_ubyte)],
+            "camera_get_video_format": [C.c_void_p, C.c_void_p],
+            "camera_set_video_format": [C.c_void_p, C.c_void_p],
             "camera_start_capture": [C.c_void_p],
         }.items():
             f = getattr(lib, n); f.argtypes = a; f.restype = C.c_int
@@ -132,6 +140,74 @@ class Camera:
         v = C.c_int(-9)
         self.lib.camera_get_capture_state(self.device, C.byref(v))
         return v.value
+
+    def video_dlog_settings(self):
+        if self.profile() != 1:
+            raise RuntimeError("D-Log requires ordinary Video Pro")
+        lib, device = self.lib, self.device
+        for getter, expected in ((lib.camera_get_record_state, 3),
+                                 (lib.camera_get_capture_state, 0),
+                                 (lib.camera_get_advance_mode, 1)):
+            value = C.c_int(-1)
+            if getter(device, C.byref(value)) != 0 or value.value != expected:
+                raise RuntimeError("D-Log requires idle Video Pro")
+        color = C.c_ubyte()
+        video_format = (C.c_ubyte * 64)()
+        if lib.camera_get_digital_effect(device, C.byref(color)) != 0 or lib.camera_get_video_format(device, video_format) != 0:
+            raise RuntimeError("无法读取录像色彩和规格")
+        return color.value, bytes(video_format[:5])
+
+    def set_video_dlog_settings(self, color, video_format):
+        _, current_format = self.video_dlog_settings()
+        if current_format != video_format:
+            value = (C.c_ubyte * 5).from_buffer_copy(video_format)
+            if self.lib.camera_set_video_format(self.device, value) != 0:
+                raise RuntimeError("录像规格设置失败")
+        deadline = time.monotonic() + 3
+        while self.video_dlog_settings()[1] != video_format:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("录像规格设置未生效")
+            time.sleep(.06)
+        if self.video_dlog_settings()[0] != color:
+            value = C.c_ubyte(color)
+            if self.lib.camera_set_digital_effect(self.device, C.byref(value)) != 0:
+                raise RuntimeError("录像色彩设置失败")
+        deadline = time.monotonic() + 3
+        while self.video_dlog_settings() != (color, video_format):
+            if time.monotonic() >= deadline:
+                raise RuntimeError("录像色彩设置未生效")
+            time.sleep(.06)
+
+    def toggle_dlog(self):
+        ready = os.path.join(DLOG_RUN, "ready")
+        armed = os.path.join(DLOG_RUN, "armed")
+        pending = os.path.join(DLOG_RUN, "pending")
+        with open(ready) as f:
+            pid = int(f.read().strip())
+        if pid <= 1 or os.readlink(f"/proc/{pid}/exe") != "/usr/bin/dji_camera3":
+            raise RuntimeError("D-Log recorder unavailable")
+        before = self.video_dlog_settings()
+        if os.path.isfile(armed):
+            with open(armed) as f:
+                color, fmt = json.load(f)
+            os.unlink(armed)
+            if before == (60, DLOG_FORMAT):
+                self.set_video_dlog_settings(color, bytes.fromhex(fmt))
+            return
+        with open("/proc/meminfo") as memory:
+            available = next((int(line.split()[1]) for line in memory if line.startswith("MemAvailable:")), 0)
+        if available < 850_000:
+            raise RuntimeError("可用内存不足，未启用 D-Log")
+        try:
+            with open(pending, "x") as f:
+                json.dump((before[0], before[1].hex()), f)
+            self.set_video_dlog_settings(60, DLOG_FORMAT)
+            os.replace(pending, armed)
+        except Exception:
+            if os.path.isfile(pending):
+                os.unlink(pending)
+            self.set_video_dlog_settings(*before)
+            raise
 
     def shoot_once(self, timeout=15.0):
         t0 = time.monotonic()
@@ -294,6 +370,14 @@ def run(enable_sock):
                          enabled, profile=profile, profile_at=profile_at)
             last_status = time.monotonic()
             log("enable=%d" % enabled)
+        elif cmd == "dlog" and not running:
+            try:
+                if cam.connect():
+                    cam.toggle_dlog()
+            except (OSError, ValueError, RuntimeError) as exc:
+                log("dlog toggle: %s" % exc)
+            finally:
+                cam.close()
         elif cmd == "profile":
             # GUI 参数面板打开 → 按需一次性实读档位：短连接，取完即断。
             # 空闲常态是零 dcam 连接（关机回归修复），不能靠常连轮询档位。

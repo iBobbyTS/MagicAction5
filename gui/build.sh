@@ -11,3 +11,7 @@ fi
 "$ZIG" cc -target aarch64-linux-gnu.2.35 -O2 -fPIC -shared \
     -o libmagiclapse_gui.so plugin.c ui.c sha256.c -ldl
 echo "built: $(pwd)/libmagiclapse_gui.so"
+"$ZIG" cc -target aarch64-linux-gnu.2.35 -O3 -fPIC -shared \
+    -o ../daemon/libmagiclapse_dlog.so ../daemon/dlog_profile.c ../daemon/dlog_media.c \
+    ../daemon/dlog_transform.c -ldl -lm -pthread
+echo "built: $(cd ../daemon && pwd)/libmagiclapse_dlog.so"

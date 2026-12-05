@@ -218,6 +218,13 @@ static void *report_worker(void *unused) {
                 unlink(control);
             }
         }
+        if(!front_display) {
+            int ready=access("/run/magiclapse-dlog/ready",R_OK)==0;
+            atomic_store(&ml_status.dlog_ready,ready);
+            atomic_store(&ml_status.dlog_active,ready && access("/run/magiclapse-dlog/armed",R_OK)==0);
+            if(atomic_exchange(&ml_status.dlog_request,0) && ready)
+                (void)ml_publish_if_empty(ML_DAEMON_DIR "/cmd","dlog\n",5);
+        }
         /* 4) 面板/参数按钮请求 → daemon 命令（启停/间隔/配置开关） */
         int ival=atomic_exchange(&ml_status.interval_request,0);
         if(ival>0) {

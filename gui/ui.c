@@ -93,6 +93,8 @@ static struct {
     int ready;
 } format_ew;
 static void prepare_raw_format(void);
+static void update_dlog_option(void *root,int32_t *changed);
+static void *color_page_class;
 static int prepare_param_style(void);
 static void disarm_raw_format(void);
 
@@ -377,6 +379,8 @@ int ml_ui_prepare(int front_only) {
         ew.front_page_class=dlsym(RTLD_DEFAULT,"__vmt_LiveviewLiveviewPage");
         ew.front_param_icon_class=dlsym(RTLD_DEFAULT,"__vmt_LiveviewImageSettingIcon");
     }
+    if(!front_display)
+        color_page_class=dlsym(RTLD_DEFAULT,"__vmt_ImageSettingColorModePage");
     prepare_raw_format();
     int style_ready=prepare_param_style();
     return front_display && (!ew.is_normal_photo || !style_ready)?-1:0;
@@ -1154,6 +1158,84 @@ static void make_button(AcRect rect,const char *label,void (*slot)(void *,void *
     make_text(panel,rect,label,0xffffffff);
 }
 
+static void *dlog_page,*dlog_option,*dlog_label,*dlog_touch;
+static int dlog_option_active=-1;
+
+static void dlog_release(void *self,void *sender) {
+    if(self==dlog_option && sender==dlog_touch && dlog_page
+       && (int_at(dlog_page,VIEW_FLAGS)&FLAG_VISIBLE)
+       && pointer_at(dlog_option,VIEW_PARENT)==dlog_page
+       && atomic_load(&ml_status.dlog_ready) && touch_tap(sender))
+        atomic_store(&ml_status.dlog_request,1);
+}
+
+static void detach_dlog_option(void) {
+    if(!dlog_option)return;
+    if(pointer_at(dlog_option,VIEW_PARENT)==dlog_page)ew.remove(dlog_page,dlog_option);
+    ew.unlock(dlog_option);ew.unlock(dlog_page);
+    dlog_page=NULL;dlog_option=NULL;dlog_label=NULL;dlog_touch=NULL;
+    dlog_option_active=-1;
+}
+
+static int mount_dlog_option(void *page) {
+    static const AcRect header={240,8,472,60};
+    static const AcRect area={0,0,232,52};
+    void *option=ew.new_object(ew.group_class,NULL);
+    if(!option)return 0;
+    ew.lock(option);
+    void *background=ew.new_object(param_ew.round_class,NULL);
+    void *label=ew.new_object(ew.shadow_text_class,NULL);
+    void *touch=ew.new_object(ew.touch_class,NULL);
+    if(!background || !label || !touch){ew.unlock(option);return 0;}
+
+    /* 两侧的原厂色彩和预览还原列表会切换可见性，标题栏中央一直留空。 */
+    ew.bounds(option,header);
+    param_ew.round_bounds(background,area);
+    param_ew.round_radius(background,12);
+    param_ew.round_color(background,*param_ew.idle);
+    ew.add(option,background,0);
+    ew.bounds(label,area);
+    ew.shadow_size(label,EV_FONT_SIZE);
+    ew.shadow_align(label,0x12);
+    ew.shadow_offset(label,EV_SHADOW_OFFSET);
+    ew.add(option,label,0);
+
+    /* 独立触摸区没有自己的绘制内容，松手时才提交选档。 */
+    const AcPoint corners[]={{0,0},{area.x2,0},{area.x2,area.y2},{0,area.y2}};
+    for(int i=0;i<4;i++)ew.touch_point[i](touch,corners[i]);
+    ew.touch_retarget(touch,PARAM_RETARGET);
+    ((unsigned char *)touch)[TOUCH_DIRECT_EVENTS]=1;
+    const AcSlot release={option,dlog_release};
+    memcpy((unsigned char *)touch+TOUCH_RELEASE_SLOT,&release,sizeof(release));
+    ew.add(option,touch,0);
+
+    ew.lock(page);
+    ew.add(page,option,0);
+    dlog_option=option;dlog_label=label;dlog_page=page;dlog_touch=touch;
+    return 1;
+}
+
+static void update_dlog_option(void *root,int32_t *changed) {
+    void *page=root && color_page_class && param_ew.ready && atomic_load(&ml_status.dlog_ready)
+        ?find(color_page_class):NULL;
+    if(page) {
+        AcRect r=bounds_of(page);
+        if(!(int_at(page,VIEW_FLAGS)&FLAG_VISIBLE) || r.x2-r.x1!=712 || r.y2-r.y1!=400)page=NULL;
+    }
+    if(page!=dlog_page) {
+        detach_dlog_option();
+        if(changed)*changed=1;
+    }
+    if(!page || (!dlog_option && !mount_dlog_option(page)))return;
+    int active=atomic_load(&ml_status.dlog_active);
+    if(dlog_option_active!=active) {
+        ew.shadow_string(dlog_label,string(active?"D-Log 1080p30":"D-Log"));
+        ew.shadow_color(dlog_label,active?0xffffd400:0xffffffff);
+        dlog_option_active=active;
+        if(changed)*changed=1;
+    }
+}
+
 static void make_switch(int cx,int y) {
     int tw=132,th=64,pad=8,ks=th-2*pad,b=2,x=cx-tw/2;
     make_hit((AcRect){x-b,y-b,x+tw+b,y+th+b},switch_slot);
@@ -1292,7 +1374,7 @@ void ml_ui_tick(void *context,int32_t *changed) {
         refresh_param_toggle(changed);
         return; /* 前屏不挂快门、不使用后屏调试手势。 */
     }
-    if(!root) {disarm_raw_format();unhook_format_button();return;}
+    if(!root) {disarm_raw_format();unhook_format_button();update_dlog_option(NULL,changed);return;}
     if(root_object && root!=root_object) {disarm_raw_format();unhook_format_button();hide_panel();}
     root_object=root;
     uint32_t now=ew.ticks();
@@ -1312,6 +1394,7 @@ void ml_ui_tick(void *context,int32_t *changed) {
         atomic_store(&ml_status.root_height,r.y2-r.y1);
         inspect_menu(page,control);inspect_param(changed);last_scan=now;
         update_capture_badge(liveview,changed);
+        update_dlog_option(root,changed);
     }
     if(gesture.active) {
         uint32_t elapsed=now-gesture.start;
