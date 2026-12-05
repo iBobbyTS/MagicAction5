@@ -15,6 +15,43 @@ class EndOfInput(BaseException):
     pass
 
 
+class DlogColorTest(unittest.TestCase):
+    def test_explicit_dlog_and_stock_selections(self):
+        for current, saved, selection, expected, armed in (
+            ((61, ml.DLOG_FORMAT), None, "on", ml.DLOG_SOURCE, [61, "0a03000000"]),
+            ((61, ml.DLOG_FORMAT), [63, "0a06000000"], "on", ml.DLOG_SOURCE, [61, "0a03000000"]),
+            (ml.DLOG_SOURCE, [61, "0a06000000"], "on", ml.DLOG_SOURCE, [61, "0a06000000"]),
+            (ml.DLOG_SOURCE, [61, "0a06000000"], "60", (60, bytes.fromhex("0a06000000")), None),
+            (ml.DLOG_SOURCE, [60, "0a06000000"], "61", (61, bytes.fromhex("0a06000000")), None),
+        ):
+            with self.subTest(current=current, saved=saved, selection=selection), tempfile.TemporaryDirectory() as root:
+                runtime = Path(root)
+                (runtime / "ready").write_text("123")
+                armed_file = runtime / "armed"
+                if saved is not None:
+                    armed_file.write_text(json.dumps(saved))
+                meminfo = Path("/proc/meminfo")
+
+                def read_file(path, *args, **kwargs):
+                    if Path(path) == meminfo:
+                        return mock_open(read_data="MemAvailable: 1000000 kB\n")()
+                    return open(path, *args, **kwargs)
+
+                camera = ml.Camera()
+                camera.video_dlog_settings = Mock(return_value=current)
+                camera.set_video_dlog_settings = Mock()
+                with (patch.object(ml, "DLOG_RUN", root),
+                      patch.object(ml.os, "readlink", return_value="/usr/bin/dji_camera3"),
+                      patch.object(ml, "open", side_effect=read_file, create=True)):
+                    camera.select_dlog_color(selection)
+                if expected == current:
+                    camera.set_video_dlog_settings.assert_not_called()
+                else:
+                    camera.set_video_dlog_settings.assert_called_once_with(*expected)
+                self.assertEqual(json.loads(armed_file.read_text()) if armed_file.exists() else None, armed)
+                self.assertFalse((runtime / "pending").exists())
+
+
 class CaptureToggleTest(unittest.TestCase):
     def test_shutter_start_rejects_video_or_unknown_mode(self):
         for command in ("startdelay", "startphoto"):

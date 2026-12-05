@@ -222,8 +222,14 @@ static void *report_worker(void *unused) {
             int ready=access("/run/magiclapse-dlog/ready",R_OK)==0;
             atomic_store(&ml_status.dlog_ready,ready);
             atomic_store(&ml_status.dlog_active,ready && access("/run/magiclapse-dlog/armed",R_OK)==0);
-            if(atomic_exchange(&ml_status.dlog_request,0) && ready)
-                (void)ml_publish_if_empty(ML_DAEMON_DIR "/cmd","dlog\n",5);
+            int selection=atomic_load(&ml_status.dlog_request);
+            if(selection && ready) {
+                char command[24];
+                int len=selection==1?snprintf(command,sizeof(command),"dlog on\n")
+                    :snprintf(command,sizeof(command),"dlog %d\n",selection-2);
+                if(ml_publish_if_empty(ML_DAEMON_DIR "/cmd",command,(size_t)len))
+                    atomic_compare_exchange_strong(&ml_status.dlog_request,&selection,0);
+            }
         }
         /* 4) 面板/参数按钮请求 → daemon 命令（启停/间隔/配置开关） */
         int ival=atomic_exchange(&ml_status.interval_request,0);

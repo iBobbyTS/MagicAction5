@@ -56,6 +56,43 @@ static void stub_remove(void *parent,void *object) {
 static uint8_t normal_photo;
 static uint8_t stub_normal_photo(void *self) {(void)self;return normal_photo;}
 
+static int stub_color_value(void *model,int index) {
+    const int values[]={1,6,3,5};
+    assert(model==dlog_list.model && index>=0 && index<4);
+    return values[index];
+}
+
+static uint32_t stub_color_ticks(void) {return 100;}
+
+static void test_dlog_selection(void) {
+    unsigned char page[COLOR_PENDING_INDEX+sizeof(int)]={0};
+    dlog_list.page=page;
+    dlog_list.model=&dlog_list;
+    dlog_list.stock_count=4;
+    color_ew.apply=native_press;
+    color_ew.value=stub_color_value;
+    ew.ticks=stub_color_ticks;
+    int index=3;
+    memcpy(page+COLOR_PENDING_INDEX,&index,sizeof(index));
+    dlog_apply_row(page,NULL);
+    assert(native_presses==1 && !atomic_load(&ml_status.dlog_request));
+
+    index=4;
+    memcpy(page+COLOR_PENDING_INDEX,&index,sizeof(index));
+    dlog_apply_row(page,NULL);
+    assert(!atomic_load(&ml_status.dlog_request));
+    atomic_store(&ml_status.dlog_ready,1);
+    dlog_apply_row(page,NULL);
+    assert(native_presses==1 && atomic_load(&ml_status.dlog_request)==1);
+
+    atomic_store(&ml_status.dlog_active,1);
+    assert(dlog_is_selected(2) && !dlog_is_selected(3));
+    index=2;
+    memcpy(page+COLOR_PENDING_INDEX,&index,sizeof(index));
+    dlog_apply_row(page,NULL);
+    assert(native_presses==1 && atomic_load(&ml_status.dlog_request)==62);
+}
+
 static struct {int size,opacity,offset,layouts;uint32_t color,alignment;} ev_style;
 static void stub_ev_size(void *object,int32_t value) {assert(object==capture_badge);ev_style.size=value;}
 static void stub_ev_opacity(void *object,int32_t value) {assert(object==capture_badge);ev_style.opacity=value;}
@@ -826,6 +863,7 @@ int main(int argc,char **argv) {
     atomic_store(&ml_status.enable_request,-1);
 
     if(!strcmp(argv[1],"raw-format"))test_raw_format_cycle();
+    else if(!strcmp(argv[1],"dlog-selection"))test_dlog_selection();
     else if(!strcmp(argv[1],"shared-raw"))test_shared_raw();
     else if(!strcmp(argv[1],"front-badge"))test_front_badge();
     else if(!strcmp(argv[1],"running-tap")) {

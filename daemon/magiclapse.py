@@ -30,6 +30,8 @@ RUN = "/run/magiclapse"
 CFG_DIR = "/data/magiclapse"
 DLOG_RUN = "/run/magiclapse-dlog"
 DLOG_FORMAT = bytes.fromhex("0a03000000")
+DLOG_SOURCE = (60, DLOG_FORMAT)
+STOCK_VIDEO_COLORS = (0, 60, 61, 63)
 PHOTO_MODE = 5
 FMT_JPEG_RAW = 2
 
@@ -180,7 +182,7 @@ class Camera:
                 raise RuntimeError("录像色彩设置未生效")
             time.sleep(.06)
 
-    def toggle_dlog(self):
+    def select_dlog_color(self, selection):
         ready = os.path.join(DLOG_RUN, "ready")
         armed = os.path.join(DLOG_RUN, "armed")
         pending = os.path.join(DLOG_RUN, "pending")
@@ -189,21 +191,46 @@ class Camera:
         if pid <= 1 or os.readlink(f"/proc/{pid}/exe") != "/usr/bin/dji_camera3":
             raise RuntimeError("D-Log recorder unavailable")
         before = self.video_dlog_settings()
-        if os.path.isfile(armed):
+        try:
             with open(armed) as f:
-                color, fmt = json.load(f)
+                previous = json.load(f)
+        except FileNotFoundError:
+            previous = None
+        active = previous is not None and before == DLOG_SOURCE
+        if selection == "toggle":  # 已安装旧版 GUI 仍可使用
+            selection = str(previous[0]) if active else "on"
+        if selection != "on":
+            color = int(selection)
+            if color not in STOCK_VIDEO_COLORS:
+                raise ValueError("unsupported stock video color")
+            if not active:
+                self.set_video_dlog_settings(color, before[1])
+                if previous is not None:
+                    os.unlink(armed)
+                return
+            restore_format = bytes.fromhex(previous[1])
             os.unlink(armed)
-            if before == (60, DLOG_FORMAT):
-                self.set_video_dlog_settings(color, bytes.fromhex(fmt))
+            try:
+                self.set_video_dlog_settings(color, restore_format)
+            except Exception:
+                self.set_video_dlog_settings(*before)
+                with open(pending, "x") as f:
+                    json.dump(previous, f)
+                os.replace(pending, armed)
+                raise
+            return
+        if active:
             return
         with open("/proc/meminfo") as memory:
             available = next((int(line.split()[1]) for line in memory if line.startswith("MemAvailable:")), 0)
         if available < 850_000:
             raise RuntimeError("可用内存不足，未启用 D-Log")
+        if previous is not None:
+            os.unlink(armed)
         try:
             with open(pending, "x") as f:
                 json.dump((before[0], before[1].hex()), f)
-            self.set_video_dlog_settings(60, DLOG_FORMAT)
+            self.set_video_dlog_settings(*DLOG_SOURCE)
             os.replace(pending, armed)
         except Exception:
             if os.path.isfile(pending):
@@ -372,12 +399,13 @@ def run(enable_sock):
                          enabled, profile=profile, profile_at=profile_at)
             last_status = time.monotonic()
             log("enable=%d" % enabled)
-        elif cmd == "dlog" and not running:
+        elif (cmd == "dlog" or cmd.startswith("dlog ")) and not running:
             try:
                 if cam.connect():
-                    cam.toggle_dlog()
+                    selection = cmd[5:] if cmd.startswith("dlog ") else "toggle"
+                    cam.select_dlog_color(selection)
             except (OSError, ValueError, RuntimeError) as exc:
-                log("dlog toggle: %s" % exc)
+                log("%s: %s" % (cmd, exc))
             finally:
                 cam.close()
         elif cmd == "profile":
