@@ -194,6 +194,7 @@ static void *report_worker(void *unused) {
             ssize_t count=read(fd,command,sizeof(command)-1);close(fd);
             if(count>0) {
                 int x1,y1,x2,y2,end=0;
+                long target_pid;
                 if(!strcmp(command,"panel\n"))atomic_store(&ml_status.command,1);
                 else if(!strcmp(command,"close\n"))atomic_store(&ml_status.command,2);
                 else if(!strcmp(command,"settings\n"))atomic_store(&ml_status.command,3);
@@ -203,6 +204,9 @@ static void *report_worker(void *unused) {
                 else if(!strcmp(command,"hideparam\n"))atomic_store(&ml_status.command,9);
                 else if(!strcmp(command,"noaod\n"))atomic_store(&ml_status.command,11);
                 else if(!strcmp(command,"resumeaod\n"))atomic_store(&ml_status.command,12);
+                else if(sscanf(command,"resume-after-deploy %ld%n",&target_pid,&end)==1
+                        && !strcmp(command+end,"\n") && target_pid==(long)getpid())
+                    atomic_store(&ml_status.command,ML_RESUME_AFTER_DEPLOY);
                 else if(sscanf(command,"tap %d %d%n",&x1,&y1,&end)==2 && !strcmp(command+end,"\n")
                         && x1>=0 && y1>=0 && x1<2048 && y1<2048) {
                     atomic_store(&ml_status.point_from,(uint64_t)(uint32_t)x1|((uint64_t)(uint32_t)y1<<32));

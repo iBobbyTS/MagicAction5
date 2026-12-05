@@ -99,6 +99,44 @@ static void update_dlog_color_card(void *panel,int32_t *changed);
 static int prepare_param_style(void);
 static void disarm_raw_format(void);
 
+static int resume_after_deploy(void) {
+    struct {
+        void *system_auto,*system_class;
+        void *(*auto_object)(void *,void *);
+        int (*boot_mode)(void *);
+        uint8_t (*running)(void *);
+        void (*enable)(void *);
+        void (*sleep)(void *,uint8_t),(*preview)(void *,uint8_t),(*screen)(void *,uint8_t);
+        int (*exit_aod)(int);
+    } deploy_wake;
+#define WAKE_SYMBOL(field,name) do { \
+    void *symbol=dlsym(RTLD_DEFAULT,name); \
+    if(!symbol)return -7; \
+    memcpy(&deploy_wake.field,&symbol,sizeof(symbol)); \
+} while(0)
+    WAKE_SYMBOL(system_auto,"ArchwaygSystem");
+    WAKE_SYMBOL(system_class,"__vmt_ArchwaySystem");
+    WAKE_SYMBOL(auto_object,"EwGetAutoObject");
+    WAKE_SYMBOL(boot_mode,"ArchwaySystem_OnGetBootMode");
+    WAKE_SYMBOL(running,"ArchwaySystem_IsDeviceRunning");
+    WAKE_SYMBOL(enable,"ArchwaySystem_SimulateDeviceEnable");
+    WAKE_SYMBOL(sleep,"ArchwaySystem_SetSleepStatus");
+    WAKE_SYMBOL(preview,"ArchwaySystem_SetTargetLiveviewStreamState");
+    WAKE_SYMBOL(screen,"ArchwaySystem_SetScreenStatus");
+    WAKE_SYMBOL(exit_aod,"display_controller_exit_aod");
+#undef WAKE_SYMBOL
+    void *system=deploy_wake.auto_object(deploy_wake.system_auto,deploy_wake.system_class);
+    if(!system || deploy_wake.boot_mode(system)!=1)return -7;
+    if(deploy_wake.running(system))return 1;
+    /* Weston defers requests to power on a panel until it has exited AOD. */
+    if(deploy_wake.exit_aod(0))return -7;
+    deploy_wake.enable(system);
+    deploy_wake.sleep(system,0);
+    deploy_wake.preview(system,1);
+    deploy_wake.screen(system,1);
+    return deploy_wake.running(system)?1:-7;
+}
+
 static void *panel,*root_object;
 static void *interval_text,*status_text,*switch_track,*switch_knob;
 static AcRect switch_knob_off,switch_knob_on;
@@ -1610,6 +1648,8 @@ void ml_ui_tick(void *context,int32_t *changed) {
             if(aod){ew.group_visible(aod,command==11?0:1);
                     atomic_store(&ml_status.command_result,1);}
             else atomic_store(&ml_status.command_result,-7);
+        } else if(command==ML_RESUME_AFTER_DEPLOY) {
+            atomic_store(&ml_status.command_result,resume_after_deploy());
         }
         if(changed)*changed=1;
     }

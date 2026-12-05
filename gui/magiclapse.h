@@ -69,5 +69,6 @@ void ml_ui_tick(void *ew_context,int32_t *changed);
 /* 间隔阶梯（秒），与 daemon 共享语义 */
 extern const int ml_intervals[];
 enum {ML_START_MANUAL=1,ML_STOP,ML_START_SHUTTER};
+enum {ML_RESUME_AFTER_DEPLOY=14};
 extern const int ml_interval_count;
 #endif
