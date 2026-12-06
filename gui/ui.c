@@ -1197,7 +1197,7 @@ static void make_button(AcRect rect,const char *label,void (*slot)(void *,void *
 /* Exact rear GUI build, checked by attach_extension. The right column of the
    native color picker is a SmartList whose stock enum does not contain D-Log. */
 enum {
-    VIDEO_COLOR_CARD_MODEL=0xc370, VIDEO_COLOR_CARD_CMD=3642, COLOR_HLG_VALUE=3,
+    VIDEO_COLOR_CARD_MODEL=0xc370, VIDEO_COLOR_CARD_CMD=3642, COLOR_DLOG_M_VALUE=5,
     COLOR_MODEL=0x6d8, COLOR_RIGHT_LIST=0xe38, COLOR_APPLY_SLOT=0x3d98,
     COLOR_PENDING_INDEX=0x4cd4, SMART_MODEL=0xa8, SMART_CORE_LIST=0xc0,
     SMART_ROW=0x1a8, SMART_LOAD_SLOT=0x1c8, SMART_LOADING_INDEX=0x1ec,
@@ -1285,7 +1285,7 @@ static int stock_color_index(void) {
 }
 
 static int dlog_is_selected(int index) {
-    return index>=0 && color_ew.value(dlog_list.model,index)==COLOR_HLG_VALUE
+    return index>=0 && color_ew.value(dlog_list.model,index)==COLOR_DLOG_M_VALUE
         && atomic_load(&ml_status.dlog_active);
 }
 
@@ -1297,7 +1297,7 @@ static void *find_dlog_color_card(void *panel) {
     void *model=(char *)metadata+VIDEO_COLOR_CARD_MODEL;
     if(!ew.cast(model,color_ew.enum_class) || int_at(model,FORMAT_CMD)!=VIDEO_COLOR_CARD_CMD)return NULL;
     int index=color_ew.index(model);
-    if(index<0 || index>=color_ew.count(model) || color_ew.value(model,index)!=COLOR_HLG_VALUE)return NULL;
+    if(index<0 || index>=color_ew.count(model) || color_ew.value(model,index)!=COLOR_DLOG_M_VALUE)return NULL;
     int count=int_at(panel,PARAM_NATIVE_COUNT);
     for(int i=0;i<count && i<16;i++) {
         void *button=pointer_at(panel,PARAM_NATIVE_BTNS+i*sizeof(void *));
@@ -1325,7 +1325,7 @@ static void update_dlog_color_card(void *panel,int32_t *changed) {
     if(button) {
         void *view=(char *)button+FORMAT_VALUE_LABEL;
         void *before=pointer_at(view,ADV_TEXT_FORMAT_STRING);
-        /* Stock refreshes can repopulate this field with HLG. Preserve the
+        /* Stock refreshes can repopulate this field with D-Log M. Preserve the
            stock 10-bit icon and leave the choice model and touch slot intact. */
         if(!dlog_color_text || before!=dlog_color_text) {
             format_ew.label(view,string("D-Log{img0}"));
@@ -1363,7 +1363,7 @@ static void dlog_scroll_to(int index) {
 
 static void dlog_stock_option_changed(void *self,void *sender) {
     color_ew.option_changed(self,sender);
-    /* The stock notification reports the HLG input and can arrive after the
+    /* The stock notification reports the D-Log M carrier and can arrive after the
        daemon has finished selecting D-Log. Keep the extended row centered. */
     if(self==dlog_list.list && dlog_list.pending<=1 && dlog_is_selected(stock_color_index()))
         dlog_scroll_to(dlog_list.stock_count);
@@ -1408,8 +1408,9 @@ static int mount_dlog_list(void *page) {
        || !color_slot_is(page,COLOR_APPLY_SLOT,page,color_ew.apply)
        || int_at(list,SMART_RANGE)!=-1)return 0;
     int count=color_ew.count(model);
-    if(count<1 || count>5 || int_at(list,SMART_PADDING)!=3
-       || int_at(list,SMART_ROW_COUNT)!=count+2)return 0;
+    int padding=int_at(list,SMART_PADDING);
+    if(count<1 || count>5 || (padding!=3 && padding!=5)
+       || int_at(list,SMART_ROW_COUNT)!=count+padding-1)return 0;
     for(int i=0;i<count;i++)if(stock_color_code(color_ew.value(model,i))<0)return 0;
     ew.lock(page);
     dlog_list.page=page;dlog_list.list=list;dlog_list.model=model;
@@ -1427,7 +1428,9 @@ static void update_dlog_option(void *root,int32_t *changed) {
         && color_ew.video(NULL) && color_ew.pro(NULL)?find(color_ew.page_class):NULL;
     if(page) {
         AcRect r=bounds_of(page);
-        if(!(int_at(page,VIEW_FLAGS)&FLAG_VISIBLE) || r.x2-r.x1!=712 || r.y2-r.y1!=400)page=NULL;
+        int width=r.x2-r.x1,height=r.y2-r.y1;
+        if(!(int_at(page,VIEW_FLAGS)&FLAG_VISIBLE) ||
+           !((width==712 && height==400) || (width==400 && height==712)))page=NULL;
     }
     if(page!=dlog_list.page || (page && pointer_at(page,COLOR_MODEL)!=dlog_list.model)) {
         detach_dlog_list();

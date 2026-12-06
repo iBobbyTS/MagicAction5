@@ -29,8 +29,8 @@ LIB_SHA = "98731a8252ee1d1e557af05e3369d33192b9c25142e97513c774f47c16bf27fa"
 RUN = "/run/magiclapse"
 CFG_DIR = "/data/magiclapse"
 DLOG_RUN = "/run/magiclapse-dlog"
-DLOG_FORMAT = bytes.fromhex("0a03000000")
-DLOG_SOURCE = (60, DLOG_FORMAT)
+DLOG_FORMAT = bytes.fromhex("1006000000")
+DLOG_SOURCE = (61, DLOG_FORMAT)
 STOCK_VIDEO_COLORS = (0, 60, 61, 63)
 PHOTO_MODE = 5
 FMT_JPEG_RAW = 2
@@ -188,7 +188,7 @@ class Camera:
         pending = os.path.join(DLOG_RUN, "pending")
         with open(ready) as f:
             pid = int(f.read().strip())
-        if pid <= 1 or os.readlink(f"/proc/{pid}/exe") != "/usr/bin/dji_camera3":
+        if pid <= 1 or os.readlink(f"/proc/{pid}/exe") != "/usr/bin/qmmf-server":
             raise RuntimeError("D-Log recorder unavailable")
         before = self.video_dlog_settings()
         try:
@@ -230,7 +230,8 @@ class Camera:
         try:
             with open(pending, "x") as f:
                 json.dump((before[0], before[1].hex()), f)
-            self.set_video_dlog_settings(*DLOG_SOURCE)
+            if before != DLOG_SOURCE:
+                self.set_video_dlog_settings(*DLOG_SOURCE)
             os.replace(pending, armed)
         except Exception:
             if os.path.isfile(pending):

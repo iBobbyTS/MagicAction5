@@ -86,7 +86,13 @@ static void test_dlog_selection(void) {
     assert(native_presses==1 && atomic_load(&ml_status.dlog_request)==1);
 
     atomic_store(&ml_status.dlog_active,1);
-    assert(dlog_is_selected(2) && !dlog_is_selected(3));
+    assert(dlog_is_selected(3) && !dlog_is_selected(2));
+    dlog_apply_row(page,NULL);
+    assert(atomic_load(&ml_status.dlog_request)==1);
+    index=3;
+    memcpy(page+COLOR_PENDING_INDEX,&index,sizeof(index));
+    dlog_apply_row(page,NULL);
+    assert(native_presses==1 && atomic_load(&ml_status.dlog_request)==63);
     index=2;
     memcpy(page+COLOR_PENDING_INDEX,&index,sizeof(index));
     dlog_apply_row(page,NULL);

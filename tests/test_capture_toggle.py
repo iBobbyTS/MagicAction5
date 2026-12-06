@@ -18,8 +18,8 @@ class EndOfInput(BaseException):
 class DlogColorTest(unittest.TestCase):
     def test_explicit_dlog_and_stock_selections(self):
         for current, saved, selection, expected, armed in (
-            ((61, ml.DLOG_FORMAT), None, "on", ml.DLOG_SOURCE, [61, "0a03000000"]),
-            ((61, ml.DLOG_FORMAT), [63, "0a06000000"], "on", ml.DLOG_SOURCE, [61, "0a03000000"]),
+            ((61, ml.DLOG_FORMAT), None, "on", ml.DLOG_SOURCE, [61, "1006000000"]),
+            ((60, ml.DLOG_FORMAT), [63, "0a06000000"], "on", ml.DLOG_SOURCE, [60, "1006000000"]),
             (ml.DLOG_SOURCE, [61, "0a06000000"], "on", ml.DLOG_SOURCE, [61, "0a06000000"]),
             (ml.DLOG_SOURCE, [61, "0a06000000"], "60", (60, bytes.fromhex("0a06000000")), None),
             (ml.DLOG_SOURCE, [60, "0a06000000"], "61", (61, bytes.fromhex("0a06000000")), None),
@@ -41,7 +41,7 @@ class DlogColorTest(unittest.TestCase):
                 camera.video_dlog_settings = Mock(return_value=current)
                 camera.set_video_dlog_settings = Mock()
                 with (patch.object(ml, "DLOG_RUN", root),
-                      patch.object(ml.os, "readlink", return_value="/usr/bin/dji_camera3"),
+                      patch.object(ml.os, "readlink", return_value="/usr/bin/qmmf-server"),
                       patch.object(ml, "open", side_effect=read_file, create=True)):
                     camera.select_dlog_color(selection)
                 if expected == current:

@@ -26,6 +26,17 @@ install_rear_gui() {
         mv '$staged' '$live'"
 }
 
+install_payload() {
+    local source="$1" live="$2" staged checksum
+    staged="$live.staged.$$"
+    checksum=$(shasum -a 256 "$source" | cut -d' ' -f1)
+    if adb -s "$SER" shell "sha256sum '$live' 2>/dev/null | grep -q '^$checksum '"; then
+        return 0
+    fi
+    adb -s "$SER" push "$source" "$staged"
+    adb -s "$SER" shell "sha256sum '$staged' | grep -q '^$checksum ' && mv '$staged' '$live'"
+}
+
 reload_rear_gui() {
     local before boot brightness old_pid pid rear retire status reply attempt
     local resume_charger=0 sent=0 previous_retire=''
@@ -94,12 +105,14 @@ fi
 
 echo "== 2/4 push files"
 install_rear_gui
-adb -s "$SER" push ../daemon/magiclapse.py        /data/magiclapse/magiclapse.py
-adb -s "$SER" push ../daemon/libmagiclapse_dlog.so /data/magiclapse/libmagiclapse_dlog.so
-adb -s "$SER" push dlog-runtime.sh                /data/magiclapse/dlog-runtime.sh
-adb -s "$SER" push ../daemon/magiclapse.service   /etc/systemd/system/magiclapse.service
+install_payload ../daemon/magiclapse.py /data/magiclapse/magiclapse.py
+install_payload ../daemon/libmagiclapse_dlog.so /data/magiclapse/libmagiclapse_dlog.so
+install_payload dlog-runtime.sh /data/magiclapse/dlog-runtime.sh
+install_payload ../daemon/magiclapse.service /etc/systemd/system/magiclapse.service
 echo "== 3/4 restart daemon"
-adb -s "$SER" shell "systemctl daemon-reload && systemctl enable magiclapse.service >/dev/null 2>&1 || true; systemctl restart magiclapse.service"
+adb -s "$SER" shell 'systemctl daemon-reload &&
+    (systemctl is-enabled --quiet magiclapse.service || systemctl enable magiclapse.service) &&
+    systemctl restart magiclapse.service'
 echo "== 4/4 start D-Log runtime and reload GUI"
 adb -s "$SER" shell 'sh /data/magiclapse/dlog-runtime.sh'
 reload_rear_gui
