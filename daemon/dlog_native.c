@@ -406,6 +406,18 @@ static float dlog_encode(float linear)
            .584555f + .256663f * log10f(.0108f + .9892f * linear);
 }
 
+/* Match the measured Pocket 4P mid/high neutral response with a smooth
+   correction that reaches eight video-range codes and leaves both ends intact. */
+static float dlog_calibrated_encode(float linear)
+{
+    float code = dlog_encode(linear);
+    float position = (876.f * code + 64.f - 460.f) / 340.f;
+    if (position <= 0.f || position >= 1.f)
+        return code;
+    float weight = 4.f * position * (1.f - position);
+    return code - (8.f / 876.f) * weight * weight;
+}
+
 /* Match the neutral saturation plateau in the Pocket 4P D-Log reference. */
 static const float dlog_linear_clip = 10.2f;
 
@@ -460,6 +472,14 @@ static float dlog_restore(float linear)
     return assist_input(sdr_encode(linear, .50f, dlog_linear_clip));
 }
 
+static float dlog_calibrated_restore(float linear)
+{
+    float code = dlog_calibrated_encode(linear);
+    if (code != dlog_encode(linear))
+        linear = (powf(10.f, (code - .584555f) / .256663f) - .0108f) / .9892f;
+    return dlog_restore(linear);
+}
+
 static float clog2_restore(float linear)
 {
     return assist_input(sdr_encode(.90f * linear, .40f, .90f * clog2_linear_clip));
@@ -488,9 +508,9 @@ static void __attribute__((constructor)) init_dlog(void)
     ssize_t size = readlink("/proc/self/exe", executable, sizeof(executable));
     if (size != sizeof(qmmf) - 1 || memcmp(executable, qmmf, sizeof(qmmf) - 1))
         return;
-    make_gamma(&tuning[ML_COLOR_DLOG - 1].log, dlog_linear_clip, dlog_encode);
+    make_gamma(&tuning[ML_COLOR_DLOG - 1].log, dlog_linear_clip, dlog_calibrated_encode);
     make_gamma(&tuning[ML_COLOR_CLOG2 - 1].log, clog2_linear_clip, clog2_encode);
-    make_gamma(&tuning[ML_COLOR_DLOG - 1].sdr, dlog_linear_clip, dlog_restore);
+    make_gamma(&tuning[ML_COLOR_DLOG - 1].sdr, dlog_linear_clip, dlog_calibrated_restore);
     make_gamma(&tuning[ML_COLOR_CLOG2 - 1].sdr, clog2_linear_clip, clog2_restore);
 #if ML_EXPERIMENTAL_LOG_HIGHLIGHTS
     make_gamma(&highlight_gamma[ML_COLOR_DLOG - 1].log, 16.2f, dlog_encode);
