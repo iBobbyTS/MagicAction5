@@ -65,6 +65,11 @@ extern _Atomic int ml_ui_debug_ready;
 int ml_ui_prepare(int front_display);
 void ml_request_enable(int enabled);
 void ml_request_video_color(int selection);
+void ml_wake_command_worker(void);
+void ml_prepare_log_preview(int front);
+void ml_sync_log_preview(int carrier);
+void ml_refresh_log_preview(void);
+int ml_log_preview_mode(void);
 void ml_ui_tick(void *ew_context,int32_t *changed);
 
 /* 间隔阶梯（秒），与 daemon 共享语义 */

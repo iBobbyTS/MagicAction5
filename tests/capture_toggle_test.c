@@ -13,6 +13,8 @@ const int ml_intervals[]={5,10,20};
 const int ml_interval_count=3;
 void ml_request_enable(int enabled) {atomic_store(&ml_status.enable_request,enabled);}
 void ml_request_video_color(int selection) {atomic_store(&ml_status.dlog_request,selection);}
+void ml_sync_log_preview(int carrier) {(void)carrier;}
+int ml_log_preview_mode(void) {return 0;}
 
 static int native_presses;
 static char label[32];

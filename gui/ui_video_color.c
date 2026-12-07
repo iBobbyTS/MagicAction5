@@ -120,15 +120,22 @@ static int dlog_is_selected(int index) {
     return ML_COLOR_STOCK;
 }
 
-static void *find_dlog_color_card(void *panel,int profile) {
-    if(!panel || !(int_at(panel,VIEW_FLAGS)&FLAG_VISIBLE) || !parameter_ew.ready || !color_ew.ready
-       || !profile || !color_ew.video(NULL) || !color_ew.pro(NULL))return NULL;
+static void *dlog_carrier_model(void) {
+    if(!parameter_ew.ready || !color_ew.ready)return NULL;
     void *metadata=parameter_ew.auto_object(parameter_ew.metadata_auto,parameter_ew.metadata_class);
     if(!metadata)return NULL;
     void *model=(char *)metadata+VIDEO_COLOR_CARD_MODEL;
     if(!ew.cast(model,color_ew.enum_class) || int_at(model,OPTION_COMMAND)!=VIDEO_COLOR_CARD_CMD)return NULL;
     int index=color_ew.index(model);
     if(index<0 || index>=color_ew.count(model) || color_ew.value(model,index)!=COLOR_DLOG_M_VALUE)return NULL;
+    return model;
+}
+
+static void *find_dlog_color_card(void *panel,int profile) {
+    if(!panel || !(int_at(panel,VIEW_FLAGS)&FLAG_VISIBLE) || !color_ew.ready
+       || !profile || !color_ew.video(NULL) || !color_ew.pro(NULL))return NULL;
+    void *model=dlog_carrier_model();
+    if(!model)return NULL;
     int count=int_at(panel,PARAM_NATIVE_COUNT);
     for(int i=0;i<count && i<16;i++) {
         void *button=pointer_at(panel,PARAM_NATIVE_BTNS+i*sizeof(void *));
@@ -293,6 +300,8 @@ static int mount_dlog_list(void *page,int custom_count) {
 void update_dlog_option(void *root,int32_t *changed) {
     int eligible=root && color_ew.ready && color_ew.video(NULL) && color_ew.pro(NULL);
     atomic_store(&ml_status.dlog_eligible,eligible);
+    if(eligible || ml_log_preview_mode())
+        ml_sync_log_preview(eligible && dlog_carrier_model()!=NULL);
     void *page=eligible && atomic_load(&ml_status.dlog_ready)?find(color_ew.page_class):NULL;
     if(page) {
         AcRect r=bounds_of(page);

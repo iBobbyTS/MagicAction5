@@ -106,7 +106,7 @@ static int read_small(const char *path,char *buf,int cap) {
     return (int)n;
 }
 
-static void wake_command_worker(void) {
+void ml_wake_command_worker(void) {
     if(command_wake_fd>=0) {
         const uint64_t one=1;
         (void)write(command_wake_fd,&one,sizeof(one)); /* 非阻塞；已有唤醒时不必排第二次 */
@@ -115,12 +115,12 @@ static void wake_command_worker(void) {
 
 void ml_request_enable(int enabled) {
     atomic_store(&ml_status.enable_request,enabled);
-    wake_command_worker();
+    ml_wake_command_worker();
 }
 
 void ml_request_video_color(int selection) {
     atomic_store(&ml_status.dlog_request,selection);
-    wake_command_worker();
+    ml_wake_command_worker();
 }
 
 /* Enable and video color use a completion ACK to refresh their live state. */
@@ -167,7 +167,7 @@ static void *report_worker(void *unused) {
             "\"native_items\":%d,\"w\":%d,\"h\":%d,\"control\":%d,\"touch_hits\":%d,\"cmd_result\":%d,"
             "\"error\":%d,\"running\":%d,\"frames\":%d,\"interval\":%d,\"interval_idx\":%d,"
             "\"param\":%d,\"pclicks\":%d,\"shutter\":%d,\"enabled\":%d,\"nextus\":%ld,\"photo\":%d,"
-            "\"dlog_ready\":%d,\"dlog_active\":%d,\"dlog_menu\":%d,\"clog2_ready\":%d}\n",
+            "\"dlog_ready\":%d,\"dlog_active\":%d,\"dlog_menu\":%d,\"clog2_ready\":%d,\"log_preview\":%d}\n",
             (long)getpid(),atomic_load(&attached),atomic_load(&ml_status.callback_ticks),
             atomic_load(&ml_status.ew_update_cycle),atomic_load(&ml_status.callback_tid),
             atomic_load(&ml_status.root_ready),atomic_load(&ml_status.panel_visible),
@@ -183,7 +183,7 @@ static void *report_worker(void *unused) {
             atomic_load(&ml_status.shutter_hooked),atomic_load(&ml_status.enable_cfg),
             atomic_load(&ml_status.shoot_next_us),atomic_load(&ml_status.photo_mode),
             atomic_load(&ml_status.dlog_ready),atomic_load(&ml_status.dlog_active),atomic_load(&ml_status.dlog_menu),
-            atomic_load(&ml_status.clog2_ready));
+            atomic_load(&ml_status.clog2_ready), ml_log_preview_mode());
         if(n>0 && (size_t)n<sizeof(buffer) && (n!=last_len || memcmp(buffer,last_status,(size_t)n))) {
             if(write_file_atomic(target,buffer,n)==0){memcpy(last_status,buffer,(size_t)n);last_len=n;}
         }
@@ -248,6 +248,7 @@ static void *report_worker(void *unused) {
         atomic_store(&ml_status.dlog_ready,ready);
         atomic_store(&ml_status.clog2_ready,ready && access(ML_CLOG2_READY,R_OK)==0);
         atomic_store(&ml_status.dlog_active,active);
+        ml_refresh_log_preview();
         /* Leave failed nonblocking sends pending for the next worker cycle. */
         int ival=atomic_load(&ml_status.interval_request);
         if(ival>0 && (!front_display || atomic_load(&ml_status.param_config_ready))) {
@@ -379,6 +380,7 @@ static void attach_extension(void) {
        worker 都会向 daemon 发一条 "enable 0"，静默关掉持久化配置 */
     atomic_store(&ml_status.enable_request,-1);
     if(ml_ui_prepare(front_display)) {atomic_store(&ml_status.error,2);menu_mode=0;return;}
+    ml_prepare_log_preview(front_display);
     command_wake_fd=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
     pthread_t worker;
     if(pthread_create(&worker,NULL,report_worker,NULL)) {

@@ -7,11 +7,20 @@
 
 #define ML_LOG_RUNTIME "/run/magiclapse-dlog/"
 #define ML_CLOG2_READY ML_LOG_RUNTIME "clog2-ready"
+#define ML_PREVIEW_READY ML_LOG_RUNTIME "preview-ready"
+#define ML_PREVIEW_REAR ML_LOG_RUNTIME "preview-rear"
+#define ML_PREVIEW_FRONT ML_LOG_RUNTIME "preview-front"
 
 enum {
     ML_COLOR_STOCK,
     ML_COLOR_DLOG,
     ML_COLOR_CLOG2,
+};
+
+enum {
+    ML_PREVIEW_STOCK,
+    ML_PREVIEW_FLAT,
+    ML_PREVIEW_SDR,
 };
 
 /* video_color.py replaces this file atomically. The legacy two-element array

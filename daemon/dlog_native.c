@@ -1,16 +1,19 @@
-/* The AC204 CamX build is hash-checked by dlog-runtime.sh. Only the main
- * ordinary D-Log M recording pass receives new ISP parameters. */
+/* The AC204 CamX build is hash-checked by dlog-runtime.sh. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <link.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -25,18 +28,30 @@ typedef void *(*copy_fn)(void *, const void *, size_t);
 
 static const char camx_path[] = "/usr/lib/hw/camera.qcom.so";
 static const char recording_pass[] = "DjiCommonOfflineEISVideo_IPE1_cam0_MainPass_Default_Ins0";
+static const char *const preview_pass[] = {
+    "DjiLowpowerPreview_IPE0_cam0_MainPass_Default_Ins0",
+    "DjiCommonRealtimeEISPreview_IPE0_cam0_MainPass_Default_Ins0",
+};
 
 static gamma_execute_fn original_gamma_execute;
 static gamma_setting_fn original_gamma_setting;
 static cc_commands_fn original_cc_commands;
 static copy_fn original_copy;
 static uintptr_t cached_gamma_return;
-static _Thread_local int gamma_color;
+static _Atomic int preview_color;
+static _Atomic int preview_applied[ARRAY_LEN(preview_pass)];
+static _Atomic int preview_cc_applied[ARRAY_LEN(preview_pass)];
 static _Atomic bool gamma_seen, cc_seen;
-static struct {
+struct gamma_table {
     float curve[3][257];
     uint32_t packed[3][256];
-    _Atomic bool gamma_applied, cc_applied;
+    _Atomic bool applied;
+};
+static _Thread_local struct gamma_table *gamma_override;
+static _Thread_local bool gamma_programmed;
+static struct {
+    struct gamma_table log, sdr;
+    _Atomic bool cc_applied;
     const float correction[3][3];
 } tuning[] = {
     [ML_COLOR_DLOG - 1] = {.correction = {
@@ -70,6 +85,22 @@ static bool is_recording_pass(const void *object, size_t label_offset, const voi
     return mode && !memcmp(mode, dlogm_uhd, sizeof(dlogm_uhd));
 }
 
+static int viewfinder_pass(const void *object, size_t label_offset, const void *input)
+{
+    const char *label = pointer_at(object, label_offset);
+    if (!input || !label)
+        return -1;
+    const uint32_t *mode = pointer_at(input, 0x1f58);
+    static const uint32_t selectors[][15] = {
+        {7, 0, 0, 1, 19, 2, 0, 3, 12, 4, 0, 5, 0, 6, 0},
+        {7, 0, 0, 1, 12, 2, 0, 3, 12, 4, 0, 5, 0, 6, 0},
+    };
+    for (size_t i = 0; mode && i < ARRAY_LEN(preview_pass); ++i)
+        if (!strcmp(label, preview_pass[i]) && !memcmp(mode, selectors[i], sizeof(selectors[i])))
+            return (int)i;
+    return -1;
+}
+
 static void log_once(_Atomic bool *seen, const char *message)
 {
     if (!atomic_exchange(seen, true))
@@ -78,38 +109,68 @@ static void log_once(_Atomic bool *seen, const char *message)
 
 static int gamma_execute(void *object, void *input)
 {
-    int previous = gamma_color;
-    gamma_color = ML_COLOR_STOCK;
+    struct gamma_table *previous = gamma_override;
+    bool previous_programmed = gamma_programmed;
+    gamma_override = NULL;
+    gamma_programmed = false;
+    int view = -1, mode = 0;
+    void *previous_chromatix = NULL;
     if (is_recording_pass(object, 0xc0, input)) {
         log_once(&gamma_seen, "stock main recording Gamma151 reached");
-        gamma_color = ml_active_video_color();
+        int color = ml_active_video_color();
+        if (color)
+            gamma_override = &tuning[color - 1].log;
+    } else if ((view = viewfinder_pass(object, 0xc0, input)) >= 0) {
+        mode = atomic_load_explicit(&preview_color, memory_order_relaxed);
+        if (mode > 0) {
+            int color = (mode + 1) / 2;
+            gamma_override = mode % 2 ? &tuning[color - 1].log : &tuning[color - 1].sdr;
+        }
+        if (mode != atomic_load(&preview_applied[view]) && pointer_at(object, 0xe48)) {
+            /* CheckDependenceChange compares these two Chromatix pointers.
+               Invalidate the cached choice once so the vendor rebuilds its DMI
+               buffer at the usual request boundary, including on return to stock. */
+            previous_chromatix = pointer_at(object, 0x198);
+            if (previous_chromatix)
+                memset((char *)object + 0x198, 0, sizeof(previous_chromatix));
+        }
     }
     int result = original_gamma_execute(object, input);
-    gamma_color = previous;
+    if (view >= 0) {
+        if (previous_chromatix && !pointer_at(object, 0x198))
+            memcpy((char *)object + 0x198, &previous_chromatix, sizeof(previous_chromatix));
+        if (!result && gamma_programmed && atomic_exchange(&preview_applied[view], mode) != mode)
+            fprintf(stderr, "magiclapse-dlog: viewfinder %d gamma mode %d\n", view, mode);
+    }
+    gamma_override = previous;
+    gamma_programmed = previous_programmed;
     return result;
 }
 
 static bool gamma_setting(const void *input, const float *region, const void *enable, void *output)
 {
-    if (gamma_color && region && output) {
-        bool result = original_gamma_setting(input, tuning[gamma_color - 1].curve[0], enable, output);
-        if (result)
-            log_once(&tuning[gamma_color - 1].gamma_applied, gamma_color == ML_COLOR_CLOG2 ?
-                     "C-Log2 Gamma151 programmed" : "calibrated Gamma151 programmed");
-        return result;
+    if (gamma_override && region && output)
+        region = gamma_override->curve[0];
+    bool result = original_gamma_setting(input, region, enable, output);
+    if (result) {
+        gamma_programmed = true;
+        if (gamma_override)
+            log_once(&gamma_override->applied, "custom Gamma151 programmed");
     }
-    return original_gamma_setting(input, region, enable, output);
+    return result;
 }
 
 /* The main pass can load an already packed stock curve from its cache. Keep
  * the stock allocation and commit, substituting the source at this call only. */
 static void *gamma_cache_copy(void *destination, const void *source, size_t size)
 {
-    if (gamma_color && size == sizeof(tuning[0].packed) &&
+    if (size == sizeof(tuning[0].log.packed) &&
         (uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)) == cached_gamma_return) {
-        source = tuning[gamma_color - 1].packed;
-        log_once(&tuning[gamma_color - 1].gamma_applied, gamma_color == ML_COLOR_CLOG2 ?
-                 "C-Log2 Gamma151 cache substituted" : "calibrated Gamma151 cache substituted");
+        gamma_programmed = true;
+        if (gamma_override) {
+            source = gamma_override->packed;
+            log_once(&gamma_override->applied, "custom Gamma151 cache substituted");
+        }
     }
     return original_copy(destination, source, size);
 }
@@ -148,10 +209,20 @@ static bool correct_cc_bank(uint32_t *bank, unsigned int q, const float correcti
 
 static int cc_commands(void *object, void *input, void *offsets)
 {
-    if (!is_recording_pass(object, 0x8, input))
-        return original_cc_commands(object, input, offsets);
-    log_once(&cc_seen, "stock main recording IPECC141 reached");
-    int color = ml_active_video_color();
+    bool recording = is_recording_pass(object, 0x8, input);
+    int color = ML_COLOR_STOCK;
+    int view = -1;
+    if (recording) {
+        log_once(&cc_seen, "stock main recording IPECC141 reached");
+        color = ml_active_video_color();
+    } else {
+        int mode = atomic_load_explicit(&preview_color, memory_order_relaxed);
+        if (mode % 2) {
+            view = viewfinder_pass(object, 0x8, input);
+            if (view >= 0)
+                color = (mode + 1) / 2;
+        }
+    }
     if (!color)
         return original_cc_commands(object, input, offsets);
     const uint32_t *stock = pointer_at(object, 0x30);
@@ -174,10 +245,64 @@ static int cc_commands(void *object, void *input, void *offsets)
     memcpy(shadow, object, sizeof(shadow));
     shadow[6] = (uintptr_t)registers;
     int result = original_cc_commands(shadow, input, offsets);
-    if (!result)
+    if (!result && recording)
         log_once(&tuning[color - 1].cc_applied, color == ML_COLOR_CLOG2 ?
                  "C-Log2 IPECC141 programmed" : "calibrated IPECC141 programmed");
+    if (!result && view >= 0 && atomic_load(&preview_cc_applied[view]) != color) {
+        atomic_store(&preview_cc_applied[view], color);
+        fprintf(stderr, "magiclapse-dlog: viewfinder %d color matrix profile %d\n", view, color);
+    }
     return result;
+}
+
+static int read_preview_request(const char *path)
+{
+    char text[32];
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return ML_PREVIEW_STOCK;
+    ssize_t len = read(fd, text, sizeof(text) - 1);
+    close(fd);
+    if (len <= 0)
+        return ML_PREVIEW_STOCK;
+    text[len] = '\0';
+    int pid, mode;
+    if (sscanf(text, "%d %d", &pid, &mode) != 2 || pid <= 1 ||
+        (mode != ML_PREVIEW_FLAT && mode != ML_PREVIEW_SDR) || kill(pid, 0))
+        return ML_PREVIEW_STOCK;
+    return mode;
+}
+
+static void watch_preview_state(void)
+{
+    int fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    if (fd < 0)
+        return;
+    if (inotify_add_watch(fd, ML_LOG_RUNTIME, IN_MOVED_TO | IN_CLOSE_WRITE | IN_DELETE) < 0)
+        goto done;
+    int ready = open(ML_PREVIEW_READY, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (ready < 0)
+        goto done;
+    close(ready);
+    struct pollfd changes = {fd, POLLIN, 0};
+    for (;;) {
+        int rear = read_preview_request(ML_PREVIEW_REAR);
+        int front = read_preview_request(ML_PREVIEW_FRONT);
+        int color = rear && front ? ml_active_video_color() : ML_COLOR_STOCK;
+        atomic_store(&preview_color, color ? (color - 1) * 2 + rear : 0);
+        int event = poll(&changes, 1, 1000);
+        if (event < 0 && errno != EINTR)
+            break;
+        if (event > 0) {
+            char events[1024];
+            if (read(fd, events, sizeof(events)) < 0 && errno != EAGAIN && errno != EINTR)
+                break;
+        }
+    }
+    atomic_store(&preview_color, 0);
+    unlink(ML_PREVIEW_READY);
+done:
+    close(fd);
 }
 
 static int find_camx(struct dl_phdr_info *info, size_t size, void *data)
@@ -250,6 +375,7 @@ static void *wait_for_camx(void *unused)
             unlink(ML_LOG_RUNTIME "ready");
         close(fd);
     }
+    watch_preview_state();
     return NULL;
 }
 
@@ -266,20 +392,61 @@ static float clog2_encode(float linear)
     return .092864125f + .24136077f * log10f(1.f + 87.099375f * linear);
 }
 
-static void make_gamma(int color, float gain, float (*encode)(float))
+/* Direct SDR view from the same scene exposure. The Canon equation uses 90%
+   reflectance for its reference white, while D-Log uses unit scene exposure.
+   The shoulder keeps preview highlights within the SDR output. */
+static float sdr_encode(float linear, float shoulder)
 {
-    size_t profile = (size_t)(color - 1);
-    for (size_t i = 0; i < ARRAY_LEN(tuning[profile].curve[0]); ++i) {
+    float value = linear <= shoulder ? linear :
+        shoulder + (1.f - shoulder) * (1.f - expf((shoulder - linear) / (1.f - shoulder)));
+    return value < .018f ? 4.5f * value : 1.099f * powf(value, .45f) - .099f;
+}
+
+/* Approximate the original neutral SDR output through the native D-Log M
+ * display assist. Fit the inverse on the measured video-plane and panel LUTs
+ * for both AC204 outputs. Fold it into the ISP Gamma table at start-up. */
+static float assist_input(float sdr)
+{
+    static const float code[33] = {
+        0.f, .078956f, .100984f, .147137f, .176256f, .209341f, .237814f,
+        .266303f, .292042f, .318739f, .343275f, .368329f, .393743f,
+        .418878f, .444644f, .472397f, .499649f, .526018f, .552296f,
+        .577699f, .602946f, .628553f, .655752f, .682280f, .708952f,
+        .733528f, .759827f, .786224f, .811741f, .843401f, .870845f,
+        .912295f, .973736f,
+    };
+    float position = sdr * (ARRAY_LEN(code) - 1);
+    unsigned int index = (unsigned int)position;
+    if (index >= ARRAY_LEN(code) - 1)
+        return code[ARRAY_LEN(code) - 1];
+    return code[index] + (code[index + 1] - code[index]) * (position - (float)index);
+}
+
+static float dlog_restore(float linear)
+{
+    return assist_input(sdr_encode(linear, .75f));
+}
+
+static float clog2_restore(float linear)
+{
+    /* Earlier shoulder for the lower clipped highlight level in the
+       measured Action 5 C-Log2 material. Keep the same 18% gray target. */
+    return assist_input(sdr_encode(.90f * linear, .55f));
+}
+
+static void make_gamma(struct gamma_table *table, float gain, float (*encode)(float))
+{
+    for (size_t i = 0; i < ARRAY_LEN(table->curve[0]); ++i) {
         float knot = roundf(1023.f * encode(gain * (float)i / 256.f));
         for (size_t channel = 0; channel < 3; ++channel)
-            tuning[profile].curve[channel][i] = knot;
+            table->curve[channel][i] = knot;
     }
-    for (size_t i = 0; i < ARRAY_LEN(tuning[profile].packed[0]); ++i) {
-        uint32_t knot = (uint32_t)tuning[profile].curve[0][i];
-        uint32_t delta = (uint32_t)tuning[profile].curve[0][i + 1] - knot;
+    for (size_t i = 0; i < ARRAY_LEN(table->packed[0]); ++i) {
+        uint32_t knot = (uint32_t)table->curve[0][i];
+        uint32_t delta = (uint32_t)table->curve[0][i + 1] - knot;
         uint32_t word = knot | (delta << 10);
         for (size_t channel = 0; channel < 3; ++channel)
-            tuning[profile].packed[channel][i] = word;
+            table->packed[channel][i] = word;
     }
 }
 
@@ -290,8 +457,10 @@ static void __attribute__((constructor)) init_dlog(void)
     ssize_t size = readlink("/proc/self/exe", executable, sizeof(executable));
     if (size != sizeof(qmmf) - 1 || memcmp(executable, qmmf, sizeof(qmmf) - 1))
         return;
-    make_gamma(ML_COLOR_DLOG, 1.6271431872f, dlog_encode);
-    make_gamma(ML_COLOR_CLOG2, 1.8079368747f, clog2_encode);
+    make_gamma(&tuning[ML_COLOR_DLOG - 1].log, 1.6271431872f, dlog_encode);
+    make_gamma(&tuning[ML_COLOR_CLOG2 - 1].log, 1.8079368747f, clog2_encode);
+    make_gamma(&tuning[ML_COLOR_DLOG - 1].sdr, 1.6271431872f, dlog_restore);
+    make_gamma(&tuning[ML_COLOR_CLOG2 - 1].sdr, 1.8079368747f, clog2_restore);
     pthread_t thread;
     if (!pthread_create(&thread, NULL, wait_for_camx, NULL))
         pthread_detach(thread);
