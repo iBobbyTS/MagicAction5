@@ -1,13 +1,20 @@
 #!/bin/bash
-# 回滚到原厂 GUI（一条命令级，见 docs/ACTION5_TRACK.md §10）
-# 效果: disp0 插件配置恢复原厂 + 停用 magiclapse daemon + 重启 gui
+# 恢复前后屏原厂插件，停用间隔拍摄、仅 RAW 和 D-Log。
 set -e
+cd "$(dirname "$0")"
 SER="${1:-123456789ABCDEF}"
 adb -s "$SER" get-state >/dev/null
-adb -s "$SER" shell 'if [ -f /data/magiclapse/dlog-runtime.sh ]; then sh /data/magiclapse/dlog-runtime.sh rollback; fi'
-adb -s "$SER" shell "\
-  if [ -f /etc/systemd/system/magiclapse-preview.service ]; then systemctl disable --now magiclapse-preview.service || exit; fi; \
-  cp /data/local/tmp/disp0_plugins_config.json.bak /etc/disp0_plugins_config.json && \
-  systemctl restart gui.service && \
-  systemctl disable --now magiclapse.service"
-echo "done — rear GUI back to factory image loader"
+[ "$(adb -s "$SER" shell getprop ro.product.name | tr -d '\r')" = qcs8550_ac204 ]
+adb -s "$SER" shell -T '/usr/bin/python3 -I -B - check' < gui-config.py
+adb -s "$SER" shell -T 'timeout 4 /usr/bin/python3 -I -B - --check-idle' < ../daemon/camera_control.py
+adb -s "$SER" shell 'set -e;
+    rm -f /data/magiclapse/dlog.enabled /data/magiclapse/preview-compaction.enabled;
+    systemctl stop magiclapse-dlog-boot.service magiclapse-dlog-restore.timer 2>/dev/null || :;
+    if [ -f /data/magiclapse/dlog-runtime.sh ]; then sh /data/magiclapse/dlog-runtime.sh rollback; fi;
+    if [ -f /etc/systemd/system/magiclapse-preview.service ]; then systemctl disable --now magiclapse-preview.service; fi'
+adb -s "$SER" shell -T '/usr/bin/python3 -I -B - rollback' < gui-config.py
+adb -s "$SER" shell 'set -e;
+    timeout 12 systemctl restart gui.service;
+    timeout 12 systemctl restart sub_gui.service;
+    if [ -f /etc/systemd/system/magiclapse.service ]; then systemctl disable --now magiclapse.service; fi'
+echo 'Stock display plugins restored and MagicLapse services stopped'

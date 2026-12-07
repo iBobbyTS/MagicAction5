@@ -1,0 +1,172 @@
+"""Connection and stock camera operations on the verified AC204 Binder ABI."""
+import ctypes as C
+import hashlib
+import os
+import sys
+import time
+
+LIB = "/usr/lib/libdcam_camera_service_client.so"
+LIB_SHA = "98731a8252ee1d1e557af05e3369d33192b9c25142e97513c774f47c16bf27fa"
+
+
+class P(C.Structure):
+    _fields_ = [("user_data", C.c_void_p), ("on_disconnect", C.c_void_p)]
+
+
+class Camera:
+    def __init__(self, log=print):
+        self.log = log
+        self.lib = None
+        self.manager = None
+        self.device = None
+
+    def connect(self):
+        if self.device:
+            return True
+        if hashlib.sha256(open(LIB, "rb").read()).hexdigest() != LIB_SHA:
+            self.log("lib hash mismatch"); return False
+        lib = C.CDLL(LIB, mode=os.RTLD_NOW | os.RTLD_LOCAL)
+        for n, a in {
+            "camera_manager_create": [C.POINTER(P), C.POINTER(C.c_void_p)],
+            "camera_manager_destroy": [C.c_void_p],
+            "camera_manager_get_camera_amount": [C.c_void_p, C.POINTER(C.c_int)],
+            "camera_manager_connect_camera": [C.c_void_p, C.c_int, C.POINTER(C.c_void_p)],
+            "camera_get_mode_profile": [C.c_void_p, C.POINTER(C.c_int)],
+            "camera_set_mode_profile": [C.c_void_p, C.c_int],
+            "camera_get_picture_storage_format": [C.c_void_p, C.POINTER(C.c_int)],
+            "camera_set_picture_storage_format": [C.c_void_p, C.POINTER(C.c_int)],
+            "camera_get_picture_format": [C.c_void_p, C.POINTER(C.c_ubyte)],
+            "camera_set_picture_format": [C.c_void_p, C.POINTER(C.c_ubyte)],
+            "camera_get_capture_state": [C.c_void_p, C.POINTER(C.c_int)],
+            "camera_get_record_state": [C.c_void_p, C.POINTER(C.c_int)],
+            "camera_get_advance_mode": [C.c_void_p, C.POINTER(C.c_int)],
+            "camera_get_digital_effect": [C.c_void_p, C.POINTER(C.c_ubyte)],
+            "camera_set_digital_effect": [C.c_void_p, C.POINTER(C.c_ubyte)],
+            "camera_get_video_format": [C.c_void_p, C.c_void_p],
+            "camera_set_video_format": [C.c_void_p, C.c_void_p],
+            "camera_start_capture": [C.c_void_p],
+        }.items():
+            f = getattr(lib, n); f.argtypes = a; f.restype = C.c_int
+        p = P(); m = C.c_void_p(); d = C.c_void_p()
+        if lib.camera_manager_create(C.byref(p), C.byref(m)) != 0 or not m.value:
+            return False
+        amt = C.c_int(-1)
+        if lib.camera_manager_get_camera_amount(m, C.byref(amt)) != 0 or amt.value != 1:
+            lib.camera_manager_destroy(m); return False
+        if lib.camera_manager_connect_camera(m, 0, C.byref(d)) != 0 or not d.value:
+            lib.camera_manager_destroy(m); return False
+        self.lib, self.manager, self.device = lib, m, d
+        return True
+
+    def close(self):
+        if self.manager:
+            try: self.lib.camera_manager_destroy(self.manager)
+            except Exception: pass
+        self.manager = self.device = None
+
+    def profile(self):
+        """读当前 topmode 档位（5=普通拍照）。rc!=0 → 连接已失效，断开待重连。"""
+        v = C.c_int(-9)
+        if self.lib.camera_get_mode_profile(self.device, C.byref(v)) != 0:
+            self.close()
+            return None
+        return v.value
+
+    def set_profile(self, profile):
+        return self.lib.camera_set_mode_profile(self.device, profile)
+
+    def picture_storage_format(self):
+        value = C.c_int(-9)
+        self.lib.camera_get_picture_storage_format(self.device, C.byref(value))
+        return value.value
+
+    def set_picture_storage_format(self, storage_format):
+        value = C.c_int(storage_format)
+        return self.lib.camera_set_picture_storage_format(self.device, C.byref(value))
+
+    def picture_format(self):
+        value = (C.c_ubyte * 32)()
+        if self.lib.camera_get_picture_format(self.device, value) == 0:
+            return bytes(value)
+        return None
+
+    def set_picture_format(self, picture_format):
+        value = (C.c_ubyte * 32).from_buffer_copy(picture_format)
+        return self.lib.camera_set_picture_format(self.device, value)
+
+    def capture_state(self):
+        v = C.c_int(-9)
+        self.lib.camera_get_capture_state(self.device, C.byref(v))
+        return v.value
+
+    def idle(self):
+        if not self.connect():
+            return False
+        try:
+            for getter, expected in ((self.lib.camera_get_record_state, 3),
+                                     (self.lib.camera_get_capture_state, 0)):
+                value = C.c_int(-1)
+                if getter(self.device, C.byref(value)) != 0 or value.value != expected:
+                    return False
+            return True
+        finally:
+            self.close()
+
+    def video_settings(self):
+        """Read color and format while idle in ordinary Video Pro."""
+        if self.profile() != 1:
+            raise RuntimeError("Video settings require ordinary Video Pro")
+        lib, device = self.lib, self.device
+        for getter, expected in ((lib.camera_get_record_state, 3),
+                                 (lib.camera_get_capture_state, 0),
+                                 (lib.camera_get_advance_mode, 1)):
+            value = C.c_int(-1)
+            if getter(device, C.byref(value)) != 0 or value.value != expected:
+                raise RuntimeError("Video settings require idle Video Pro")
+        color = C.c_ubyte()
+        video_format = (C.c_ubyte * 64)()
+        if lib.camera_get_digital_effect(device, C.byref(color)) != 0 or lib.camera_get_video_format(device, video_format) != 0:
+            raise RuntimeError("无法读取录像色彩和规格")
+        return color.value, bytes(video_format[:5])
+
+    def set_video_settings(self, color, video_format):
+        _, current_format = self.video_settings()
+        if current_format != video_format:
+            value = (C.c_ubyte * 5).from_buffer_copy(video_format)
+            if self.lib.camera_set_video_format(self.device, value) != 0:
+                raise RuntimeError("录像规格设置失败")
+        deadline = time.monotonic() + 3
+        while self.video_settings()[1] != video_format:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("录像规格设置未生效")
+            time.sleep(.06)
+        if self.video_settings()[0] != color:
+            value = C.c_ubyte(color)
+            if self.lib.camera_set_digital_effect(self.device, C.byref(value)) != 0:
+                raise RuntimeError("录像色彩设置失败")
+        deadline = time.monotonic() + 3
+        while self.video_settings() != (color, video_format):
+            if time.monotonic() >= deadline:
+                raise RuntimeError("录像色彩设置未生效")
+            time.sleep(.06)
+
+    def shoot_once(self, timeout=15.0):
+        t0 = time.monotonic()
+        rc = self.lib.camera_start_capture(self.device)
+        if rc != 0:
+            return False, rc
+        busy = False
+        while time.monotonic() - t0 < timeout:
+            cs = self.capture_state()
+            if cs != 0:
+                busy = True
+            if cs == 0 and busy:
+                return True, 0
+            time.sleep(0.05)
+        return busy, -1
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] != ["--check-idle"]:
+        sys.exit("Expected --check-idle")
+    sys.exit(0 if Camera().idle() else "Camera is busy or its state is unavailable")

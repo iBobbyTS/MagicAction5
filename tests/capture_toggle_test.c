@@ -1,6 +1,8 @@
 /* Exercise the real parameter and shutter callbacks with EW rendering stubs. */
 #include "../gui/ui.c"
-#include "../gui/mailbox.h"
+#include "../gui/ui_interval.c"
+#include "../gui/ui_raw.c"
+#include "../gui/ui_video_color.c"
 #include <assert.h>
 #include <sys/wait.h>
 
@@ -586,10 +588,11 @@ static ParamCard make_format_fixture(void) {
     ew.cast=stub_cast;ew.lock=ew.unlock=stub_lock;
     ew.is_normal_photo=stub_normal_photo;
     format_ew.ready=1;
-    format_ew.auto_object=stub_meta;format_ew.variant_string=stub_variant;
+    parameter_ew.ready=1;
+    parameter_ew.auto_object=stub_meta;format_ew.variant_string=stub_variant;
     format_ew.get_int=stub_format_int;format_ew.count=stub_option_count;format_ew.value=stub_option_value;
-    format_ew.release=stub_format_release;format_ew.update=stub_format_update;
-    format_ew.pressed=stub_set_pressed;format_ew.label=stub_format_label;
+    format_ew.release=stub_format_release;parameter_ew.update=stub_format_update;
+    format_ew.pressed=stub_set_pressed;parameter_ew.label=stub_format_label;
     void *p=fixture_pannel=stub_object(&fixture_pannel,NULL);
     void *b=stock_format_button=stub_object(ew.dtbtn_class,NULL);
     void *unrelated=stub_object(ew.dtbtn_class,NULL);
@@ -608,8 +611,11 @@ static ParamCard make_format_fixture(void) {
 
 static int mock_compactor(void) {
     const char *dir=getenv("RAW_TEST_DIR");
+    static char preference[256];
     assert(dir && strlen(dir)<200);
     raw_gate_dir=dir;
+    snprintf(preference,sizeof(preference),"%s/preference",dir);
+    raw_preference_path=preference;
     int view=raw_directory();
     assert(view>=0 && !raw_compactor_online(view));
     int compactor=open(dir,O_RDONLY|O_DIRECTORY);
@@ -655,6 +661,7 @@ static void test_raw_format_cycle(void) {
     send_touch(native,0xb0,at,at,1,0);
     send_touch(native,0xb0,at,at,1,0);
     assert(raw_gate_fd>=0 && stock_format==3);
+    assert(raw_preference_saved());
     normal_photo=0;
     inspect_raw_format(p,0,NULL);
     assert(!format_button && raw_gate_fd<0 && access(path,F_OK)!=0);
@@ -662,10 +669,29 @@ static void test_raw_format_cycle(void) {
     AcSlot release;
     memcpy(&release,(char *)native.touch+0xb0,sizeof(release));
     assert(release.method==stub_format_release);
+    assert(raw_preference_saved());
     close(compactor);
     int dir=raw_directory();
     assert(dir>=0 && !raw_compactor_online(dir));
     close(dir);
+    /* After the GUI restart, hold off until the native format and watcher are
+       both ready. Restoring the lease must not require an open format card. */
+    close(raw_rear_lease);raw_rear_lease=-1;
+    normal_photo=1;
+    inspect_raw_format(p,0,NULL);
+    assert(raw_gate_fd<0 && raw_preference_saved());
+    compactor=mock_compactor();
+    stock_format=2;
+    inspect_raw_format(p,0,NULL);
+    assert(raw_gate_fd<0 && raw_preference_saved());
+    stock_format=3;
+    inspect_raw_format(p,0,NULL);
+    assert(raw_gate_fd>=0 && !format_button);
+    inspect_raw_format(p,1,NULL);
+    assert(!strcmp(pointer_at(b,0xaa0+0x4b8),"RAW"));
+    send_touch(native,0xb0,at,at,1,0);
+    assert(!raw_preference_saved() && raw_gate_fd<0 && stock_format==2);
+    close(compactor);
 }
 
 static void scan_format(void) {inspect_raw_format(fixture_pannel,1,NULL);}
@@ -730,14 +756,14 @@ static void test_shared_raw(void) {
     assert(raw_rear_lease>=0);
     exchange_display(to_front[1],to_rear[0],'a');
     scan_format();
-    assert(!strcmp(format_text(card),"RAW") && raw_gate_fd<0);
+    assert(!strcmp(format_text(card),"RAW") && raw_gate_fd<0 && raw_preference_saved());
     int guard=raw_control_lock(dir,".ui-transition");
     assert(guard>=0);
     tap_format(card);  /* A competing transition must not call the native release. */
     assert(raw_file_state(dir,"selected")==1 && !native_presses);
     close(guard);
     tap_format(card);
-    assert(raw_file_state(dir,"selected")==0 && stock_format==2 && native_presses==1);
+    assert(raw_file_state(dir,"selected")==0 && stock_format==2 && native_presses==1 && !raw_preference_saved());
     exchange_display(to_front[1],to_rear[0],'c');
     tap_format(card);tap_format(card);
     assert(raw_gate_fd>=0 && stock_format==3);
@@ -746,6 +772,7 @@ static void test_shared_raw(void) {
        stop owning the inode. RAW must not survive on a cached display. */
     scan_format();
     assert(raw_gate_fd<0 && !format_shows_raw && !strcmp(format_text(card),"JPEG+RAW"));
+    assert(!raw_preference_saved());
     exchange_display(to_front[1],to_rear[0],'p');
     close(raw_rear_lease);raw_rear_lease=-1;
     exchange_display(to_front[1],to_rear[0],'l');
@@ -831,32 +858,6 @@ static void test_front_badge(void) {
     assert(!capture_badge_layer && !atomic_load(&ml_status.root_ready));
 }
 
-static void check_mailbox(const char *path,const char *expected) {
-    char buf[24];
-    int fd=open(path,O_RDONLY);
-    assert(fd>=0);
-    ssize_t n=read(fd,buf,sizeof(buf));
-    assert(n==(ssize_t)strlen(expected) && !memcmp(buf,expected,(size_t)n));
-    assert(close(fd)==0);
-}
-
-static void test_front_mailbox(void) {
-    const char *dir=getenv("RAW_TEST_DIR");
-    assert(dir && strlen(dir)<200);
-    char scratch[256],path[280];
-    snprintf(scratch,sizeof(scratch),"%s/mailbox.XXXXXX",dir);
-    assert(mkdtemp(scratch));
-    snprintf(path,sizeof(path),"%s/cmd",scratch);
-    int fd=open(path,O_CREAT|O_EXCL|O_WRONLY,0600);
-    assert(fd>=0 && write(fd,"stop\n",5)==5 && close(fd)==0);
-    assert(!ml_publish_if_empty(path,"interval 20\n",12));
-    check_mailbox(path,"stop\n");
-    assert(unlink(path)==0);
-    assert(ml_publish_if_empty(path,"interval 20\n",12));
-    check_mailbox(path,"interval 20\n");
-    assert(unlink(path)==0 && rmdir(scratch)==0); /* No leftover staging files. */
-}
-
 int main(int argc,char **argv) {
     assert(argc==2);
     param_toggle_card.value=&label_color;
@@ -924,8 +925,6 @@ int main(int argc,char **argv) {
         test_param_first_scan(0);
     } else if(!strcmp(argv[1],"front-param")) {
         test_param_first_scan(1);
-    } else if(!strcmp(argv[1],"front-mailbox")) {
-        test_front_mailbox();
     } else {
         assert(0 && "unknown test case");
     }

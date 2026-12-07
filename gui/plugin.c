@@ -3,7 +3,6 @@
    后屏完整路径继承自 action-control，前屏不接管快门。 */
 #define _GNU_SOURCE
 #include "magiclapse.h"
-#include "mailbox.h"
 #include "sha256.h"
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -106,12 +105,6 @@ static int read_small(const char *path,char *buf,int cap) {
     return (int)n;
 }
 
-static void send_daemon(const char *cmd) {
-    char path[320];
-    snprintf(path,sizeof(path),"%s/cmd",ML_DAEMON_DIR);
-    write_file_atomic(path,cmd,(int)strlen(cmd));
-}
-
 void ml_request_enable(int enabled) {
     atomic_store(&ml_status.enable_request,enabled);
     if(enable_wake_fd>=0) {
@@ -120,25 +113,25 @@ void ml_request_enable(int enabled) {
     }
 }
 
-/* 用独立 socket 发送开关。ACK 只唤醒 worker；显示仍来自 status.json。 */
-static void send_enable(int enabled) {
+/* All live camera commands use the same FIFO datagram socket. Enable keeps its
+   quick ACK so both screens reread status immediately after a tap. */
+static int send_daemon(const char *command,int wait_for_ack) {
     int fd=socket(AF_UNIX,SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
+    if(fd<0)return 0;
+    struct sockaddr_un server={.sun_family=AF_UNIX,.sun_path=ML_DAEMON_DIR "/enable.sock"};
     int sent=0;
-    if(fd>=0) {
-        struct sockaddr_un local={.sun_family=AF_UNIX};
-        const struct sockaddr_un server={.sun_family=AF_UNIX,.sun_path=ML_DAEMON_DIR "/enable.sock"};
-        char value=enabled?'1':'0';
-        /* Linux 自动分配本地抽象地址，允许收 ACK，且不在 /run 留客户端文件。 */
-        if(!bind(fd,(struct sockaddr *)&local,sizeof(local.sun_family))
-           && !connect(fd,(const struct sockaddr *)&server,sizeof(server))
-           && send(fd,&value,1,0)==1) {
-            sent=1;
+    struct sockaddr_un local={.sun_family=AF_UNIX};
+    if((!wait_for_ack || !bind(fd,(struct sockaddr *)&local,sizeof(local.sun_family))) &&
+       !connect(fd,(const struct sockaddr *)&server,sizeof(server))) {
+        size_t len=strlen(command);
+        sent=send(fd,command,len,0)==(ssize_t)len;
+        if(sent && wait_for_ack) {
             struct pollfd reply={fd,POLLIN,0};
-            (void)poll(&reply,1,200); /* 正常立刻返回；超时只恢复常规读取，不重复发送 */
+            (void)poll(&reply,1,200);
         }
-        close(fd);
     }
-    if(!sent && !front_display)send_daemon(enabled?"enable 1\n":"enable 0\n"); /* 后屏保留旧 daemon 兼容 */
+    close(fd);
+    return sent;
 }
 
 static void *report_worker(void *unused) {
@@ -153,6 +146,9 @@ static void *report_worker(void *unused) {
        只读底层（无 magiclapse），wants 自启永不生效；GUI 起来时 overlay 已挂载，
        此处幂等 start 一次保证 daemon 常驻（已 active 则为空操作） */
     if(!front_display && system("systemctl start magiclapse.service >/dev/null 2>&1")){}
+    if(!front_display && access("/data/magiclapse/preview-compaction.enabled",F_OK)==0)
+        (void)system("systemctl --no-block start magiclapse-preview.service >/dev/null 2>&1");
+    int dlog_boot_requested=0,dlog_restore_requested=0;
     for(;;) {
         /* 1) GUI 侧状态报告（试跑/验证工具读） */
         char buffer[768];
@@ -161,7 +157,8 @@ static void *report_worker(void *unused) {
             "\"panel\":%d,\"menu\":%d,\"clicks\":%d,\"entries\":%d,\"closes\":%d,\"menu_loads\":%d,"
             "\"native_items\":%d,\"w\":%d,\"h\":%d,\"control\":%d,\"touch_hits\":%d,\"cmd_result\":%d,"
             "\"error\":%d,\"running\":%d,\"frames\":%d,\"interval\":%d,\"interval_idx\":%d,"
-            "\"param\":%d,\"pclicks\":%d,\"shutter\":%d,\"enabled\":%d,\"nextus\":%ld,\"photo\":%d}\n",
+            "\"param\":%d,\"pclicks\":%d,\"shutter\":%d,\"enabled\":%d,\"nextus\":%ld,\"photo\":%d,"
+            "\"dlog_ready\":%d,\"dlog_active\":%d,\"dlog_menu\":%d}\n",
             (long)getpid(),atomic_load(&attached),atomic_load(&ml_status.callback_ticks),
             atomic_load(&ml_status.ew_update_cycle),atomic_load(&ml_status.callback_tid),
             atomic_load(&ml_status.root_ready),atomic_load(&ml_status.panel_visible),
@@ -175,7 +172,8 @@ static void *report_worker(void *unused) {
             atomic_load(&ml_status.shoot_interval),atomic_load(&ml_status.interval_idx),
             atomic_load(&ml_status.param_visible),atomic_load(&ml_status.param_clicks),
             atomic_load(&ml_status.shutter_hooked),atomic_load(&ml_status.enable_cfg),
-            atomic_load(&ml_status.shoot_next_us),atomic_load(&ml_status.photo_mode));
+            atomic_load(&ml_status.shoot_next_us),atomic_load(&ml_status.photo_mode),
+            atomic_load(&ml_status.dlog_ready),atomic_load(&ml_status.dlog_active),atomic_load(&ml_status.dlog_menu));
         if(n>0 && (n!=last_len || memcmp(buffer,last_status,(size_t)n))) {
             if(write_file_atomic(target,buffer,n)==0){memcpy(last_status,buffer,(size_t)n);last_len=n;}
         }
@@ -224,34 +222,59 @@ static void *report_worker(void *unused) {
         }
         if(!front_display) {
             int ready=access("/run/magiclapse-dlog/ready",R_OK)==0;
-            atomic_store(&ml_status.dlog_ready,ready);
-            atomic_store(&ml_status.dlog_active,ready && access("/run/magiclapse-dlog/armed",R_OK)==0);
-            int selection=atomic_load(&ml_status.dlog_request);
-            if(selection && ready) {
-                char command[24];
-                int len=selection==1?snprintf(command,sizeof(command),"dlog on\n")
-                    :snprintf(command,sizeof(command),"dlog %d\n",selection-2);
-                if(ml_publish_if_empty(ML_DAEMON_DIR "/cmd",command,(size_t)len))
-                    atomic_compare_exchange_strong(&ml_status.dlog_request,&selection,0);
+            if(!dlog_boot_requested && !ready && atomic_load(&ml_status.root_ready) &&
+               access("/data/magiclapse/dlog.enabled",F_OK)==0 &&
+               access("/run/magiclapse-dlog-attempted",F_OK)!=0) {
+                char brightness[24];
+                if(read_small("/sys/class/backlight/panel0-backlight/brightness",brightness,sizeof(brightness))>0 &&
+                   atoi(brightness)>0) {
+                    dlog_boot_requested=1;
+                    (void)system("systemd-run --quiet --no-block --unit=magiclapse-dlog-boot "
+                                 "/bin/sh /data/magiclapse/dlog-runtime.sh boot");
+                }
             }
         }
-        /* 4) 面板/参数按钮请求 → daemon 命令（启停/间隔/配置开关） */
-        int ival=atomic_exchange(&ml_status.interval_request,0);
-        if(ival>0) {
-            char c[32];
-            int len=snprintf(c,sizeof(c),"interval %d\n",ival);
-            if(!front_display)send_daemon(c);
-            else if(atomic_load(&ml_status.param_config_ready))
-                (void)ml_publish_if_empty(ML_DAEMON_DIR "/cmd",c,(size_t)len);
+        int ready=access("/run/magiclapse-dlog/ready",R_OK)==0;
+        int active=ready && access("/run/magiclapse-dlog/armed",R_OK)==0;
+        atomic_store(&ml_status.dlog_ready,ready);
+        atomic_store(&ml_status.dlog_active,active);
+        /* Leave failed nonblocking sends pending for the next worker cycle. */
+        int ival=atomic_load(&ml_status.interval_request);
+        if(ival>0 && (!front_display || atomic_load(&ml_status.param_config_ready))) {
+            char command[24];
+            snprintf(command,sizeof(command),"interval %d",ival);
+            if(send_daemon(command,0))
+                atomic_compare_exchange_strong(&ml_status.interval_request,&ival,0);
         }
-        int en=atomic_exchange(&ml_status.enable_request,-1);
-        if(en>=0 && (!front_display || atomic_load(&ml_status.param_config_ready)))send_enable(en);
-        int req=front_display?0:atomic_exchange(&ml_status.start_request,0);
+        int en=atomic_load(&ml_status.enable_request);
+        if(en>=0 && (!front_display || atomic_load(&ml_status.param_config_ready))) {
+            if(send_daemon(en?"enable 1":"enable 0",1))
+                atomic_compare_exchange_strong(&ml_status.enable_request,&en,-1);
+        }
+        int req=front_display?0:atomic_load(&ml_status.start_request);
         if(req) {
             atomic_store(&ml_status.shoot_busy,1);
-            if(req==ML_START_MANUAL)send_daemon("start\n");
-            else if(req==ML_START_SHUTTER)send_daemon("startphoto\n");
-            else if(req==ML_STOP)send_daemon("stop\n");
+            const char *command=req==ML_START_MANUAL?"start":req==ML_START_SHUTTER?"startphoto":"stop";
+            if(send_daemon(command,0))
+                atomic_compare_exchange_strong(&ml_status.start_request,&req,0);
+        }
+        int selection=atomic_load(&ml_status.dlog_request);
+        if(selection && ready) {
+            char command[24];
+            if(selection==1)snprintf(command,sizeof(command),"dlog on");
+            else snprintf(command,sizeof(command),"dlog %d",selection-2);
+            if(send_daemon(command,0))
+                atomic_compare_exchange_strong(&ml_status.dlog_request,&selection,0);
+        } else if(!front_display) {
+            int saved=access("/data/magiclapse/dlog-selection.json",R_OK)==0;
+            if(!ready || !atomic_load(&ml_status.dlog_eligible) || active==saved) {
+                dlog_restore_requested=0;
+            } else if(!dlog_restore_requested) {
+                char brightness[24];
+                if(read_small("/sys/class/backlight/panel0-backlight/brightness",brightness,sizeof(brightness))>0 &&
+                   atoi(brightness)>0 && send_daemon("dlog restore",0))
+                    dlog_restore_requested=1;
+            }
         }
         /* 5) 轮询 daemon 状态（running/frames/interval/enabled）；
               连续读失败 >3s（daemon 死亡）→ 状态归零，角标不残留 */

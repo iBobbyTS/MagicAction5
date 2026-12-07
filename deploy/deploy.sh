@@ -1,7 +1,7 @@
 #!/bin/bash
 # 部署全套到相机（ADB serial 固定，切勿指到 Pocket 4P）
 # 用法: ./deploy.sh [serial] [--rear-gui-only]，默认 123456789ABCDEF
-set -e
+set -eo pipefail
 cd "$(dirname "$0")"
 SER="${1:-123456789ABCDEF}"
 MODE="${2:-}"
@@ -15,26 +15,61 @@ if [ "$(adb -s "$SER" shell getprop ro.product.name | tr -d '\r')" != qcs8550_ac
     exit 1
 fi
 
-install_rear_gui() {
-    local live=/data/magiclapse/libmagiclapse_gui.so
-    local staged="$live.staged.$$"
-    local checksum
-    checksum=$(shasum -a 256 ../gui/libmagiclapse_gui.so | cut -d' ' -f1)
-    adb -s "$SER" push ../gui/libmagiclapse_gui.so "$staged"
-    adb -s "$SER" shell "grep -qF '$live' /etc/disp0_plugins_config.json &&
-        sha256sum '$staged' | grep -q '^$checksum ' && chmod 755 '$staged' &&
-        mv '$staged' '$live'"
-}
-
 install_payload() {
-    local source="$1" live="$2" staged checksum
+    local source="$1" live="$2" permissions="${3:-644}" staged checksum
     staged="$live.staged.$$"
     checksum=$(shasum -a 256 "$source" | cut -d' ' -f1)
     if adb -s "$SER" shell "sha256sum '$live' 2>/dev/null | grep -q '^$checksum '"; then
         return 0
     fi
     adb -s "$SER" push "$source" "$staged"
-    adb -s "$SER" shell "sha256sum '$staged' | grep -q '^$checksum ' && mv '$staged' '$live'"
+    adb -s "$SER" shell "sha256sum '$staged' | grep -q '^$checksum ' &&
+        chmod '$permissions' '$staged' && mv '$staged' '$live'"
+}
+
+gui_config() {
+    adb -s "$SER" shell -T "/usr/bin/python3 -I -B - $1" < gui-config.py
+}
+
+clear_standby_debug_bit() {
+    local property=persist.dji.gst_frwk.debug before after value
+    before=$(adb -s "$SER" shell getprop "$property")
+    before=${before%$'\r'}
+    case "$before" in
+        '') echo 'Standby debug property is unset'; return ;;
+    esac
+    if ! [[ "$before" =~ ^(0[xX][0-9a-fA-F]{1,15}|0[0-7]{0,18}|[1-9][0-9]{0,17})$ ]]; then
+        echo 'Unrecognized standby debug property' >&2
+        return 1
+    fi
+    value=$((before))
+    if (( (value & 0x40000) == 0 )); then
+        printf 'Standby debug bit already clear (%s)\n' "$before"
+        return 0
+    fi
+    printf -v after '0x%x' "$((value & ~0x40000))"
+    adb -s "$SER" shell "[ \"\$(getprop '$property')\" = '$before' ] &&
+        setprop '$property' '$after' && [ \"\$(getprop '$property')\" = '$after' ]"
+    dlog_start_mode=refresh
+    printf 'Standby debug bit cleared (%s → %s)\n' "$before" "$after"
+}
+
+reload_front_gui() {
+    local old_pid pid status attempt
+    old_pid=$(adb -s "$SER" shell 'systemctl show -P MainPID sub_gui.service')
+    adb -s "$SER" shell 'timeout 12 systemctl restart sub_gui.service'
+    for ((attempt=0; attempt<20; attempt++)); do
+        pid=$(adb -s "$SER" shell 'systemctl show -P MainPID sub_gui.service')
+        status=$(adb -s "$SER" shell 'cat /run/magiclapse-gui-front/status.json 2>/dev/null') || status=''
+        if [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 && "$pid" != "$old_pid" &&
+              "$status" == *"\"pid\":$pid,"* && "$status" == *'"attached":1,'* &&
+              "$status" == *'"error":0,'* ]]; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    echo 'Front GUI plugin did not attach' >&2
+    return 1
 }
 
 reload_rear_gui() {
@@ -95,26 +130,66 @@ reload_rear_gui() {
     return 1
 }
 
-echo "== 1/4 build gui plugin"
+echo "== 1/5 build GUI and D-Log"
 ( cd ../gui && ./build.sh )
 if [ "$MODE" = --rear-gui-only ]; then
-    install_rear_gui
+    adb -s "$SER" shell 'grep -qF "\"control\": 1" /run/magiclapse/status.json' || {
+        echo 'Run a full deployment once to install the shared command socket' >&2
+        exit 1
+    }
+    adb -s "$SER" shell 'grep -qF /data/magiclapse/libmagiclapse_gui.so /etc/disp0_plugins_config.json'
+    install_payload ../gui/libmagiclapse_gui.so /data/magiclapse/libmagiclapse_gui.so 755
     reload_rear_gui
     exit 0
 fi
 
-echo "== 2/4 push files"
-install_rear_gui
+echo "== 2/5 check firmware, idle camera, and original GUI configurations"
+adb -s "$SER" shell -T 'sh -s preflight' < dlog-runtime.sh
+adb -s "$SER" shell 'test "$(cat /sys/class/backlight/panel0-backlight/brightness)" -gt 0' || {
+    echo 'Wake the rear display before deploying on an idle camera' >&2
+    exit 1
+}
+adb -s "$SER" shell -T 'timeout 4 /usr/bin/python3 -I -B - --check-idle' < ../daemon/camera_control.py
+adb -s "$SER" shell -T '/usr/bin/python3 -I -B - --check-device' < ../daemon/preview_compactor.py
+gui_config check
+dlog_hash=$(shasum -a 256 ../daemon/libmagiclapse_dlog.so | cut -d' ' -f1)
+if ! adb -s "$SER" shell "sha256sum /data/magiclapse/libmagiclapse_dlog.so 2>/dev/null | grep -q '^$dlog_hash '"; then
+    adb -s "$SER" shell 'test ! -e /run/magiclapse-dlog/armed && test ! -e /run/magiclapse-dlog/pending' || {
+        echo 'Select a stock color before replacing the loaded D-Log library' >&2
+        exit 1
+    }
+fi
+dlog_start_mode=start
+clear_standby_debug_bit
+
+echo "== 3/5 install both GUI plugins and camera services"
+adb -s "$SER" shell 'test ! -L /data/magiclapse && mkdir -p /data/magiclapse /data/local/tmp'
+install_payload ../gui/libmagiclapse_gui.so /data/magiclapse/libmagiclapse_gui.so 755
+install_payload ../gui/libmagiclapse_gui.so /data/magiclapse/libmagiclapse_gui_front.so 755
+install_payload ../daemon/camera_control.py /data/magiclapse/camera_control.py
+install_payload ../daemon/control_socket.py /data/magiclapse/control_socket.py
+install_payload ../daemon/video_color.py /data/magiclapse/video_color.py
 install_payload ../daemon/magiclapse.py /data/magiclapse/magiclapse.py
-install_payload ../daemon/libmagiclapse_dlog.so /data/magiclapse/libmagiclapse_dlog.so
+install_payload ../daemon/libmagiclapse_dlog.so /data/magiclapse/libmagiclapse_dlog.so 755
 install_payload dlog-runtime.sh /data/magiclapse/dlog-runtime.sh
 install_payload ../daemon/magiclapse.service /etc/systemd/system/magiclapse.service
-echo "== 3/4 restart daemon"
+install_payload ../daemon/preview_compactor.py /data/magiclapse/preview_compactor.py
+install_payload ../daemon/magiclapse-preview.service /etc/systemd/system/magiclapse-preview.service
+gui_config install
+
+echo "== 4/5 start interval shooting, RAW-only, and D-Log"
 adb -s "$SER" shell 'systemctl daemon-reload &&
     (systemctl is-enabled --quiet magiclapse.service || systemctl enable magiclapse.service) &&
-    systemctl restart magiclapse.service'
-echo "== 4/4 start D-Log runtime and reload GUI"
-adb -s "$SER" shell 'sh /data/magiclapse/dlog-runtime.sh'
+    systemctl restart magiclapse.service && systemctl is-active --quiet magiclapse.service'
+adb -s "$SER" shell 'set -e; umask 077; p=/data/magiclapse/preview-compaction.enabled;
+    test ! -L "$p"; if [ -e "$p" ]; then test -f "$p"; else : > "$p"; fi;
+    systemctl restart magiclapse-preview.service; systemctl is-active --quiet magiclapse-preview.service'
+adb -s "$SER" shell "sh /data/magiclapse/dlog-runtime.sh $dlog_start_mode"
+adb -s "$SER" shell 'set -e;
+    umask 077; p=/data/magiclapse/dlog.enabled;
+    test ! -L "$p"; if [ -e "$p" ]; then test -f "$p"; else : > "$p"; fi'
+
+echo "== 5/5 reload both displays"
 reload_rear_gui
-echo
-echo "注意: 插件经 /etc/disp0_plugins_config.json 指向（首次安装需改配置，见 docs/ACTION5_REPRODUCTION.md）"
+reload_front_gui
+echo 'Action 5 deployment complete'

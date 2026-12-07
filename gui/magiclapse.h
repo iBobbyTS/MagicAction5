@@ -42,7 +42,7 @@ typedef struct {
     _Atomic int shoot_busy;       /* 启停请求在途 */
     _Atomic int interval_idx;     /* GUI 侧间隔阶梯下标 */
     _Atomic int start_request;    /* GUI 线程置位，worker 取走并清零 */
-    _Atomic int interval_request; /* GUI 线程置位秒值，worker 写入 cmd 后清零 */
+    _Atomic int interval_request; /* GUI 线程置位秒值，worker 发到相机控制 socket 后清零 */
     /* 参数面板（ImageSettingPannel）里的试验选项 */
     _Atomic int param_visible;    /* 两张卡片已挂入普通照片的原厂滚动布局 */
     _Atomic int param_clicks;     /* 卡片点击计数（不含滑动） */
@@ -51,7 +51,7 @@ typedef struct {
     /* 快门接管（配置语义：enabled 时原生快门启停间隔拍摄） */
     _Atomic int enable_cfg;       /* daemon 上报的配置开关 */
     _Atomic int enable_request;   /* GUI 线程置位 1/0，worker 取走后重置为 -1 */
-    _Atomic int dlog_ready, dlog_active;
+    _Atomic int dlog_ready, dlog_active, dlog_eligible, dlog_menu;
     _Atomic int dlog_request;     /* 0=无请求，1=D-Log，2+协议色彩值=原厂颜色 */
     _Atomic int shutter_hooked;   /* 快门 slot 已置换 */
     /* 倒计时角标：daemon 下一拍 monotonic 时刻（微秒，与 clock_gettime 同基准） */

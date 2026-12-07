@@ -8,7 +8,7 @@ import threading
 import unittest
 from unittest.mock import Mock, mock_open, patch
 
-from daemon import magiclapse as ml
+from daemon import control_socket as control, magiclapse as ml, video_color as vc
 
 
 class EndOfInput(BaseException):
@@ -18,11 +18,11 @@ class EndOfInput(BaseException):
 class DlogColorTest(unittest.TestCase):
     def test_explicit_dlog_and_stock_selections(self):
         for current, saved, selection, expected, armed in (
-            ((61, ml.DLOG_FORMAT), None, "on", ml.DLOG_SOURCE, [61, "1006000000"]),
-            ((60, ml.DLOG_FORMAT), [63, "0a06000000"], "on", ml.DLOG_SOURCE, [60, "1006000000"]),
-            (ml.DLOG_SOURCE, [61, "0a06000000"], "on", ml.DLOG_SOURCE, [61, "0a06000000"]),
-            (ml.DLOG_SOURCE, [61, "0a06000000"], "60", (60, bytes.fromhex("0a06000000")), None),
-            (ml.DLOG_SOURCE, [60, "0a06000000"], "61", (61, bytes.fromhex("0a06000000")), None),
+            ((61, vc.DLOG_FORMAT), None, "on", vc.DLOG_SOURCE, [61, "1006000000"]),
+            ((60, vc.DLOG_FORMAT), [63, "0a06000000"], "on", vc.DLOG_SOURCE, [60, "1006000000"]),
+            (vc.DLOG_SOURCE, [61, "0a06000000"], "on", vc.DLOG_SOURCE, [61, "0a06000000"]),
+            (vc.DLOG_SOURCE, [61, "0a06000000"], "60", (60, bytes.fromhex("0a06000000")), None),
+            (vc.DLOG_SOURCE, [60, "0a06000000"], "61", (61, bytes.fromhex("0a06000000")), None),
         ):
             with self.subTest(current=current, saved=saved, selection=selection), tempfile.TemporaryDirectory() as root:
                 runtime = Path(root)
@@ -38,18 +38,39 @@ class DlogColorTest(unittest.TestCase):
                     return open(path, *args, **kwargs)
 
                 camera = ml.Camera()
-                camera.video_dlog_settings = Mock(return_value=current)
-                camera.set_video_dlog_settings = Mock()
-                with (patch.object(ml, "DLOG_RUN", root),
-                      patch.object(ml.os, "readlink", return_value="/usr/bin/qmmf-server"),
-                      patch.object(ml, "open", side_effect=read_file, create=True)):
-                    camera.select_dlog_color(selection)
+                camera.video_settings = Mock(return_value=current)
+                camera.set_video_settings = Mock()
+                with (patch.object(vc, "DLOG_RUN", root),
+                      patch.object(vc.os, "readlink", return_value="/usr/bin/qmmf-server"),
+                      patch.object(vc, "open", side_effect=read_file, create=True)):
+                    vc.select_dlog_color(camera, selection, root)
                 if expected == current:
-                    camera.set_video_dlog_settings.assert_not_called()
+                    camera.set_video_settings.assert_not_called()
                 else:
-                    camera.set_video_dlog_settings.assert_called_once_with(*expected)
+                    camera.set_video_settings.assert_called_once_with(*expected)
                 self.assertEqual(json.loads(armed_file.read_text()) if armed_file.exists() else None, armed)
+                saved_file = runtime / "dlog-selection.json"
+                self.assertEqual(json.loads(saved_file.read_text()) if saved_file.exists() else None, armed)
                 self.assertFalse((runtime / "pending").exists())
+
+    def test_restore_after_runtime_directory_is_recreated(self):
+        with tempfile.TemporaryDirectory() as root:
+            runtime = Path(root) / "run"
+            runtime.mkdir()
+            (runtime / "ready").write_text("123")
+            saved = [60, "1003000000"]
+            (Path(root) / "dlog-selection.json").write_text(json.dumps(saved))
+            camera = ml.Camera()
+            camera.video_settings = Mock(return_value=vc.DLOG_SOURCE)
+            camera.set_video_settings = Mock()
+            with (patch.object(vc, "DLOG_RUN", str(runtime)),
+                  patch.object(vc.os, "readlink", return_value="/usr/bin/qmmf-server"),
+                  patch.object(vc, "open", side_effect=lambda p, *a, **k:
+                      mock_open(read_data="MemAvailable: 1000000 kB\n")() if p == "/proc/meminfo"
+                      else open(p, *a, **k), create=True)):
+                vc.select_dlog_color(camera, "restore", root)
+            camera.set_video_settings.assert_not_called()
+            self.assertEqual(json.loads((runtime / "armed").read_text()), saved)
 
 
 class CaptureToggleTest(unittest.TestCase):
@@ -58,15 +79,15 @@ class CaptureToggleTest(unittest.TestCase):
             for profile in (1, None):
                 with self.subTest(command=command, profile=profile):
                     camera = ml.Camera()
-                    camera.lib = Mock()
-                    camera.lib.camera_set_mode_profile.return_value = -1
+                    camera.set_profile = Mock(return_value=-1)
+                    camera.set_picture_storage_format = Mock()
                     camera.connect = Mock(return_value=True)
                     camera.profile = Mock(return_value=profile)
                     camera.close = Mock()
                     with (
                         patch.object(ml, "Camera", return_value=camera),
                         patch.object(ml, "open", mock_open(read_data='{"enabled": 1}'), create=True),
-                        patch.object(ml, "read_cmd", side_effect=[command, EndOfInput]),
+                        patch.object(ml, "receive_command", side_effect=[(command, None), EndOfInput]),
                         patch.object(ml, "log"),
                         patch.object(ml, "write_status") as report,
                         patch.object(ml.threading, "Thread"),
@@ -77,14 +98,13 @@ class CaptureToggleTest(unittest.TestCase):
                         ml.run(Mock())
                     camera.connect.assert_called_once_with()
                     camera.profile.assert_called_once_with()
-                    camera.lib.camera_set_mode_profile.assert_not_called()
-                    camera.lib.camera_set_picture_storage_format.assert_not_called()
+                    camera.set_profile.assert_not_called()
+                    camera.set_picture_storage_format.assert_not_called()
                     camera.close.assert_called_once_with()
                     self.assertTrue(all(not call.args[0] for call in report.call_args_list))
 
     def test_enable_changes_only_when_idle(self):
         camera = Mock()
-        camera.prepare.return_value = (True, "")
         camera.profile.return_value = 5
         commands = iter(("enable 1", "startdelay", "enable 0", "stop", "enable 0"))
         snapshots, saved, published = [], [], []
@@ -93,9 +113,9 @@ class CaptureToggleTest(unittest.TestCase):
         enable_sock = Mock()
         enable_sock.recvfrom.side_effect = BlockingIOError
 
-        def next_command():
+        def next_command(*_):
             try:
-                return next(commands)
+                return next(commands), None
             except StopIteration:
                 raise EndOfInput from None
 
@@ -107,7 +127,8 @@ class CaptureToggleTest(unittest.TestCase):
             patch.object(ml, "Camera", return_value=camera),
             patch.object(ml, "open", mock_open(read_data='{"enabled": 0}'), create=True),
             patch.object(ml.os, "makedirs"),
-            patch.object(ml, "read_cmd", side_effect=next_command),
+            patch.object(ml, "receive_command", side_effect=next_command),
+            patch.object(ml, "prepare_interval", return_value=(True, "")),
             patch.object(ml, "log"),
             patch.object(ml, "write_status", report),
             patch.object(ml.threading, "Thread", listener),
@@ -167,8 +188,8 @@ class CaptureToggleTest(unittest.TestCase):
                 worker = executor.submit(run_daemon)
                 try:
                     self.assertTrue(waiting.wait(2))
-                    for value in (b"1", b"0"):
-                        client.sendto(value, server)
+                    for value, command in ((b"1", b"enable 1"), (b"0", b"0")):
+                        client.sendto(command, server)
                         self.assertEqual(client.recv(16), b"ack")
                         cfg = json.loads((path / "c" / "config.json").read_text())
                         status = json.loads((path / "r" / "status.json").read_text())
@@ -198,7 +219,7 @@ class CaptureToggleTest(unittest.TestCase):
                 with (
                     patch.object(ml.os, "open", side_effect=open_input),
                     patch.object(ml.os, "read", return_value=event),
-                    patch.object(ml.os, "rename") as rename,
+                    patch.object(ml, "send_command") as send,
                     patch.object(ml, "open", files, create=True),
                     patch.object(ml, "log"),
                     patch.object(ml.time, "time", return_value=100.0),
@@ -209,10 +230,25 @@ class CaptureToggleTest(unittest.TestCase):
                     ml.key_monitor({"enabled": enabled, "running": running})
 
                 if expected is None:
-                    rename.assert_not_called()
+                    send.assert_not_called()
                 else:
-                    files().write.assert_called_with(expected)
-                    rename.assert_called_once_with(ml.RUN + "/cmd.tmp", ml.RUN + "/cmd")
+                    send.assert_called_once_with(ml.RUN, expected)
+
+    def test_screen_and_shutter_commands_share_fifo(self):
+        with (tempfile.TemporaryDirectory() as root,
+              socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as server,
+              socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as front,
+              socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as rear):
+            endpoint = str(Path(root) / control.SOCKET_NAME)
+            server.bind(endpoint)
+            server.setblocking(False)
+            (Path(root) / "cmd").write_text("profile")
+            front.sendto(b"interval 20", endpoint)
+            control.send_command(root, "startdelay")
+            rear.sendto(b"dlog on", endpoint)
+            control.send_command(root, "stop")
+            self.assertEqual([control.receive_command(server, root)[0] for _ in range(6)],
+                             ["interval 20", "startdelay", "dlog on", "stop", "profile", ""])
 
 
 if __name__ == "__main__":
