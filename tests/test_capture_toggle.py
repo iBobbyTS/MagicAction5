@@ -214,6 +214,7 @@ class CaptureToggleTest(unittest.TestCase):
             patch.object(ml, "Camera", return_value=camera),
             patch.object(ml, "open", mock_open(read_data='{"enabled": 0}'), create=True),
             patch.object(ml.os, "makedirs"),
+            patch.object(ml.os, "replace"),
             patch.object(ml, "receive_command", side_effect=next_command),
             patch.object(ml, "prepare_interval", return_value=(True, "")),
             patch.object(ml, "log"),

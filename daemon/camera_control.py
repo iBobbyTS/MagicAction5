@@ -40,6 +40,11 @@ class Camera:
             "camera_get_capture_state": [C.c_void_p, C.POINTER(C.c_int)],
             "camera_get_record_state": [C.c_void_p, C.POINTER(C.c_int)],
             "camera_get_advance_mode": [C.c_void_p, C.POINTER(C.c_int)],
+            "camera_get_expo_mode": [C.c_void_p, C.POINTER(C.c_int)],
+            "camera_get_ev_bias": [C.c_void_p, C.POINTER(C.c_int)],
+            "camera_set_ev_bias": [C.c_void_p, C.c_int],
+            "camera_get_shutter_value": [C.c_void_p, C.c_void_p],
+            "camera_set_shutter_value": [C.c_void_p, C.c_void_p],
             "camera_get_digital_effect": [C.c_void_p, C.POINTER(C.c_ubyte)],
             "camera_set_digital_effect": [C.c_void_p, C.POINTER(C.c_ubyte)],
             "camera_get_video_format": [C.c_void_p, C.c_void_p],
@@ -66,6 +71,8 @@ class Camera:
 
     def profile(self):
         """读当前 topmode 档位（5=普通拍照）。rc!=0 → 连接已失效，断开待重连。"""
+        if not self.device:
+            return None
         v = C.c_int(-9)
         if self.lib.camera_get_mode_profile(self.device, C.byref(v)) != 0:
             self.close()
@@ -95,9 +102,47 @@ class Camera:
         return self.lib.camera_set_picture_format(self.device, value)
 
     def capture_state(self):
+        if not self.device:
+            return -9
         v = C.c_int(-9)
         self.lib.camera_get_capture_state(self.device, C.byref(v))
         return v.value
+
+    def photo_idle(self):
+        if self.profile() != 5:
+            return False
+        record = C.c_int(-1)
+        return (self.lib.camera_get_record_state(self.device, C.byref(record)) == 0
+                and record.value == 3 and self.capture_state() == 0)
+
+    def exposure_mode(self):
+        value = C.c_int()
+        if self.lib.camera_get_expo_mode(self.device, C.byref(value)) != 0:
+            raise RuntimeError("无法读取拍照曝光模式")
+        return value.value
+
+    def exposure_bias(self):
+        value = C.c_int()
+        if self.lib.camera_get_ev_bias(self.device, C.byref(value)) != 0:
+            raise RuntimeError("无法读取曝光补偿")
+        return value.value
+
+    def set_exposure_bias(self, value):
+        return self.lib.camera_set_ev_bias(self.device, value)
+
+    def shutter_value(self):
+        value = (C.c_ubyte * 64)()
+        if self.lib.camera_get_shutter_value(self.device, value) != 0:
+            raise RuntimeError("无法读取手动快门")
+        return bytes(value[:12])
+
+    def set_shutter_value(self, value):
+        return self.lib.camera_set_shutter_value(
+            self.device, (C.c_ubyte * 12).from_buffer_copy(value)
+        )
+
+    def start_capture(self):
+        return self.lib.camera_start_capture(self.device)
 
     def idle(self):
         if not self.connect():
@@ -152,7 +197,7 @@ class Camera:
 
     def shoot_once(self, timeout=15.0):
         t0 = time.monotonic()
-        rc = self.lib.camera_start_capture(self.device)
+        rc = self.start_capture()
         if rc != 0:
             return False, rc
         busy = False

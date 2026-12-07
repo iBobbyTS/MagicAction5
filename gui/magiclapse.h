@@ -56,6 +56,10 @@ typedef struct {
     _Atomic int shutter_hooked;   /* 快门 slot 已置换 */
     /* 倒计时角标：daemon 下一拍 monotonic 时刻（微秒，与 clock_gettime 同基准） */
     _Atomic long shoot_next_us;
+    _Atomic int bracket_hooked, bracket_enabled, bracket_running, bracket_frames, bracket_result;
+    _Atomic int bracket_enable_request;
+    _Atomic int live_ready, live_enabled, live_warm, live_enable_request;
+    _Atomic int heif_ready, heif_enabled, heif_enable_request;
 } MlStatus;
 
 extern MlStatus ml_status;
@@ -66,6 +70,11 @@ int ml_ui_prepare(int front_display);
 void ml_request_enable(int enabled);
 void ml_request_video_color(int selection);
 void ml_wake_command_worker(void);
+void ml_prepare_bracket(void);
+void ml_request_bracket_enable(int enabled);
+void ml_request_live_enable(int enabled);
+void ml_request_heif_enable(int enabled);
+int ml_trigger_bracket(uint64_t timestamp);
 void ml_prepare_log_preview(int front);
 void ml_sync_log_preview(int carrier);
 void ml_refresh_log_preview(void);

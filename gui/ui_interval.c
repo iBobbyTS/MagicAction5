@@ -174,8 +174,16 @@ static struct {
 } param_ew;
 static ParamStyle param_style;
 static void *param_pannel;
-static ParamCard param_toggle_card,param_interval_card;
+static ParamCard param_toggle_card,param_interval_card,param_bracket_card,param_live_card,param_heif_card;
+static const struct {ParamCard *card;const char *title;} photo_options[]={
+    {&param_toggle_card,"间隔拍摄"},{&param_interval_card,"间隔时间"},
+    {&param_bracket_card,"包围曝光"},{&param_live_card,"Live Photo"},{&param_heif_card,"HEIC 副本"},
+};
+static ParamCard *param_cards[sizeof(photo_options)/sizeof(*photo_options)];
+static size_t param_mounted_count;
+static unsigned param_mounted_options;
 static int param_shown=-1, param_iv_shown=-1;
+static int param_bracket_shown=-1, param_live_shown=-1, param_heif_shown=-1;
 static int param_iv_acked=1;       /* daemon 未确认本地调档时避免显示回跳 */
 static void cycle_interval(void);
 static void refresh_interval_text(void);
@@ -222,14 +230,23 @@ static void param_iv_show(void) {
     param_iv_shown=seconds;
 }
 static void param_toggle(void) {
-    if(atomic_load(&ml_status.shoot_busy) || atomic_load(&ml_status.shoot_running))return;
+    if(atomic_load(&ml_status.shoot_busy) || atomic_load(&ml_status.shoot_running)
+       || atomic_load(&ml_status.bracket_running))return;
     atomic_fetch_add(&ml_status.param_clicks,1);
     /* 只改配置；显示等待 daemon 确认。 */
     ml_request_enable(!atomic_load(&ml_status.enable_cfg));
 }
+static unsigned desired_options(void) {
+    return 3U
+        | (atomic_load(&ml_status.bracket_hooked)?4U:0U)
+        | (atomic_load(&ml_status.live_ready)?8U:0U)
+        | (atomic_load(&ml_status.heif_ready)?16U:0U);
+}
 static ParamCard *param_touch_card(void *self,void *sender) {
-    ParamCard *card=self==param_toggle_card.view?&param_toggle_card:&param_interval_card;
-    return self && sender && self==card->view && sender==card->touch?card:NULL;
+    if(!self || !sender)return NULL;
+    for(size_t i=0;i<param_mounted_count;i++)
+        if(self==param_cards[i]->view && sender==param_cards[i]->touch)return param_cards[i];
+    return NULL;
 }
 static void param_leave(void *self,void *sender) {
     ParamCard *card=param_touch_card(self,sender);
@@ -249,6 +266,22 @@ static void param_release(void *self,void *sender) {
        || pointer_at(self,VIEW_PARENT)!=param_pannel || !touch_tap(sender))return;
     if(front_display && !atomic_load(&ml_status.param_config_ready))return;
     if(card==&param_toggle_card)param_toggle();
+    else if(card==&param_bracket_card) {
+        if(atomic_load(&ml_status.shoot_running) || atomic_load(&ml_status.shoot_busy)
+           || atomic_load(&ml_status.bracket_running))return;
+        atomic_fetch_add(&ml_status.param_clicks,1);
+        ml_request_bracket_enable(!atomic_load(&ml_status.bracket_enabled));
+    } else if(card==&param_live_card) {
+        if(atomic_load(&ml_status.shoot_running) || atomic_load(&ml_status.shoot_busy)
+           || atomic_load(&ml_status.bracket_running))return;
+        atomic_fetch_add(&ml_status.param_clicks,1);
+        ml_request_live_enable(!atomic_load(&ml_status.live_enabled));
+    } else if(card==&param_heif_card) {
+        if(atomic_load(&ml_status.shoot_running) || atomic_load(&ml_status.shoot_busy)
+           || atomic_load(&ml_status.bracket_running))return;
+        atomic_fetch_add(&ml_status.param_clicks,1);
+        ml_request_heif_enable(!atomic_load(&ml_status.heif_enabled));
+    }
     else if(front_display) {
         /* 前后屏共同读 daemon；不把尚未送达的值当成已生效。 */
         if(atomic_load(&ml_status.shoot_running) || atomic_load(&ml_status.shoot_busy))return;
@@ -355,7 +388,8 @@ static ParamGrid read_param_grid(void *pannel) {
     void *c=pointer_at(outline,VIEW_FRONT),*last=NULL;
     int i=0;
     for(int budget=32;c && c!=tail && budget;--budget,c=pointer_at(c,VIEW_FRONT)) {
-        if(c==param_toggle_card.view || c==param_interval_card.view)continue;
+        if(c==param_toggle_card.view || c==param_interval_card.view || c==param_bracket_card.view
+           || c==param_live_card.view || c==param_heif_card.view)continue;
         int f=int_at(c,VIEW_FLAGS);
         if(f&FLAG_OUTLINE)return (ParamGrid){0};
         if(!(f&FLAG_EMBEDDED))continue;
@@ -370,12 +404,14 @@ static ParamGrid read_param_grid(void *pannel) {
     return w>=128 && w<=512 && h>=80 && h<=256?(ParamGrid){n,w,h,last}:(ParamGrid){0};
 }
 static int param_cards_in_order(void *pannel) {
-    void *tail=param_part(pannel,PARAM_TAIL);
-    return param_toggle_card.view && param_interval_card.view
-        && pointer_at(tail,VIEW_BEHIND)==param_interval_card.view
-        && pointer_at(param_interval_card.view,VIEW_BEHIND)==param_toggle_card.view
-        && pointer_at(param_toggle_card.view,VIEW_PARENT)==pannel
-        && pointer_at(param_interval_card.view,VIEW_PARENT)==pannel;
+    void *anchor=param_part(pannel,PARAM_TAIL);
+    for(size_t i=param_mounted_count;i>0;--i) {
+        void *view=param_cards[i-1]->view;
+        if(!view || pointer_at(anchor,VIEW_BEHIND)!=view || pointer_at(view,VIEW_PARENT)!=pannel)
+            return 0;
+        anchor=view;
+    }
+    return 1;
 }
 static void param_outline_changed(void *self,void *sender) {
     /* 仅在原厂的 Outline 观察者内临时扩展计数。该回调只做布局失效和
@@ -387,7 +423,7 @@ static void param_outline_changed(void *self,void *sender) {
     }
     ParamGrid grid=read_param_grid(self);
     if(!grid.count) {ew.param_native_outline_changed(self,sender);return;}
-    int32_t visible_count=grid.count+2, native_count=grid.count;
+    int32_t visible_count=grid.count+(int32_t)param_mounted_count, native_count=grid.count;
     void *count=param_part(self,PARAM_NATIVE_COUNT);
     memcpy(count,&visible_count,sizeof(visible_count));
     ew.param_native_outline_changed(self,sender);
@@ -396,13 +432,14 @@ static void param_outline_changed(void *self,void *sender) {
 void drop_param_cards(int restore_position) {
     if(!param_pannel)return;
     void *p=param_pannel,*outline=param_part(p,PARAM_OUTLINE);
-    drop_param_card(&param_toggle_card);
-    drop_param_card(&param_interval_card);
+    for(size_t i=0;i<param_mounted_count;i++)drop_param_card(param_cards[i]);
     ew.detach_observer((AcSlot){p,param_outline_changed},outline);
     ew.attach_observer((AcSlot){p,ew.param_native_outline_changed},outline,0);
     if(restore_position)ew.param_native_outline_changed(p,outline);
     param_pannel=NULL;
-    param_shown=param_iv_shown=-1;
+    param_mounted_count=0;
+    param_mounted_options=0;
+    param_shown=param_iv_shown=param_bracket_shown=param_live_shown=param_heif_shown=-1;
     ew.unlock(p);
 }
 static void sync_param_interval(void) {
@@ -417,10 +454,9 @@ static void sync_param_interval(void) {
 }
 static void insert_param_cards(void *pannel) {
     void *tail=param_part(pannel,PARAM_TAIL);
-    ParamCard *cards[]={&param_toggle_card,&param_interval_card};
-    /* refreshBtns 只摘原厂数组中的节点；重建后将两张卡片移回原厂末尾。 */
-    for(size_t i=0;i<sizeof(cards)/sizeof(*cards);i++) {
-        void *view=cards[i]->view;
+    /* refreshBtns 只摘原厂数组中的节点；重建后将卡片移回原厂末尾。 */
+    for(size_t i=0;i<param_mounted_count;i++) {
+        void *view=param_cards[i]->view;
         if(pointer_at(view,VIEW_PARENT)==pannel)ew.remove(pannel,view);
         ew.add_behind(pannel,view,tail);
         ew.embedded(view,1);
@@ -428,6 +464,9 @@ static void insert_param_cards(void *pannel) {
 }
 void inspect_interval_cards(void *p,int photo,int32_t *changed) {
     if(p!=param_pannel)drop_param_cards(0);
+    unsigned wanted=desired_options();
+    if(param_pannel && wanted!=param_mounted_options)
+        drop_param_cards(int_at(p,VIEW_FLAGS)&FLAG_VISIBLE);
     ParamGrid grid=photo && atomic_load(&ml_status.param_config_ready)?read_param_grid(p):(ParamGrid){0};
     if(!grid.count)drop_param_cards(p && (int_at(p,VIEW_FLAGS)&FLAG_VISIBLE));
     else {
@@ -436,8 +475,14 @@ void inspect_interval_cards(void *p,int photo,int32_t *changed) {
         ParamStyle style;
         int have_style=read_param_style(grid.sample,&style);
         if(!param_pannel && have_style) {
-            if(create_param_card(&param_toggle_card,"间隔拍摄",grid,&style)
-               && create_param_card(&param_interval_card,"间隔时间",grid,&style)) {
+            for(size_t i=0;i<sizeof(photo_options)/sizeof(*photo_options);i++) {
+                if(!(wanted&(1U<<i)))continue;
+                ParamCard *card=photo_options[i].card;
+                if(!create_param_card(card,photo_options[i].title,grid,&style))break;
+                param_cards[param_mounted_count++]=card;
+                param_mounted_options|=1U<<i;
+            }
+            if(param_mounted_options==wanted) {
                 param_style=style;
                 param_show_state(param_display_state());
                 param_iv_show();
@@ -447,18 +492,19 @@ void inspect_interval_cards(void *p,int photo,int32_t *changed) {
                 ew.detach_observer((AcSlot){p,ew.param_native_outline_changed},outline);
                 ew.attach_observer((AcSlot){p,param_outline_changed},outline,0);
             } else {
-                drop_param_card(&param_toggle_card);
-                drop_param_card(&param_interval_card);
+                for(size_t i=0;i<param_mounted_count;i++)drop_param_card(param_cards[i]);
+                param_mounted_count=0;
+                param_mounted_options=0;
             }
         }
         if(param_pannel) {
-            ParamCard *cards[]={&param_toggle_card,&param_interval_card};
             if(have_style) {
                 int restyle=memcmp(&style,&param_style,sizeof(style))!=0;
-                for(size_t i=0;i<sizeof(cards)/sizeof(*cards);i++) {
-                    AcRect r=bounds_of(cards[i]->view);
+                for(size_t i=0;i<param_mounted_count;i++) {
+                    ParamCard *card=param_cards[i];
+                    AcRect r=bounds_of(card->view);
                     int resize=r.x2-r.x1!=grid.w || r.y2-r.y1!=grid.h;
-                    if(resize || restyle)size_param_card(cards[i],grid,&style);
+                    if(resize || restyle)size_param_card(card,grid,&style);
                     relayout|=resize;
                 }
                 if(restyle) {
@@ -488,6 +534,37 @@ void refresh_param_toggle(int32_t *changed) {
     if(state!=param_shown) {
         param_show_state(state);
         if(changed)*changed=1;
+    }
+    if(param_bracket_card.value) {
+        int frames=atomic_load(&ml_status.bracket_frames);
+        int value=!atomic_load(&ml_status.bracket_enabled)?0:
+            atomic_load(&ml_status.bracket_running)?10+frames:
+            atomic_load(&ml_status.bracket_result)<0?2:1;
+        if(value!=param_bracket_shown) {
+            char progress[24];
+            const char *label=value==0?"关":value==1?"4 张":value==2?"已中止":progress;
+            if(value>=10)snprintf(progress,sizeof(progress),"%d/4",frames);
+            param_ew.text_string(param_bracket_card.value,string(label));
+            param_bracket_shown=value;
+            if(changed)*changed=1;
+        }
+    }
+    if(param_live_card.value) {
+        int value=!atomic_load(&ml_status.live_enabled)?0:
+            atomic_load(&ml_status.live_warm)?2:1;
+        if(value!=param_live_shown) {
+            param_ew.text_string(param_live_card.value,string(value==2?"开":value==1?"准备中":"关"));
+            param_live_shown=value;
+            if(changed)*changed=1;
+        }
+    }
+    if(param_heif_card.value) {
+        int value=atomic_load(&ml_status.heif_enabled);
+        if(value!=param_heif_shown) {
+            param_ew.text_string(param_heif_card.value,string(value?"开":"关"));
+            param_heif_shown=value;
+            if(changed)*changed=1;
+        }
     }
 }
 

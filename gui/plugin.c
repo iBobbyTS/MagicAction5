@@ -1,6 +1,6 @@
 /* magiclapse GUI 插件 — 包装原厂图像加载插件获得 GUI 进程内执行权，
    在原生设置列表插入「间隔拍摄」入口并渲染控制面板。
-   后屏完整路径继承自 action-control，前屏不接管快门。 */
+   后屏完整路径继承自 action-control。 */
 #define _GNU_SOURCE
 #include "magiclapse.h"
 #include "sha256.h"
@@ -60,7 +60,10 @@ static void user_event(void *unused,int32_t *changed) {
         memcpy(&root,ew_context,sizeof(root));
         atomic_store(&ml_status.root_ready,root!=NULL);
     }
-    if(menu_mode)ml_ui_tick(ew_context,changed);
+    if(menu_mode) {
+        ml_ui_tick(ew_context,changed);
+        if(!front_display)ml_prepare_bracket();
+    }
 }
 
 /* —— 文件小工具：原子写（临时+改名）、读小文件 —— */
@@ -118,6 +121,21 @@ void ml_request_enable(int enabled) {
     ml_wake_command_worker();
 }
 
+void ml_request_bracket_enable(int enabled) {
+    atomic_store(&ml_status.bracket_enable_request,enabled);
+    ml_wake_command_worker();
+}
+
+void ml_request_live_enable(int enabled) {
+    atomic_store(&ml_status.live_enable_request,enabled);
+    ml_wake_command_worker();
+}
+
+void ml_request_heif_enable(int enabled) {
+    atomic_store(&ml_status.heif_enable_request,enabled);
+    ml_wake_command_worker();
+}
+
 void ml_request_video_color(int selection) {
     atomic_store(&ml_status.dlog_request,selection);
     ml_wake_command_worker();
@@ -143,6 +161,14 @@ static int send_daemon(const char *command,int wait_for_ack) {
     return sent;
 }
 
+int ml_trigger_bracket(uint64_t timestamp) {
+    char command[40];
+    snprintf(command,sizeof(command),"bracket %llu",(unsigned long long)timestamp);
+    int sent=send_daemon(command,0);
+    if(sent)ml_wake_command_worker();
+    return sent;
+}
+
 static void *report_worker(void *unused) {
     (void)unused;
     char target[320],control[320];
@@ -159,6 +185,13 @@ static void *report_worker(void *unused) {
         (void)system("systemctl --no-block start magiclapse-preview.service >/dev/null 2>&1");
     int dlog_boot_requested=0,dlog_restore_requested=0;
     for(;;) {
+        if(front_display) {
+            char rear[768];
+            int bracket_hook=0;
+            if(read_small(ML_REAR_STATE "/status.json",rear,sizeof(rear))>0)
+                parse_status(rear,"bracket_hook",&bracket_hook);
+            atomic_store(&ml_status.bracket_hooked,bracket_hook);
+        }
         /* 1) GUI 侧状态报告（试跑/验证工具读） */
         char buffer[768];
         int n=snprintf(buffer,sizeof(buffer),
@@ -167,7 +200,9 @@ static void *report_worker(void *unused) {
             "\"native_items\":%d,\"w\":%d,\"h\":%d,\"control\":%d,\"touch_hits\":%d,\"cmd_result\":%d,"
             "\"error\":%d,\"running\":%d,\"frames\":%d,\"interval\":%d,\"interval_idx\":%d,"
             "\"param\":%d,\"pclicks\":%d,\"shutter\":%d,\"enabled\":%d,\"nextus\":%ld,\"photo\":%d,"
-            "\"dlog_ready\":%d,\"dlog_active\":%d,\"dlog_menu\":%d,\"clog2_ready\":%d,\"log_preview\":%d}\n",
+            "\"dlog_ready\":%d,\"dlog_active\":%d,\"dlog_menu\":%d,\"clog2_ready\":%d,\"log_preview\":%d,"
+            "\"bracket_hook\":%d,\"bracket\":%d,\"bracket_running\":%d,\"bracket_frames\":%d,\"bracket_result\":%d,"
+            "\"live_ready\":%d,\"live_photo\":%d,\"heif_ready\":%d,\"heif\":%d}\n",
             (long)getpid(),atomic_load(&attached),atomic_load(&ml_status.callback_ticks),
             atomic_load(&ml_status.ew_update_cycle),atomic_load(&ml_status.callback_tid),
             atomic_load(&ml_status.root_ready),atomic_load(&ml_status.panel_visible),
@@ -183,7 +218,12 @@ static void *report_worker(void *unused) {
             atomic_load(&ml_status.shutter_hooked),atomic_load(&ml_status.enable_cfg),
             atomic_load(&ml_status.shoot_next_us),atomic_load(&ml_status.photo_mode),
             atomic_load(&ml_status.dlog_ready),atomic_load(&ml_status.dlog_active),atomic_load(&ml_status.dlog_menu),
-            atomic_load(&ml_status.clog2_ready), ml_log_preview_mode());
+            atomic_load(&ml_status.clog2_ready),ml_log_preview_mode(),
+            atomic_load(&ml_status.bracket_hooked),atomic_load(&ml_status.bracket_enabled),
+            atomic_load(&ml_status.bracket_running),atomic_load(&ml_status.bracket_frames),
+            atomic_load(&ml_status.bracket_result),atomic_load(&ml_status.live_ready),
+            atomic_load(&ml_status.live_enabled),atomic_load(&ml_status.heif_ready),
+            atomic_load(&ml_status.heif_enabled));
         if(n>0 && (size_t)n<sizeof(buffer) && (n!=last_len || memcmp(buffer,last_status,(size_t)n))) {
             if(write_file_atomic(target,buffer,n)==0){memcpy(last_status,buffer,(size_t)n);last_len=n;}
         }
@@ -262,6 +302,21 @@ static void *report_worker(void *unused) {
             if(send_daemon(en?"enable 1":"enable 0",1))
                 atomic_compare_exchange_strong(&ml_status.enable_request,&en,-1);
         }
+        int bracket=atomic_load(&ml_status.bracket_enable_request);
+        if(bracket>=0 && atomic_load(&ml_status.param_config_ready)) {
+            if(send_daemon(bracket?"bracket-enable 1":"bracket-enable 0",1))
+                atomic_compare_exchange_strong(&ml_status.bracket_enable_request,&bracket,-1);
+        }
+        int live=atomic_load(&ml_status.live_enable_request);
+        if(live>=0 && atomic_load(&ml_status.param_config_ready)) {
+            if(send_daemon(live?"live-enable 1":"live-enable 0",1))
+                atomic_compare_exchange_strong(&ml_status.live_enable_request,&live,-1);
+        }
+        int heif=atomic_load(&ml_status.heif_enable_request);
+        if(heif>=0 && atomic_load(&ml_status.param_config_ready)) {
+            if(send_daemon(heif?"heif-enable 1":"heif-enable 0",1))
+                atomic_compare_exchange_strong(&ml_status.heif_enable_request,&heif,-1);
+        }
         int req=front_display?0:atomic_load(&ml_status.start_request);
         if(req) {
             atomic_store(&ml_status.shoot_busy,1);
@@ -294,7 +349,7 @@ static void *report_worker(void *unused) {
         }
         /* 5) 轮询 daemon 状态（running/frames/interval/enabled）；
               连续读失败 >3s（daemon 死亡）→ 状态归零，角标不残留 */
-        char dbuf[256];
+        char dbuf[512];
         int nread=read_small(ML_DAEMON_DIR "/status.json",dbuf,sizeof(dbuf));
         if(nread>0) {
             status_fail=0;
@@ -305,6 +360,27 @@ static void *report_worker(void *unused) {
                 atomic_store(&ml_status.shoot_interval,interval);
                 int have_enabled=parse_status(dbuf,"enabled",&enabled)==0;
                 if(have_enabled)atomic_store(&ml_status.enable_cfg,enabled?1:0);
+                int b_enabled=0,b_running=0,b_frames=0,b_result=0;
+                parse_status(dbuf,"bracket_enabled",&b_enabled);
+                parse_status(dbuf,"bracket_running",&b_running);
+                parse_status(dbuf,"bracket_frames",&b_frames);
+                parse_status(dbuf,"bracket_result",&b_result);
+                atomic_store(&ml_status.bracket_enabled,b_enabled);
+                atomic_store(&ml_status.bracket_running,b_running);
+                atomic_store(&ml_status.bracket_frames,b_frames);
+                atomic_store(&ml_status.bracket_result,b_result);
+                int live_ready=0,live_enabled=0,live_warm=0;
+                parse_status(dbuf,"live_ready",&live_ready);
+                parse_status(dbuf,"live_photo",&live_enabled);
+                parse_status(dbuf,"live_warm",&live_warm);
+                atomic_store(&ml_status.live_ready,live_ready);
+                atomic_store(&ml_status.live_enabled,live_enabled);
+                atomic_store(&ml_status.live_warm,live_warm);
+                int heif_ready=0,heif_enabled=0;
+                parse_status(dbuf,"heif_ready",&heif_ready);
+                parse_status(dbuf,"heif",&heif_enabled);
+                atomic_store(&ml_status.heif_ready,heif_ready);
+                atomic_store(&ml_status.heif_enabled,heif_enabled);
                 /* 使用共同的 CLOCK_MONOTONIC 基准；重读同一份 status 不推迟倒计时。 */
                 long next_us=0;
                 if(running)parse_status_float_us(dbuf,"next_at",&next_us);
@@ -318,6 +394,13 @@ static void *report_worker(void *unused) {
             if(++status_fail>6) {   /* 6×500ms 无 status → daemon 不在了，状态归零 */
                 atomic_store(&ml_status.shoot_running,0);
                 atomic_store(&ml_status.shoot_next_us,0);
+                atomic_store(&ml_status.bracket_enabled,0);
+                atomic_store(&ml_status.bracket_running,0);
+                atomic_store(&ml_status.live_ready,0);
+                atomic_store(&ml_status.live_enabled,0);
+                atomic_store(&ml_status.live_warm,0);
+                atomic_store(&ml_status.heif_ready,0);
+                atomic_store(&ml_status.heif_enabled,0);
                 if(front_display)atomic_store(&ml_status.param_config_ready,0);
             }
             if(!req)atomic_store(&ml_status.shoot_busy,0);
@@ -379,6 +462,9 @@ static void attach_extension(void) {
     /* 哨兵初始化：enable_request=0 是合法值（关），不置 -1 的话每次 gui 重启
        worker 都会向 daemon 发一条 "enable 0"，静默关掉持久化配置 */
     atomic_store(&ml_status.enable_request,-1);
+    atomic_store(&ml_status.bracket_enable_request,-1);
+    atomic_store(&ml_status.live_enable_request,-1);
+    atomic_store(&ml_status.heif_enable_request,-1);
     if(ml_ui_prepare(front_display)) {atomic_store(&ml_status.error,2);menu_mode=0;return;}
     ml_prepare_log_preview(front_display);
     command_wake_fd=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);

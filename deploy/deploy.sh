@@ -168,16 +168,29 @@ install_payload ../gui/libmagiclapse_gui.so /data/magiclapse/libmagiclapse_gui.s
 install_payload ../gui/libmagiclapse_gui.so /data/magiclapse/libmagiclapse_gui_front.so 755
 install_payload ../daemon/camera_control.py /data/magiclapse/camera_control.py
 install_payload ../daemon/control_socket.py /data/magiclapse/control_socket.py
+install_payload ../daemon/photo_bracket.py /data/magiclapse/photo_bracket.py
+install_payload ../daemon/live_photo_pair.py /data/magiclapse/live_photo_pair.py
+install_payload ../daemon/live_photo_service.py /data/magiclapse/live_photo_service.py
+install_payload ../daemon/heif_grid.py /data/magiclapse/heif_grid.py
+install_payload ../daemon/heif_service.py /data/magiclapse/heif_service.py
+install_payload ../daemon/libmagiclapse_heif.so /data/magiclapse/libmagiclapse_heif.so 755
+install_payload ../daemon/libmagiclapse_live_photo.so /data/magiclapse/libmagiclapse_live_photo.so 755
+install_payload ../daemon/libmagiclapse_integer_sensor.so /data/magiclapse/libmagiclapse_integer_sensor.so 755
+install_payload ../daemon/libmagiclapse_integer_video.so /data/magiclapse/libmagiclapse_integer_video.so 755
+install_payload ../daemon/integer_fps_profiles.py /data/magiclapse/integer_fps_profiles.py
+install_payload ../daemon/magiclapse-live-mux /data/magiclapse/magiclapse-live-mux 755
 install_payload ../daemon/video_color.py /data/magiclapse/video_color.py
 install_payload ../daemon/magiclapse.py /data/magiclapse/magiclapse.py
 install_payload ../daemon/libmagiclapse_dlog.so /data/magiclapse/libmagiclapse_dlog.so 755
 install_payload dlog-runtime.sh /data/magiclapse/dlog-runtime.sh
+install_payload live-photo-runtime.sh /data/magiclapse/live-photo-runtime.sh
+install_payload integer-fps-runtime.sh /data/magiclapse/integer-fps-runtime.sh
 install_payload ../daemon/magiclapse.service /etc/systemd/system/magiclapse.service
 install_payload ../daemon/preview_compactor.py /data/magiclapse/preview_compactor.py
 install_payload ../daemon/magiclapse-preview.service /etc/systemd/system/magiclapse-preview.service
 gui_config install
 
-echo "== 4/5 start interval shooting, RAW-only, and recording color profiles"
+echo "== 4/5 start photo features and recording color profiles"
 adb -s "$SER" shell 'systemctl daemon-reload &&
     (systemctl is-enabled --quiet magiclapse.service || systemctl enable magiclapse.service) &&
     systemctl restart magiclapse.service && systemctl is-active --quiet magiclapse.service'
@@ -185,6 +198,8 @@ adb -s "$SER" shell 'set -e; umask 077; p=/data/magiclapse/preview-compaction.en
     test ! -L "$p"; if [ -e "$p" ]; then test -f "$p"; else : > "$p"; fi;
     systemctl restart magiclapse-preview.service; systemctl is-active --quiet magiclapse-preview.service'
 adb -s "$SER" shell "sh /data/magiclapse/dlog-runtime.sh $dlog_start_mode"
+adb -s "$SER" shell 'sh /data/magiclapse/live-photo-runtime.sh start'
+adb -s "$SER" shell 'sh /data/magiclapse/integer-fps-runtime.sh start'
 adb -s "$SER" shell 'set -e;
     umask 077; p=/data/magiclapse/dlog.enabled;
     test ! -L "$p"; if [ -e "$p" ]; then test -f "$p"; else : > "$p"; fi'

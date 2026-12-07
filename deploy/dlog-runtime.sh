@@ -4,6 +4,8 @@ set -eu
 conf=/run/systemd/system/qmmf-server.service.d/95-magic-action5-dlog.conf
 legacy=/run/systemd/system/dji_camera3.service.d/95-magic-action5-dlog.conf
 lib=/data/magiclapse/libmagiclapse_dlog.so
+fps_sensor=/data/magiclapse/libmagiclapse_integer_sensor.so
+fps_conf=/etc/systemd/system/qmmf-server.service.d/94-magic-action5-integer-fps.conf
 runtime=/run/magiclapse-dlog
 enabled=/data/magiclapse/dlog.enabled
 mode=${1:-start}
@@ -39,6 +41,29 @@ remove_override() {
         rm -f "$1"
     fi
 }
+
+write_override() {
+    preload="$lib:libqcom_adapter.so"
+    if [ -f "$fps_conf" ] && [ -r "$fps_sensor" ]; then
+        grep -qFx '# MagicAction5 integer fps' "$fps_conf"
+        preload="$fps_sensor:$preload"
+    fi
+    cat > "$conf" <<UNIT
+# MagicAction5 D-Log
+[Service]
+RuntimeDirectory=magiclapse-dlog
+RuntimeDirectoryMode=0700
+Environment="LD_PRELOAD=$preload"
+UNIT
+}
+
+if [ "$mode" = fps-compose ]; then
+    if [ -f "$conf" ]; then
+        grep -qFx '# MagicAction5 D-Log' "$conf"
+        write_override
+    fi
+    exit 0
+fi
 
 if [ "$mode" = rollback ] || [ "$mode" = recover ]; then
     if [ "$mode" = recover ]; then rm -f "$enabled"; fi
@@ -102,13 +127,7 @@ systemd-run --quiet --unit=magiclapse-dlog-restore --on-active=55s --timer-prope
     /bin/sh /data/magiclapse/dlog-runtime.sh recover
 systemctl is-active --quiet magiclapse-dlog-restore.timer
 rm -f "$runtime/ready" "$runtime/clog2-ready"
-cat > "$conf" <<'UNIT'
-# MagicAction5 D-Log
-[Service]
-RuntimeDirectory=magiclapse-dlog
-RuntimeDirectoryMode=0700
-Environment="LD_PRELOAD=/data/magiclapse/libmagiclapse_dlog.so:libqcom_adapter.so"
-UNIT
+write_override
 remove_override "$legacy"
 systemctl daemon-reload
 timeout 12 systemctl stop dji_camera3.service

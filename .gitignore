@@ -4,6 +4,7 @@
 # 编译产物
 *.o
 *.so
+/daemon/magiclapse-live-mux
 
 # Python 缓存
 __pycache__/
