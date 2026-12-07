@@ -12,11 +12,11 @@
 2. **编译并写入设备**（`gui/build.sh` → `deploy/deploy.sh`），在相机上实测验证
 3. **用户确认功能有效之后**，才把该功能写入 `docs/`
    —— 未通过用户验收的工作不预先写入文档，文档只记录已被真机确认的能力
-4. 任何时刻 `deploy/rollback.sh` 可一键恢复原厂
+4. `deploy/rollback.sh` 可停用附加功能并恢复原厂前后屏配置
 
 ## 既有纪律（不重复展开）
 
-- 设备写入审批、全量备份、固件冻结：`docs/research.md`
+- 设备写入审批、原始备份、固件冻结：`docs/device/safety.md`
 - 目录职责与快速开始：`README.md`
 - 相机 ADB serial `123456789ABCDEF`（另一台 Android 设备是 Pocket 4P 轨道，勿混）
 - `.agent-work/` 是会话工作区，永不入库

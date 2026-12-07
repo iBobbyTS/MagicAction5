@@ -1,6 +1,6 @@
-# Action 5 Pro 开发、部署与恢复手册
+# Action 5 Pro 工程模式与设备连接
 
-这是**唯一的现行执行入口**。研究历史见 [跟踪记录](./ACTION5_TRACK.md)，旧实现过程见 [历史复现记录](./ACTION5_REPRODUCTION.md)。不要把历史 A 槽模板、旧设置列表入口或截图调试命令拼进下面流程。
+首次取得工程 ADB、核对固件和重新取得访问都从这里开始。已有工程 ADB 时，跳到[核对设备](#核对root模式和两项固件指纹)，再进入[部署手册](../deployment/README.md)。首次操作应同时阅读[设备操作纪律](safety.md)。
 
 ## 范围、终点与执行纪律
 
@@ -12,10 +12,10 @@
 
 | 你现在的状态 | 使用路径 |
 |---|---|
-| 全原厂，devinfo 原始 0/0，尚未安装 | 从[准备主机](#准备主机和独立工作目录)开始，备份并取得工程访问，然后[全量部署](#全量部署) |
-| 工程 ADB 在线 | 核对相机身份和指纹后，按[部署方式](#部署方式)选择入口 |
+| 全原厂，devinfo 原始 0/0，尚未安装 | 从[准备主机](#准备主机和独立工作目录)开始，备份并取得工程访问，然后[全量部署](../deployment/README.md#全量部署) |
+| 工程 ADB 在线 | 核对相机身份和指纹后，按[部署方式](../deployment/README.md#部署方式)选择入口 |
 | 处于 `production` 且无 ADB，需要更新或回退 | [从日常模式重新取得工程访问](#从日常模式重新取得工程访问)，继续使用最初原始备份 |
-| 所有者明确要求切回日常模式 | [单独恢复原厂引导](#切回日常模式)，保留已装功能 |
+| 所有者明确要求切回日常模式 | [单独恢复原厂引导](recovery.md#切回日常模式)，保留已装功能 |
 | 锁状态、活动槽或原始备份来源不清楚 | 停止写入，先做只读调查；不把当前读回伪称原始备份 |
 
 ## 准备主机和独立工作目录
@@ -347,173 +347,6 @@ adb -s "$SER" shell sha256sum /usr/bin/dji_gui_on_disp0 /usr/lib/libdcam_camera_
 
 无ADB先检查当前枚举/启动状态，不刷userdata“开ADB”；指纹不匹配停止，不改闸绕过。
 
-## 部署方式
-
-| 路径 | 使用场景 | 部署后的访问 |
-|---|---|---|
-| [开发调试](#开发调试) | 已全量部署，只测试后屏插件 | 保留工程 ADB |
-| [全量部署](#全量部署) | 首次安装，或更新前后屏、后台、D-Log 库 | 保留工程 ADB |
-| [切回日常模式](#切回日常模式) | 所有者明确要求恢复原厂引导，保留功能 | 进入 `production`，常规 USB ADB 通常不可用 |
-| [应用层回退](#应用层回退) | 停用功能并恢复原厂前后屏插件 | 保留引导和锁状态 |
-| [恢复原始锁状态](#恢复原始锁状态) | 应用回退后，完整恢复本机原始引导和锁状态 | 恢复本机原始访问状态 |
-
-仓库没有已验证的 SD 卡、普通 USB 文件传输或 OTA 功能更新入口。USB 文件传输可取回照片、录像与启动取证。已在日常模式且无 ADB 时，先[重新取得工程访问](#从日常模式重新取得工程访问)。
-
-### 开发调试
-
-只在主机构建可运行 `bash gui/build.sh`，产出 GUI 与 D-Log 库。只改后屏时，相机空闲且已全量部署当前后台后，从项目根执行：
-
-```bash
-bash deploy/deploy.sh "$SER" --rear-gui-only
-```
-
-这一分支只写入后屏插件并尝试重载后屏，写入的插件会保留在设备上。若相机是在充电引导后熄屏，脚本仅写入插件，在下次后屏 GUI 启动时加载。前屏、后台或 D-Log 库有改动时用全量部署。
-
-部件级调试还有两个入口。[D-Log 运行时脚本](../deploy/dlog-runtime.sh)负责加载和重载已安装的相机运行时，`refresh` 会检查相机空闲，必要时重启相机服务。[RAW 预览压缩脚本](../deploy/preview-compaction.sh)支持单独检查、首次安装和启停预览压缩服务。两者平时随全量部署处理。
-
-### 全量部署
-
-工程 ADB 的设备身份、root 和固件指纹已核对即可进入本节。相机应空闲，后屏处于亮屏取景。若这次要替换正在使用的 D-Log 库，先从相机菜单选回一个原厂色彩档。
-
-部署脚本初始化所需目录。它核对前后屏原厂插件配置的 SHA-256，首次安装自动保存本机原件，然后只替换两份配置各自的 `gui_image_loader_create` 项。更新时复用已验证的原厂备份，遇到未知配置会退出。已有安装可在更新前保存现有用户配置和前后屏配置供对照，并记录间隔开关与秒数、仅 RAW 和 D-Log 的选中状态。
-
-在项目根运行以下命令。沿用准备阶段的 `SER`、`ZIG` 和工作目录 `CASE`。脚本会核对固件、相机空闲、可用内存和温度，部署双屏与三个功能，并在需要时只清除禁止待机调试位 `0x40000`。该位曾导致待机请求约十秒后超时重启；做调试时也应保持该位为 0。
-
-```bash
-cd "$ROOT"
-mkdir -p "$CASE/logs"
-export ZIG_GLOBAL_CACHE_DIR="$CASE/cache/zig-global"
-export ZIG_LOCAL_CACHE_DIR="$CASE/cache/zig-local"
-if bash deploy/deploy.sh "$SER" > "$CASE/logs/deploy.log" 2>&1; then
-    printf '0\n' > "$CASE/logs/deploy.exitcode"
-else
-    rc=$?; printf '%s\n' "$rc" > "$CASE/logs/deploy.exitcode"
-    cat "$CASE/logs/deploy.log"; exit "$rc"
-fi
-cat "$CASE/logs/deploy.log"
-```
-
-[构建脚本](../gui/build.sh) 生成 GUI 和 D-Log 两个库。保留部署日志并核对已装文件的哈希。两份屏幕插件应匹配同一份主机 GUI 产物。
-
-```bash
-python3 - <<'PY'
-from pathlib import Path
-import os,hashlib
-root=Path(os.environ['ROOT'])
-for rel in ['gui/libmagiclapse_gui.so', 'daemon/libmagiclapse_dlog.so',
-            'daemon/magiclapse.py', 'daemon/camera_control.py', 'daemon/control_socket.py',
-            'daemon/video_color.py', 'daemon/preview_compactor.py']:
-    p=root/rel; print(hashlib.sha256(p.read_bytes()).hexdigest(),rel)
-PY
-adb -s "$SER" shell 'cd /data/magiclapse && sha256sum libmagiclapse_gui.so libmagiclapse_gui_front.so libmagiclapse_dlog.so magiclapse.py camera_control.py control_socket.py video_color.py preview_compactor.py'
-adb -s "$SER" shell 'for status in /run/magiclapse-gui/status.json /run/magiclapse-gui-front/status.json /run/magiclapse/status.json; do cat "$status" && echo; done'
-```
-
-预期：GUI `attached=1,error=0`，daemon运行但未主动拍摄。**GUI的`shutter`是钩子安装布尔值，不是按键次数**；物理按键路径看daemon的KEY_RECORD启停日志。面板关闭时 `param/photo=0` 正常。
-
-`/etc`为automount overlay，不能只看`enable`就断言冷启动可靠。现有插件worker会幂等start daemon，不要另造启动框架。
-
-### 重启后验收
-
-先确认无拍摄、媒体保存完成；Mac挂着相机盘时先安全弹出。重启只发一次，ADB断线期间读取失败不意味着重启失败，不反复重启去迎合脚本。
-
-```bash
-adb -s "$SER" shell cat /proc/sys/kernel/random/boot_id
-adb -s "$SER" shell 'set -e; sync; reboot'
-# 等相机正常启动、目标ADB重新在线；不要手动systemctl start来“验证自启”。
-adb -s "$SER" shell cat /proc/sys/kernel/random/boot_id
-adb -s "$SER" shell getprop persist.dji.gst_frwk.debug
-adb -s "$SER" shell 'for status in /run/magiclapse-gui/status.json /run/magiclapse-gui-front/status.json /run/magiclapse/status.json; do cat "$status" && echo; done'
-```
-
-核对工程 ADB 恢复、新 `boot_id` 不同、禁止待机位仍为 0（或本来未配置），以及前后屏插件和后台自行恢复。先核对已保存的开关、间隔及色彩选择，再手动切换做功能测试。
-
-实拍前先确认内部媒体已挂载且可用空间至少1GB；不足先由用户备份/整理，不为测试自动删照片：
-
-```bash
-adb -s "$SER" shell df -k /mnt/media_rw/emulated
-```
-
-- **间隔拍摄**。在普通拍照参数面板检查前后屏入口和设置，按实体快门启停，检查连续照片的稳态间隔。首拍由原生完成，停拍可能多一张原生照片。间隔开关打开时，再确认视频档实体快门仍正常启停录像。
-- **仅 RAW**。用两块屏的原生格式菜单验证选择及持久化。实拍应保留约 80 MB 的 DNG 和机内预览 JPEG。
-- **D-Log**。在已验证的普通 Video Pro 4K59.94 档检查前后屏原生色彩菜单和「预览还原」开关。录制短片核对 HEVC Main10 和完整解码。
-
-验收完成后保持工程 ADB 在线。若只是部署或继续开发，到这里结束。
-
-## 切回日常模式
-
-**只有设备所有者明确要求切回日常模式并单独批准引导写入时，才执行本节。** 正常开发与部署在工程 ADB 下完成验证后结束。
-
-### 一次性启动取证
-
-若计划切回日常模式，在工程 ADB 在线时安装 [boot-evidence.sh](../deploy/boot-evidence.sh) 和 [drop-in](../deploy/boot-evidence.conf)，用于核对切换后的启动模式和属性。它们读事实后退出，不连接camera API，不常驻、不从媒体读指令；取证失败不能阻止daemon启动。
-
-```bash
-adb -s "$SER" shell 'set -e; mkdir -p /etc/systemd/system/magiclapse.service.d /data/magiclapse/boot-evidence; chmod 700 /data/magiclapse/boot-evidence'
-adb -s "$SER" push "$ROOT/deploy/boot-evidence.sh" /data/magiclapse/boot-evidence.sh
-adb -s "$SER" push "$ROOT/deploy/boot-evidence.conf" /etc/systemd/system/magiclapse.service.d/boot-evidence.conf
-adb -s "$SER" shell 'set -e; chmod 644 /data/magiclapse/boot-evidence.sh /etc/systemd/system/magiclapse.service.d/boot-evidence.conf; /bin/sh -n /data/magiclapse/boot-evidence.sh'
-```
-
-它按boot_id保存 `/data/magiclapse/boot-evidence/boot-UUID.txt`，内部媒体已挂载时复制到 `DCIM/MAGICLAPSE_BOOT_UUID.txt`。**完整性标记只是写到末尾，不代表每个读数有效**，必须检查实际字段。记录含机身身份，勿随照片公开分享；本机已验终态保留这两项诊断。可选不安装，但此时不能宣称用本文方法证明了无ADB的production/属性状态。
-
-### 在工程态验证启动记录导出
-
-启动记录私有原件可先用ADB读取。媒体可用后手动再运行同一只读脚本可补导出已存在的原件；**它不重采集同boot_id，改属性后必须新boot验证，不能拿旧原件当新值**。
-
-```bash
-adb -s "$SER" shell 'set -e; /bin/sh /data/magiclapse/boot-evidence.sh; sync'
-```
-
-人工选USB“文件传输”，从Mac实际相机卷的DCIM读取 `MAGICLAPSE_BOOT_当前UUID.txt`，保存到CASE；核对boot_id、工程模式和属性禁待机位为0，以及与私有原件一致。Mac不一定已经挂载，USB识别到相机/进入选择框不算文件传输成功；不要猜固定卷名或用文件修改时间代替boot_id。
-
-无新记录、媒体未挂载、字段失败，就先停在工程态排查。不要恢复原厂ABL后才发现没有取证路径，也不要为抓屏再次打开禁止待机位。
-
-### 仅恢复原厂 ABL
-
-这一步保留已装功能、用户配置和 devinfo 锁状态。Mac 先安全弹出相机盘。工程ADB在线时可单次尝试 `adb -s "$SER" reboot edl`（本机已验证），必须实际看到9008并核对身份；不支持就停止该尝试，改人工工程线，不把ADB消失当进入EDL。
-
-重进EDL后：重读GPT并确认活动B/布局；本机原始备份清单仍匹配、双份可用。当前ABL必须匹配工程镜像，devinfo匹配本机unlocked副本；每个临时读回使用未存在的新文件名，不覆盖前次证据。
-
-```bash
-"$EDL_PY" "$EDL_REPO/edl.py" r abl_b,devinfo \
-    "$READS/before-stock-abl.bin,$READS/before-stock-devinfo.bin" \
-    --memory=ufs --lun="$LUN" --loader="$LOADER"
-cmp "$READS/before-stock-abl.bin" "$FACTORY_ABL"
-cmp "$READS/before-stock-devinfo.bin" "$CASE/devinfo-unlocked.bin"
-# 人工单独批准：仅写回本机最初的活动B槽ABL，不写devinfo。
-"$EDL_PY" "$EDL_REPO/edl.py" ws "$ABL_START" "$BACKUP/lun4/abl_b.bin" \
-    --memory=ufs --lun="$LUN" --loader="$LOADER"
-"$EDL_PY" "$EDL_REPO/edl.py" r abl_b,devinfo \
-    "$READS/stock-abl.bin,$READS/stock-devinfo.bin" \
-    --memory=ufs --lun="$LUN" --loader="$LOADER"
-cmp "$READS/stock-abl.bin" "$BACKUP/lun4/abl_b.bin"
-cmp "$READS/stock-devinfo.bin" "$READS/before-stock-devinfo.bin"
-"$EDL_PY" "$EDL_REPO/edl.py" reset --resetmode=reset --loader="$LOADER"
-```
-
-两项都逐字节匹配才启动。**不执行恢复锁定/fastboot lock，不停用MagicLapse，不还原用户配置，不把属性设回0x40000**。常规USB ADB此后可能不枚举，这不是失败，也不是production证明。
-
-### 日常模式验收
-
-先正常启动，不拍摄；USB文件传输取回**新boot_id**的文本。必须实际看到：
-- `mp_state=production`、`androidboot.secure_debug=0`；
-- 禁止待机属性位为0；若空且已确认是原厂未设置默认，按未设置记录，不伪填0；
-- 开机取证在新启动自动产生、界面入口/“开 / 20秒”自己保留。不能手动补开启后再说配置持久。
-
-本机已验新记录：冷开机的production/debug0/vbat_mode、属性0；当前devinfo仍1/1。`secure_debug=0`不等于全机无root进程，原厂GUI/unit本来以root运行。
-
-最终依次进行下列人工验收，并把观察与照片分开保存：
-1. Mac安全弹出相机盘，再拔插USB选择**仅充电**；确保没有挂载的数据盘。普通拍照参数面板确认原配置保留，按快门做至少3次的20秒间隔拍摄，再按一次停止，等5秒保存。
-2. USB仍接着且仅充电，从唤醒拍摄页长按电源关机，至少60秒不按键。只显示充电图标/动画可以；不得完整重启或自动回拍摄页。
-3. 正常开机/唤醒回拍摄页，再拔USB；保持电池装着，长按关机观察至少60秒。**保持期不能取电池，否则会掩盖自启。**
-4. 只有纯电池保持通过，才取下电池5秒、装回并正常开机；检查入口/开关/间隔自动保留。
-5. 最后普通文件传输取回新启动文本及照片，确认实际模式/属性和JPG尺寸、配对DNG、稳态时间差。若走原厂休眠恢复而boot_id未变，不能冒充又一次新的Linux初始化。
-
-短按电源是待机；待机黑屏先唤醒，不能直接长按后把黑屏当关机。**ADB断开、屏幕黑或充电图标均不是单独的断电证据**。任一项失败就保留现场，不重复随机按键、刷写或relock。
-
-日常正常开机后从上述参数面板使用MagicLapse，无需电脑常驻。已验范围为停止拍摄后的关机；拍摄中关机、长期耐久/功耗、其他固件、relock后保留应用均未验证。
-
 ## 从日常模式重新取得工程访问
 
 当前production没有ADB时，先保存现有照片/日志与最初原件。**下面第一块仅适用于曾按本手册创建过env的安装。** 不要重跑“创建初装目录/读取原始备份”，而是在项目根加载最初env，再建立新的维护工作区；沿用经过校验的工具和**最初BACKUP**。若没有这个env，使用紧随其后的“已有旧档案”分支，两个分支只选一个：
@@ -576,65 +409,4 @@ chmod 700 "$CASE"
 
 按“生成两字节解锁副本”代码从最初0/0原件在新CASE重建供比较的1/1文件，**不执行写devinfo小节**。人工进入EDL，执行“绑定正确设备和当前B槽”的整块命令，清旧变量、建新READS、重读GPT。当前ABL应等于本机原始B备份，devinfo应等于刚生成的unlocked副本；另行批准后仅按“写工程ABL”方法临时取得ADB。
 
-工程 ADB 恢复后，[核对设备身份、root、模式和固件指纹](#核对root模式和两项固件指纹)，再按目的选择[全量部署](#全量部署)或[应用层回退](#应用层回退)。默认保留新取得的工程 ADB。
-
-## 应用层回退
-
-这是应用层动作，需要 root ADB。处于 `production` 且无 ADB 时，先[重新取得工程访问](#从日常模式重新取得工程访问)。
-
-脚本核对前后屏原厂配置和相机空闲状态。相机空闲并获批准后执行，随后核对两块屏的插件配置均为原厂，且两项附加服务均处于停止状态。
-
-```bash
-cd "$ROOT"
-bash deploy/rollback.sh "$SER"
-adb -s "$SER" shell sha256sum /etc/disp0_plugins_config.json /etc/disp1_plugins_config.json
-adb -s "$SER" shell systemctl show magiclapse.service magiclapse-preview.service -p Id -p LoadState -p ActiveState
-```
-
-确认两个哈希与本机原厂备份一致、服务 `ActiveState=inactive`，且界面上的 MagicLapse 入口已消失。应用层回退到此结束，保留现有引导、锁状态、调试属性、照片和程序文件。
-
-## 恢复原始锁状态
-
-仅在所有者明确要求完整恢复时执行。先在工程态完成[应用层回退](#应用层回退)，确认备份可用。
-
-进入EDL后重新核对身份/GPT、建立新READS目录并确认原始备份清单。先单独批准原厂ABL这一笔，执行下列完整块；它**不含reset**，避免在两笔之间意外离开EDL：
-
-```bash
-"$EDL_PY" "$EDL_REPO/edl.py" r abl_b "$READS/before-original-runtime-abl.bin" \
-    --memory=ufs --lun="$LUN" --loader="$LOADER"
-cmp "$READS/before-original-runtime-abl.bin" "$FACTORY_ABL"
-"$EDL_PY" "$EDL_REPO/edl.py" ws "$ABL_START" "$BACKUP/lun4/abl_b.bin" \
-    --memory=ufs --lun="$LUN" --loader="$LOADER"
-"$EDL_PY" "$EDL_REPO/edl.py" r abl_b "$READS/original-runtime-abl-before-lock.bin" \
-    --memory=ufs --lun="$LUN" --loader="$LOADER"
-cmp "$READS/original-runtime-abl-before-lock.bin" "$BACKUP/lun4/abl_b.bin"
-```
-
-匹配后，保持EDL，**另行批准原始devinfo这一笔**，再执行：
-
-```bash
-"$EDL_PY" "$EDL_REPO/edl.py" r devinfo "$READS/before-original-lock.bin" \
-    --memory=ufs --lun="$LUN" --loader="$LOADER"
-cmp "$READS/before-original-lock.bin" "$CASE/devinfo-unlocked.bin"
-# 仅恢复本机最初0/0原件；不是手工造一份“清0”的文件。
-"$EDL_PY" "$EDL_REPO/edl.py" ws "$DEVINFO_START" "$BACKUP/lun4/devinfo.bin" \
-    --memory=ufs --lun="$LUN" --loader="$LOADER"
-"$EDL_PY" "$EDL_REPO/edl.py" r abl_b,devinfo \
-    "$READS/original-runtime-abl.bin,$READS/original-runtime-devinfo.bin" \
-    --memory=ufs --lun="$LUN" --loader="$LOADER"
-cmp "$READS/original-runtime-abl.bin" "$BACKUP/lun4/abl_b.bin"
-cmp "$READS/original-runtime-devinfo.bin" "$BACKUP/lun4/devinfo.bin"
-"$EDL_PY" "$EDL_REPO/edl.py" reset --resetmode=reset --loader="$LOADER"
-```
-
-原厂GUI、daemon停用、原始ABL与原始0/0均确认后，观察正常启动/关机。自有文件/照片仍可能留在userdata/媒体，**不是全盘擦除或逐字节出厂镜像**。不以`fastboot flashing lock`替代上述已验证同机原件回退，不刷userdata或系统分区“清理”。
-
-若只有EDL可用且无法取得合法root修正用户态配置，或回读/引导仍异常：保留所有原件与现场，停止扩大写入；本手册不承诺任意砖机/GPT/系统分区救援。
-
-## 版本和证据边界
-
-当前整套应用已在工程态验证部署、重启恢复、前后屏操作与实拍。原厂 ABL 下保留应用、清除 `0x40000` 后双供电关机保持 60 秒和断电重开，已有早期 MagicLapse 间隔拍摄版本的实测记录。当前整套版本的 `production` 冷启动和实拍待复验。见[历史验收记录](./ACTION5_TRACK.md)。
-
-两份公开诊断文件来自已实机版本，脚本SHA256为 `9d8462bcd67500f8fd5c7212d7a1282e79f4e79c21347deb1568e4011acb52e5`，drop-in为 `3b9fd0c01352d37e2696ad4ec04380f29bef86ef726ad036cc214c82e360b56f`。它们不是功能依赖或新的root控制通道。
-
-敏感原始备份、日志和运行证据保存在本机或外置盘。正式源码、操作说明和只读诊断随同一版本保存。
+工程 ADB 恢复后，[核对设备身份、root、模式和固件指纹](#核对root模式和两项固件指纹)，再按目的选择[全量部署](../deployment/README.md#全量部署)或[应用层回退](../deployment/README.md#应用层回退)。默认保留新取得的工程 ADB。

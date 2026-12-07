@@ -1,12 +1,12 @@
-# Action 5 Pro（AC204）轨道 A 实验记录（living doc）
+# Action 5 Pro 实验流水（2026-11）
 
-> **历史实验流水，不是现行执行入口。** 实际操作统一按 [操作手册](./ACTION5_RUNBOOK.md)。
+> **历史实验流水。** 当前操作见[工程模式](../../device/README.md)和[部署手册](../../deployment/README.md)。
 > 本文按时间保留研究目标、失败尝试及后续修正；早期“当前任务”和接口判断不代表最新状态，
-> 最新已验结果见文末的持久调试位清理记录。风险规范见 [research.md](./research.md)。
+> 11 月的关机根因与量产态验收见本文末尾的持久调试位记录。当前风险约定见[设备操作纪律](../../device/safety.md)。
 > 原始日志/底稿在本机私有工作区，不入库，也不再作为新手册的必需依赖。
 > 相机 ADB 序列号 `123456789ABCDEF`，设备指纹和EDL身份仍须逐次核对。
 
-2026-12-05 的 4K D-Log 曲线实拍、原厂预览还原与双机色卡方案见 [Action 5 原生 D-Log 研究记录](./ACTION5_NATIVE_DLOG.md)。
+2026-12-05 的 4K D-Log 曲线实拍、原厂预览还原与双机色卡方案见 [Action 5 原生 D-Log 研究记录](../dlog.md)。
 
 ## 1. 当前任务：延时模式增加「仅 RAW（不出视频）」格式（2026-11-14 用户设定）
 
@@ -78,7 +78,7 @@ getter/setter（`_cs_topmode_timelapse_get_p_storage_format`、
 | R1 运行时 SET | root 直连 @/duss/mb socket 发隐藏值（迁移 4P 的 DUML 知识，4P 延时格式 SET=0x02/0x6C）| 最低：不改任何文件，可读回恢复 |
 | R2 capability 白名单 | remount rw → capability.json 加值 → UI 原生出选项 | 中：改 /system 文件（先备份，OTA 可能覆盖）|
 | R3 组合 RAW-only | format=1 + timelapse stills=RAW（若两旋钮独立）| 同 R1，需实验证明耦合关系 |
-| ~~R4 引擎补丁~~ | 改 libdcam 二进制 | 违反 research.md 原则，不做 |
+| ~~R4 引擎补丁~~ | 改 libdcam 二进制 | 与[当时制定的原则](initial-plan.md)相悖，未执行 |
 
 ## 4. 实验结果（2026-11-14 下午，全部真机）
 
@@ -262,7 +262,7 @@ OsmoApp → MenuLayer → ImageSetting::ImageSettingPage      ← 懒创建（�
 `showparam` / `hideparam`（面板 ShowThisPage/HideThisPage，需页面已懒创建）、
 `noaod` / `resumeaod`（藏/恢复 AOD 层）、status.json 新字段 `param`/`pclicks`
 
-**📖 复现指南：[ACTION5_REPRODUCTION.md](./ACTION5_REPRODUCTION.md)**（全过程+命令+方法+踩坑，
+**📖 复现指南：[早期实现过程](early-implementation.md)**（全过程+命令+方法+踩坑，
 从解锁到 GUI 面板的独立复现文档）
 
 ### 开关切换 + 真实启停 + 状态持久化（2026-11-14 深夜二期，用户验收通过）
@@ -339,11 +339,9 @@ OsmoApp → MenuLayer → ImageSetting::ImageSettingPage      ← 懒创建（�
   恢复 = 用户在参数面板把格式切回 RAW+JPEG。daemon 已带 3 次重试 + 明确失败文案
 - prepare 失败时 daemon 写 state 文案到 status.json，GUI 大面板可见
 
-### 回滚（恢复原厂 UI，一条命令级）
-```
-cp /data/local/tmp/disp0_plugins_config.json.bak /etc/disp0_plugins_config.json
-systemctl restart gui.service && systemctl disable --now magiclapse.service
-```
+### 回滚
+
+此时的实验回退只恢复后屏。当前由[应用层回退](../../deployment/README.md#应用层回退)恢复两块屏的原厂配置并停用附加功能。
 
 ## 14. 选项仅普通拍照模式显示——档位门控（2026-11-14 五期，用户验收通过）
 
@@ -495,7 +493,7 @@ ImageSettingPage 同级）：顶部 MiniStatusWin ×2、中部 SmartList ×2 叠
 
 ### 当时处置与终态
 - 代码保存于 `9613191`；设备工件、EDL 工具和本机/外置盘双备份均已保存并校验。
-- [回退脚本](../deploy/rollback.sh) 恢复原厂插件配置并停用 daemon；原始 ABL/devinfo
+- [回退脚本](../../../deploy/rollback.sh) 恢复原厂插件配置并停用 daemon；原始 ABL/devinfo
   写后逐字节回读通过。2026-11-14 当时设备回到全原厂、MagicLapse 停用。
 - **2026-11-15 后续单变量对照证明原厂 ABL 也会复现；清理禁止待机调试位后，工程态
   和 production 均通过关机保持。最新设备不是上述全原厂终态，详见下节。**
@@ -520,7 +518,7 @@ ImageSettingPage 同级）：顶部 MiniStatusWin ×2、中部 SmartList ×2 叠
 
 临时工程 ADB 实时读到的值确为 `0x40000`。记录原值后仅清除该位，计算
 `new = old & ~0x40000`，本机得到 `0x0`；其余位保留。完整重启后回读仍为0。
-没有修改 [daemon](../daemon/magiclapse.py)、[GUI 功能源码](../gui/plugin.c)、PMIC或看门狗；
+没有修改 [daemon](../../../daemon/magiclapse.py)、[GUI 功能源码](../../../gui/plugin.c)、PMIC或看门狗；
 **清位对照期间** devinfo 一直保持1/1，未再次改变。也没有增加开机强制改属性的常驻修复进程。
 
 清理后的系统日志有正证据：`OV50H40` 释放、`global_lock[2]=0`、正常 `Do system suspend`

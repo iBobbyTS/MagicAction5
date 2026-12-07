@@ -1,12 +1,12 @@
 # Action 5 Pro（AC204）开发过程与历史方案
 
-> **本文件不是现行执行手册。唯一操作入口是 [ACTION5_RUNBOOK.md](./ACTION5_RUNBOOK.md)。**
+> **早期实现归档。** 当前操作见[工程模式](../../device/README.md)和[部署手册](../../deployment/README.md)。
 > 下文阶段章节含已撤销的设置列表入口、早期构建路径和实验步骤；保留用于溯源，不从头复制执行。
 > 当前有效入口是普通拍照的拍摄参数面板，初次安装、属性清理和回退按新手册执行。
 
-> 本文记录 MagicAction5 轨道 A 的工作过程：2026-11-14 开发，2026-11-15 完成关机修正
-> 与原厂量产引导下的保留验证。实验流水见 [ACTION5_TRACK.md](./ACTION5_TRACK.md)。
-> [回退脚本](../deploy/rollback.sh) 恢复原厂 GUI 配置并停用 daemon，不等于自动恢复引导或锁状态。
+> 本文记录 Action 5 Pro 的工作过程：2026-11-14 开发，2026-11-15 完成关机修正
+> 与原厂量产引导下的保留验证。实验流水见 [实验流水](experiments.md)。
+> [回退脚本](../../../deploy/rollback.sh) 恢复原厂 GUI 配置并停用 daemon，不等于自动恢复引导或锁状态。
 >
 > **实测环境**：DJI Osmo Action 5 Pro（AC204）· 固件 **10.00.16.13** · 高通二代 W232 工程线
 > （Type-C 带按钮）· macOS。本机结果不自动代表其他固件、恢复锁状态后的组合或其他平台。
@@ -48,7 +48,7 @@
 
 **要点（与公开教程的差异）**：
 1. 工具锁定 `bkerler/edl@2f8e89a`；firehose 用红魔 8 Gen2 的 devprg（同 SM8550），
-   工厂 ABL 恰好 1 MiB。两个文件哈希见 RUNBOOK。
+   工厂 ABL 恰好 1 MiB。两个文件哈希见[工程模式手册](../../device/README.md#工具来源与版本)。
 2. **本机活动槽是 B**（教程作者为 A；GPT 属性 priority 15/successful 可判断）。适配方案：
    工厂 ABL 写 **abl_b（LUN4 扇区 190279，256 扇区）**——写非活动槽无效，切槽反而危险。
    devinfo 写入与槽无关（LUN4 扇区 239752，1 扇区）。
@@ -133,7 +133,7 @@ create → amount(必须=1) → connect(0) → 调用 → destroy；结构体 ge
 ### 6.1 机制（早期设置列表方案，保留用于溯源）
 
 > 下述设置列表插入、偏移与后面的 `settings/entry` 命令是历史方案，入口已撤销。
-> 当前只从普通拍照参数面板进入；构建、首次安装与验证统一看 [现行手册](./ACTION5_RUNBOOK.md)，
+> 当前只从普通拍照参数面板进入；构建、首次安装与验证统一看 [现行手册](../../deployment/README.md)，
 > 不手工复用本节旧地址或把它当作当前部署步骤。
 
 ```
@@ -151,28 +151,11 @@ SETTINGS_ITEM=0x1568、SETTINGS_LOAD_SLOT=0x1770、SETTINGS_INDEX=0x1ab4、
 SETTINGS_NATIVE_COUNT=0x2860、LIST_COUNT=0x6b8、ITEM_REFRESH_SLOT=0x1a0；
 方向字段 root+0x4cd0；列表项 P2_Option=0x12（主文字|右箭头）。
 
-### 6.2 构建（macOS 上交叉编译）
+### 6.2 构建与部署
 
-```bash
-curl -L https://ziglang.org/download/0.16.0/zig-aarch64-macos-0.16.0.tar.xz | tar xJ
-build-tools/zig-0.16.0/zig cc -target aarch64-linux-gnu.2.35 -std=c11 -O2 -fPIC -shared \
-  -fvisibility=hidden -mbranch-protection=standard -Wall -Wextra -Werror \
-  -Wl,-z,relro,-z,now,-z,nodelete,-Wl,--no-undefined \
-  -o libmagiclapse_gui.so plugin.c sha256.c ui.c -ldl -pthread
-```
+早期实验只加载后屏插件。现行[全量部署](../../deployment/README.md#全量部署)从主机构建并自动备份和配置前后屏。
 
-### 6.3 部署（四步）
-
-```bash
-adb push libmagiclapse_gui.so magiclapse.py /data/magiclapse/
-# ① daemon systemd 单元（/etc/systemd/system/magiclapse.service，enable --now）
-# ② 备份并改 /etc/disp0_plugins_config.json：
-#    gui_image_loader_create 条目 plugin→/data/magiclapse/libmagiclapse_gui.so
-#    parameter=["image_loader_id=1;","ac_mode=menu;","ac_state=/run/magiclapse-gui;"]
-adb shell 'systemctl restart gui.service'
-```
-
-### 6.4 无接触验证通道（不用手指即可全流程验收）
+### 6.3 无接触验证通道（不用手指即可全流程验收）
 
 ```bash
 # GUI→插件命令文件（/run/magiclapse-gui/command）：
@@ -184,13 +167,13 @@ echo dump > …       # 导出对象树 tree.txt（含每个控件 bounds）
 # 抓屏：action-control 的 tools/gui_display.py --capture（DMA 图层直读 PNG）
 ```
 
-### 6.5 踩坑记录（按时间序）
+### 6.4 踩坑记录（按时间序）
 
 1. **AOD 息屏污染抓屏与遗留调试位**：历史上曾用
    `setprop persist.dji.gst_frwk.debug 0x40000` 禁 camera standby。**不要将它作为日常步骤，
    也不要在截图后遗留。** 2026-11-15 日志与真机对照确认，残留此位会导致相机锁不释放、
    S3超时后主动重启；只清该位、重启后，保留 MagicLapse 的工程态与 production 均能关机保持。
-   取证需记录原值并及时恢复，不为截图再次常驻禁止待机；详细验收见 [跟踪记录](./ACTION5_TRACK.md)。
+   取证需记录原值并及时恢复，不为截图再次常驻禁止待机；详细验收见 [跟踪记录](experiments.md)。
 2. **面板被模式切换连坐**：初版挂设置页，daemon 切照片模式时设置页关闭→面板消失。
    修复：挂 **liveview 层**（跨转场常驻），且 `detach_menu` 不再联动隐藏面板。
 3. **liveview 层对象转场时重建**：面板对象被摘除但状态仍是 panel=1（悬空指针）。
@@ -218,9 +201,7 @@ echo dump > …       # 导出对象树 tree.txt（含每个控件 bounds）
 
 ## 附录 B：回滚与升级风险
 
-- **恢复原厂 UI**：`cp /data/local/tmp/disp0_plugins_config.json.bak /etc/disp0_plugins_config.json
-  && systemctl restart gui.service && systemctl disable --now magiclapse.service`
-- **恢复锁定**：工程线进 9008 → 写回备份 abl_b → 写回原始 devinfo（RUNBOOK §8）
+- 当前入口见[应用层回退](../../deployment/README.md#应用层回退)和[恢复原始锁状态](../../device/recovery.md#恢复原始锁状态)。
 - **OTA 风险**：①升级可能覆盖活动槽 ABL → ADB 消失（勿盲刷，先进 9008 核对）；
   ②GUI 二进制指纹变化 → 插件自动退回原厂行为（安全，功能失效需重适配）；
   ③libdcam 哈希变化 → daemon 的 ABI 闸会拒绝运行。

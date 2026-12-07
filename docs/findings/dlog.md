@@ -1,14 +1,14 @@
 # Action 5 原生 D-Log 研究记录
 
-更新于 2026-12-05。参考提交 `16087bfc91c3bcd33170b9e8ff186eab319405f2`。设备为 Osmo Action 5 Pro（AC204），传感器调校为 OV50H40。相机的 CamX、CHI override 和 Chromatix 文件均与本机固件副本核对过 SHA-256。
+更新于 2026-12-06。参考提交 `16087bfc91c3bcd33170b9e8ff186eab319405f2`。设备为 Osmo Action 5 Pro（AC204），传感器调校为 OV50H40。相机的 CamX、CHI override 和 Chromatix 文件均与本机固件副本核对过 SHA-256。
 
 ## 2026-12-06 实装结果
 
 5600 K 双机色卡采集和离线拟合已完成。留出曝光的 10-bit YCbCr 绝对误差中位数为 2.72 码。该结果来自两机原片的离线对照，实装后另以固定曝光的场景做了原厂、候选、原厂三段对照。
 
-真机在普通 Video Pro 的 4K59.94 档以原厂 D-Log M 为载体，在主录像 ISP 内应用校准曲线和色彩矩阵，原厂 HEVC Main10 接手编码。前后屏实测「预览还原」开关前后背光均为 96/255。已验证的手动加载只对当次开机有效。
+真机在普通 Video Pro 的 4K59.94 档以原厂 D-Log M 为载体，在主录像 ISP 内应用校准曲线和色彩矩阵，原厂 HEVC Main10 接手编码。前后屏实测「预览还原」开关前后背光均为 96/255。本节记录的早期手动加载仅在当次开机有效。后来，全量部署已经验证工程态重启自动加载和恢复已选 D-Log，操作见[部署手册](../deployment/README.md#重启后验收)。
 
-## 2026-12-05 基线与目标
+## 2026-12-05 历史基线与目标
 
 - 已部署的 D-Log 用 HLG 当载体，在原厂 Main10 编码之前取得未编码的线性存储 P010 帧，由 CPU 反解原厂 HLG 曲线、转换色域并应用 D-Log 曲线。现行入口限制为普通 Video Pro 的 1920×1080、`30000/1001` fps。实验片 `0040` 完整解码 37 帧，MP4 的 `nclx` 为 `2,2,1`、有限范围。原生色彩菜单及参数栏已能显示 `D-Log`。相关提交为 `b0300f4`、`92a1ded`。原始证据见本机 `.agent-work/debug/action5-dlog-integration/`。
 - 下一版以原厂 D-Log M 为底层载体。色域和曲线放在 ISP 参数阶段，帧沿原厂 10-bit UBWC 路径进入 Main10 编码器。屏幕采用原厂 D-Log M 显示路径，色彩菜单保留「预览还原」。
@@ -63,4 +63,4 @@ REA 7.0.0 已在 Codex 启用。通过安装版 MCP 配合 Ghidra 12.2 和 JDK 2
 | `.agent-work/debug/20261205-205738Z-action5-native-dlog-recording/evidence/` | `direct-tuning-initial.json`、`dlogm-curve-aba.jsonl`、`verified-dlogm-isp-clips.json`、`preview-recovery-system-events.txt`、`preview-settings-verified.jsonl`、`verified-dlogm-color-bridge.json` |
 | `.agent-work/tmp/action5-dlog-route/` 与 `.agent-work/tmp/action5-dlog-direct-codec2-join/` | 原厂图节点、HAL 录像端口及 QMMF 与 Codec2 的同帧交接 |
 
-原始固件、测试片、截图和调试脚本保存在本机私有工作区。设备操作、备份和回滚继续按[项目风险约定](./research.md)与[操作手册](./ACTION5_RUNBOOK.md)执行。
+原始固件、测试片、截图和调试脚本保存在本机私有工作区。设备操作、备份和回滚继续按[项目风险约定](../device/safety.md)与[操作手册](../deployment/README.md)执行。

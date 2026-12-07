@@ -1,6 +1,6 @@
 # DJI Osmo Action 5 Pro 40MP Timelapse / Intervalometer 开发计划
 
-> 本文件是[双轨项目](./TRACKS.md)中的**轨道 A（Action 5 Pro）**计划；轨道 B（Pocket 4P）见 [POCKET4P_TRACK.md](./POCKET4P_TRACK.md)。
+> 项目启动时的 Action 5 延时拍摄计划，保留当时的假设、风险模型和实验顺序。当前要求见[设备操作纪律](../../device/safety.md)，实装结构见[开发指南](../../development/README.md)。
 
 ## 0. 项目目标
 
