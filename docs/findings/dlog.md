@@ -1,6 +1,18 @@
-# Action 5 原生 D-Log 研究记录
+# Action 5 原生 Log 录像与取景研究记录
 
-更新于 2026-12-06。参考提交 `b0e5a9b52b2d6acfa62e127f8e312b8ddce8a86c`。设备为 Osmo Action 5 Pro（AC204），传感器调校为 OV50H40。相机的 CamX、CHI override 和 Chromatix 文件均与本机固件副本核对过 SHA-256。
+更新于 2026-12-07。参考提交 `b0e5a9b52b2d6acfa62e127f8e312b8ddce8a86c`。设备为 Osmo Action 5 Pro（AC204），传感器调校为 OV50H40。相机的 CamX、CHI override 和 Chromatix 文件均与本机固件副本核对过 SHA-256。
+
+现行默认录像保留原厂高光处理，再在 IPE1 应用所选 Log 的曲线和色域矩阵。高光增益与亮端色度抑制实验已封存，代码位置、保留条件和回归实拍见 [Log 高光实验](log-highlights.md)。
+
+## 2026-12-06 双屏 Log 预览与灰闪修复
+
+实现见提交 `3d7fa91`。在普通 Video Pro 4K59.94 档，「预览还原」关闭时，D-Log 和 C-Log2 各自的曲线和色彩矩阵作用于取景 ISP。打开时，前后屏继续使用原厂 D-Log M 的 SDR 显示调校，取景 ISP 加载所选档位的监看曲线。两条监看曲线对齐中灰，高光过渡各自调校。
+
+待机取景使用 `DjiLowpowerPreview_IPE0`，录像中的取景使用 `DjiCommonRealtimeEISPreview_IPE0`。两条取景分支均通过主 pass 的 Gamma151 和 CC141 调校。录像的 Gamma151 和 CC141 属于独立的 `DjiCommonOfflineEISVideo_IPE1` 主 pass，输出交给原厂 HEVC Main10 编码器。[ISP 调校源码](../../daemon/dlog_native.c)
+
+旧版从开启还原的 D-Log M 切到 D-Log 时，后屏显示色彩表比新取景 Gamma 早约 317 毫秒切换，期间露出灰平画面。修复后切档期间保持原厂 SDR 还原模式，两个自定义档位的 SDR 补偿在服务启动时合入 Gamma 表。补偿取自前后屏实测的视频平面与显示输出 3D LUT 的中性灰响应，适用于机内监看，验证范围为灰阶近似。计算在启动时完成，逐帧转色由已有 ISP 和显示硬件完成。
+
+真机从原生菜单切换 D-Log M → D-Log 时，前后屏的两个视频平面 LUT 和两个显示输出 LUT 的内容哈希全程一致，取景 Gamma 只切换一次。D-Log → C-Log2、C-Log2 → D-Log M，以及关闭还原时 D-Log M 与 D-Log 双向切换也通过复测。两屏背光均为 96/255，修复后的 D-Log 试录以 3840×2160、`60000/1001` fps 的 HEVC Main10 完整解码 185 帧。本轮真机结果已获用户验收。
 
 ## 2026-12-06 实装结果
 
@@ -10,7 +22,7 @@
 
 ## 2026-12-05 历史基线与目标
 
-- 已部署的 D-Log 用 HLG 当载体，在原厂 Main10 编码之前取得未编码的线性存储 P010 帧，由 CPU 反解原厂 HLG 曲线、转换色域并应用 D-Log 曲线。现行入口限制为普通 Video Pro 的 1920×1080、`30000/1001` fps。实验片 `0040` 完整解码 37 帧，MP4 的 `nclx` 为 `2,2,1`、有限范围。原生色彩菜单及参数栏已能显示 `D-Log`。相关提交为 `1fcb7b6`、`126e0df`。原始证据见本机 `.agent-work/debug/action5-dlog-integration/`。
+- 当时部署的 D-Log 原型用 HLG 当载体，在原厂 Main10 编码之前取得未编码的线性存储 P010 帧，由 CPU 反解原厂 HLG 曲线、转换色域并应用 D-Log 曲线。该原型限定普通 Video Pro 的 1920×1080、`30000/1001` fps。实验片 `0040` 完整解码 37 帧，MP4 的 `nclx` 为 `2,2,1`、有限范围。原生色彩菜单及参数栏已能显示 `D-Log`。相关提交为 `1fcb7b6`、`126e0df`。原始证据见本机 `.agent-work/debug/action5-dlog-integration/`。
 - 下一版以原厂 D-Log M 为底层载体。色域和曲线放在 ISP 参数阶段，帧沿原厂 10-bit UBWC 路径进入 Main10 编码器。屏幕采用原厂 D-Log M 显示路径，色彩菜单保留「预览还原」。
 - 本轮已验证 **4K59.94 的原生 D-Log 候选曲线、原厂 Main10 编码和 D-Log M 的预览还原开关**。接入完整 D-Gamut、限定主录像节点、校正文件色彩标记以及部署新版仍待验证。
 
@@ -30,7 +42,7 @@
 
 三段均由原厂 HEVC Main10 编码，有限范围及原厂 D-Log M 的 `bt709` 色彩标记随载体保留。稳定画面区域中，候选曲线改变了约 45 个 10-bit 亮度码值的中位数，原厂前后复拍的中位差为 1 码。约 3 万个接近中性的采样点中，标量预测的中位绝对误差约为 1.8 码，适用范围为本次机位与曝光假设。试验前后核对了主要服务 PID、调校叶原值及相机设置。试验中内存压力 `full avg10` 为 0，测试片保留在相机中。
 
-原厂 D-Log M 色彩菜单内的「预览还原」已实测开、关并确认。前后屏各自通过 `display_controller_*_dlogm_control` 发出进入和退出请求。Wayland 扩展 `weston_qti_extn` 的 12/13 号请求分别设置和清除对应显示输出的色彩控制标记。操作过程中后屏背光读数为 96/255。该证据覆盖原厂 D-Log M 显示开关，新 D-Log 色域接入后仍需再验收选项与画面。曾有一次测试确认操作消耗了现版临时 `armed` 标记，试验结束时已恢复其原字节、原 HLG 1080p24 档位和「预览还原」关的状态。[DJI Action 5 Pro 用户手册](https://dl.djicdn.com/downloads/DJI_Osmo_Action_5_Pro/UM/20250606/DJI_Osmo_Action_5_Pro_User_Manual_v1.0_chs.pdf#page=21)
+原厂 D-Log M 色彩菜单内的「预览还原」已实测开、关并确认。前后屏各自通过 `display_controller_*_dlogm_control` 发出进入和退出请求。Wayland 扩展 `weston_qti_extn` 的 12/13 号请求分别设置和清除对应显示输出的色彩控制标记。操作过程中后屏背光读数为 96/255。这组早期证据覆盖原厂 D-Log M 显示开关，后续自定义档位实测见[双屏预览验收](#2026-12-06-双屏-log-预览与灰闪修复)。曾有一次测试确认操作消耗了当时的临时 `armed` 标记，试验结束时已恢复其原字节、原 HLG 1080p24 档位和「预览还原」关的状态。[DJI Action 5 Pro 用户手册](https://dl.djicdn.com/downloads/DJI_Osmo_Action_5_Pro/UM/20250606/DJI_Osmo_Action_5_Pro_User_Manual_v1.0_chs.pdf#page=21)
 
 ## 调校接口与已排除的捷径
 
@@ -61,6 +73,7 @@ REA 7.0.0 已在 Codex 启用。通过安装版 MCP 配合 Ghidra 12.2 和 JDK 2
 | --- | --- |
 | `.agent-work/debug/20261205-203232Z-action5-dlog-native-isp/evidence/` | REA 函数记录、Gamma 和 CCM 打包对照、调校区域重叠统计 |
 | `.agent-work/debug/20261205-205738Z-action5-native-dlog-recording/evidence/` | `direct-tuning-initial.json`、`dlogm-curve-aba.jsonl`、`verified-dlogm-isp-clips.json`、`preview-recovery-system-events.txt`、`preview-settings-verified.jsonl`、`verified-dlogm-color-bridge.json` |
+| `.agent-work/debug/log-preview-transition/` | `before-stock-to-dlog.jsonl`、`after-menu-stock-to-dlog.jsonl`、`stock-off.jsonl`、`stock-on.jsonl`、`record-final-dlog-decode.json` |
 | `.agent-work/tmp/action5-dlog-route/` 与 `.agent-work/tmp/action5-dlog-direct-codec2-join/` | 原厂图节点、HAL 录像端口及 QMMF 与 Codec2 的同帧交接 |
 
 原始固件、测试片、截图和调试脚本保存在本机私有工作区。设备操作、备份和回滚继续按[项目风险约定](../device/safety.md)与[操作手册](../deployment/README.md)执行。

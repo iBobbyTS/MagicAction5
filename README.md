@@ -1,6 +1,8 @@
 # MagicAction5
 
-为 DJI Osmo Action 5 Pro（AC204）增加间隔拍摄、仅 RAW 和 D-Log。前后屏使用原厂界面入口，D-Log 沿用 D-Log M 的「预览还原」和原厂 Main10 编码器。
+为 DJI Osmo Action 5 Pro（AC204）增加间隔拍摄、仅 RAW、D-Log 和 C-Log2。前后屏使用原厂界面入口。
+
+在普通 Video Pro 的 4K59.94 档，可从前屏或后屏的原生色彩菜单选择 D-Log 或 C-Log2。「预览还原」关闭时，两块屏显示所选 Log 的平坦取景。打开时，使用对应的 SDR 监看曲线。录制按所选 Log 输出原厂 HEVC Main10。[双屏预览与实拍记录](docs/findings/dlog.md#2026-12-06-双屏-log-预览与灰闪修复)
 
 ## 快速开始
 
@@ -10,7 +12,7 @@
 bash deploy/deploy.sh 123456789ABCDEF
 ```
 
-全量部署会构建并更新前后屏、间隔拍摄、仅 RAW 和 D-Log，自动备份并更新两份原厂插件配置。已全量部署当前后台、只改后屏时，可以用[后屏快速更新](docs/deployment/README.md#开发调试)。
+全量部署会构建并更新前后屏、间隔拍摄、仅 RAW 和两种 Log，自动备份并更新两份原厂插件配置。已全量部署当前后台、只改后屏时，可以用[后屏快速更新](docs/deployment/README.md#开发调试)。
 
 **验收后默认保留工程 ADB。** 只有设备所有者明确要求「切回日常模式」，才另行[恢复原厂引导](docs/device/recovery.md#切回日常模式)。要停用附加功能，走[应用层回退](docs/deployment/README.md#应用层回退)。
 
@@ -30,7 +32,7 @@ bash deploy/deploy.sh 123456789ABCDEF
 | 目录 | 职责 |
 |---|---|
 | `gui/` | 前后屏共用的 C 插件和 Zig 交叉构建脚本 |
-| `daemon/` | 相机控制、间隔拍摄、RAW 预览压缩与 D-Log |
+| `daemon/` | 相机控制、间隔拍摄、RAW 预览压缩与 Log 录像和取景调校 |
 | `deploy/` | 应用安装、停用与启动取证 |
 | `tools/` | 调试、探测和验收脚本 |
 | `tests/` | 主机侧测试 |

@@ -20,8 +20,10 @@
 #include "video_color_state.h"
 
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
+/* Archived experiment. Keep disabled in normal builds. See docs/findings/log-highlights.md. */
+#define ML_EXPERIMENTAL_LOG_HIGHLIGHTS 0
 
-typedef int (*gamma_execute_fn)(void *, void *);
+typedef int (*iq_execute_fn)(void *, void *);
 typedef bool (*gamma_setting_fn)(const void *, const float *, const void *, void *);
 typedef int (*cc_commands_fn)(void *, void *, void *);
 typedef void *(*copy_fn)(void *, const void *, size_t);
@@ -33,7 +35,7 @@ static const char *const preview_pass[] = {
     "DjiCommonRealtimeEISPreview_IPE0_cam0_MainPass_Default_Ins0",
 };
 
-static gamma_execute_fn original_gamma_execute;
+static iq_execute_fn original_gamma_execute;
 static gamma_setting_fn original_gamma_setting;
 static cc_commands_fn original_cc_commands;
 static copy_fn original_copy;
@@ -107,6 +109,21 @@ static void log_once(_Atomic bool *seen, const char *message)
         fprintf(stderr, "magiclapse-dlog: %s\n", message);
 }
 
+#if ML_EXPERIMENTAL_LOG_HIGHLIGHTS
+#include "log_highlight_experiment.inc"
+#endif
+
+static struct gamma_table *profile_gamma(int color, bool restore, bool realtime_ife)
+{
+#if ML_EXPERIMENTAL_LOG_HIGHLIGHTS
+    if (realtime_ife)
+        return restore ? &highlight_gamma[color - 1].sdr : &highlight_gamma[color - 1].log;
+#else
+    (void)realtime_ife;
+#endif
+    return restore ? &tuning[color - 1].sdr : &tuning[color - 1].log;
+}
+
 static int gamma_execute(void *object, void *input)
 {
     struct gamma_table *previous = gamma_override;
@@ -119,13 +136,11 @@ static int gamma_execute(void *object, void *input)
         log_once(&gamma_seen, "stock main recording Gamma151 reached");
         int color = ml_active_video_color();
         if (color)
-            gamma_override = &tuning[color - 1].log;
+            gamma_override = profile_gamma(color, false, true);
     } else if ((view = viewfinder_pass(object, 0xc0, input)) >= 0) {
         mode = atomic_load_explicit(&preview_color, memory_order_relaxed);
-        if (mode > 0) {
-            int color = (mode + 1) / 2;
-            gamma_override = mode % 2 ? &tuning[color - 1].log : &tuning[color - 1].sdr;
-        }
+        if (mode > 0)
+            gamma_override = profile_gamma((mode + 1) / 2, mode % 2 == 0, view == 1);
         if (mode != atomic_load(&preview_applied[view]) && pointer_at(object, 0xe48)) {
             /* CheckDependenceChange compares these two Chromatix pointers.
                Invalidate the cached choice once so the vendor rebuilds its DMI
@@ -339,7 +354,7 @@ static bool install_callbacks(uintptr_t base)
         mprotect(execute_page, 4096, PROT_READ);
         return false;
     }
-    original_gamma_execute = (gamma_execute_fn)*execute_slot;
+    original_gamma_execute = (iq_execute_fn)*execute_slot;
     original_gamma_setting = (gamma_setting_fn)*setting_slot;
     original_cc_commands = (cc_commands_fn)*cc_slot;
     original_copy = (copy_fn)libc_copy;
@@ -366,6 +381,12 @@ static void *wait_for_camx(void *unused)
         fputs("magiclapse-dlog: native CamX callbacks unavailable\n", stderr);
         return NULL;
     }
+#if ML_EXPERIMENTAL_LOG_HIGHLIGHTS
+    if (!install_highlight_experiment(base)) {
+        fputs("magiclapse-dlog: experimental highlight callbacks unavailable\n", stderr);
+        return NULL;
+    }
+#endif
     int fd = open(ML_CLOG2_READY, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd >= 0)
         close(fd);
@@ -385,6 +406,9 @@ static float dlog_encode(float linear)
            .584555f + .256663f * log10f(.0108f + .9892f * linear);
 }
 
+/* Match the neutral saturation plateau in the Pocket 4P D-Log reference. */
+static const float dlog_linear_clip = 10.2f;
+
 /* Canon Log Gamma Curves, Appendix A. Gamma151 accepts nonnegative input.
    Canon's scene-linear 1.0 corresponds to 90% reflectance. */
 static float clog2_encode(float linear)
@@ -392,13 +416,22 @@ static float clog2_encode(float linear)
     return .092864125f + .24136077f * log10f(1.f + 87.099375f * linear);
 }
 
+/* Map the end of the stock ISP input range to the R6 III 1600% point. */
+static const float clog2_linear_clip = 16.f;
+
 /* Direct SDR view from the same scene exposure. The Canon equation uses 90%
    reflectance for its reference white, while D-Log uses unit scene exposure.
    The shoulder keeps preview highlights within the SDR output. */
-static float sdr_encode(float linear, float shoulder)
+static float sdr_encode(float linear, float shoulder, float peak)
 {
-    float value = linear <= shoulder ? linear :
-        shoulder + (1.f - shoulder) * (1.f - expf((shoulder - linear) / (1.f - shoulder)));
+    float value = linear;
+    if (linear > shoulder) {
+        /* Match the slope at the knee and reserve display white for the
+           end of the calibrated Log range. */
+        float highlight = linear - shoulder;
+        float compression = 1.f / (1.f - shoulder) - 1.f / (peak - shoulder);
+        value = shoulder + highlight / (1.f + highlight * compression);
+    }
     return value < .018f ? 4.5f * value : 1.099f * powf(value, .45f) - .099f;
 }
 
@@ -424,14 +457,12 @@ static float assist_input(float sdr)
 
 static float dlog_restore(float linear)
 {
-    return assist_input(sdr_encode(linear, .75f));
+    return assist_input(sdr_encode(linear, .50f, dlog_linear_clip));
 }
 
 static float clog2_restore(float linear)
 {
-    /* Earlier shoulder for the lower clipped highlight level in the
-       measured Action 5 C-Log2 material. Keep the same 18% gray target. */
-    return assist_input(sdr_encode(.90f * linear, .55f));
+    return assist_input(sdr_encode(.90f * linear, .40f, .90f * clog2_linear_clip));
 }
 
 static void make_gamma(struct gamma_table *table, float gain, float (*encode)(float))
@@ -457,10 +488,16 @@ static void __attribute__((constructor)) init_dlog(void)
     ssize_t size = readlink("/proc/self/exe", executable, sizeof(executable));
     if (size != sizeof(qmmf) - 1 || memcmp(executable, qmmf, sizeof(qmmf) - 1))
         return;
-    make_gamma(&tuning[ML_COLOR_DLOG - 1].log, 1.6271431872f, dlog_encode);
-    make_gamma(&tuning[ML_COLOR_CLOG2 - 1].log, 1.8079368747f, clog2_encode);
-    make_gamma(&tuning[ML_COLOR_DLOG - 1].sdr, 1.6271431872f, dlog_restore);
-    make_gamma(&tuning[ML_COLOR_CLOG2 - 1].sdr, 1.8079368747f, clog2_restore);
+    make_gamma(&tuning[ML_COLOR_DLOG - 1].log, dlog_linear_clip, dlog_encode);
+    make_gamma(&tuning[ML_COLOR_CLOG2 - 1].log, clog2_linear_clip, clog2_encode);
+    make_gamma(&tuning[ML_COLOR_DLOG - 1].sdr, dlog_linear_clip, dlog_restore);
+    make_gamma(&tuning[ML_COLOR_CLOG2 - 1].sdr, clog2_linear_clip, clog2_restore);
+#if ML_EXPERIMENTAL_LOG_HIGHLIGHTS
+    make_gamma(&highlight_gamma[ML_COLOR_DLOG - 1].log, 16.2f, dlog_encode);
+    make_gamma(&highlight_gamma[ML_COLOR_CLOG2 - 1].log, 24.8f, clog2_encode);
+    make_gamma(&highlight_gamma[ML_COLOR_DLOG - 1].sdr, 16.2f, dlog_restore);
+    make_gamma(&highlight_gamma[ML_COLOR_CLOG2 - 1].sdr, 24.8f, clog2_restore);
+#endif
     pthread_t thread;
     if (!pthread_create(&thread, NULL, wait_for_camx, NULL))
         pthread_detach(thread);
