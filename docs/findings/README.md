@@ -8,4 +8,4 @@
 | 关机后自动重启 | [持久调试位与原厂引导的对照验收](history/experiments.md#持久调试位清理与原厂引导保留-magiclapse2026-11-15用户验收通过)。 |
 | 早期方案与负结果 | [早期实现过程](history/early-implementation.md)、[项目初始计划](history/initial-plan.md)。 |
 
-新增记录时注明固件或二进制指纹、观察方法、真机结果与未验证范围。遇到后来被推翻的结论，在原记录标记并链接后续证据。可公开的配置快照和图像原件在 [reference/](../../reference/) 与 [evidence/](../../evidence/)。
+新增记录时注明固件或二进制指纹、观察方法、真机结果与未验证范围。遇到后来被推翻的结论，在原记录标记并链接后续证据。[原厂配置参考](../../reference/) 随仓库保存。实验原始快照在本机 `.agent-work/action5-archive/evidence/`，可用归档目录内的 `SHA256SUMS` 核对。

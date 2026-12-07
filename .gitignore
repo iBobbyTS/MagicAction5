@@ -2,9 +2,12 @@
 .agent-work/
 
 # 编译产物
-gui/libmagiclapse_gui.so
 *.o
 *.so
+
+# Python 缓存
+__pycache__/
+*.pyc
 
 # 系统文件
 .DS_Store
@@ -15,6 +18,5 @@ artalk.json
 # 会话工具配置
 .zcodeignore
 
-# 大体积交接输出（Track B 交接另有归档）
+# 本地导出与交接产物
 outputs/
-daemon/__pycache__/

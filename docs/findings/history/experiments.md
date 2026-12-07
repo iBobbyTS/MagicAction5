@@ -49,6 +49,8 @@ getter/setter（`_cs_topmode_timelapse_get_p_storage_format`、
 用户设置键 `US_V_STORAGE_FMT`）→ **"要不要视频"与"stills 是什么格式"可能是两个旋钮**，
 组合 format=1 + stills=RAW 可能拼出「仅RAW无视频」（待实验）。
 
+早期五份配置快照只在 `timelapse_param` 一处有差异。第 0 步基线与第 3 步 RAW+视频逐字节相同，格式字节为 `03`。第 1、2、4 步的格式字节分别为 `00`、`02`、`01`，同时该字段末字节从 `14` 变为 `05`。这组快照记录配置值，实拍结果见下文。
+
 ### 2.3 capability 编码（camcap 值域字节串）
 
 `camcap_timelapse_storage_format = 40000001 04 0003 0002 03`：
@@ -191,7 +193,7 @@ Photo 模式、JPEG+RAW、LARGE 4:3；测试产物 ~30 组文件在 DCIM（约 1
 /run/magiclapse-gui/{status.json,command,tree.txt}  插件状态+自动化验证通道
 ```
 源码+构建：`gui/`（zig cc 交叉编译，`gui/build.sh`；历史位置 .agent-work/tmp/action5-recon/gui-src/）
-截图证据：`evidence/panel-screenshot.png`（历史位置 .agent-work/tmp/action5-recon/）
+截图证据：`.agent-work/action5-archive/evidence/panel-screenshot.png`。
 
 ### 验证记录（自动化 tap + DMA 抓屏，未用真手指）
 菜单注入（32+1 项）、面板打开、开关启动（5s×3 帧节拍精准）、转场驻留、
@@ -389,7 +391,7 @@ ImageSettingPage 同级）：顶部 MiniStatusWin ×2、中部 SmartList ×2 叠
 抓取靠用户真手指保持界面打开。
 
 ### 演进：整页选择器（已撤销）→ 参数面板循环切换条（最终形态）
-- 第一版（`8d14346`）：设置面板间隔行点击弹全屏选择页（仿 WBPage 布局，7 值平铺
+- 第一版（`5ebac90`）：设置面板间隔行点击弹全屏选择页（仿 WBPage 布局，7 值平铺
   点选+取消/确定）。用户验收后改需求：**选择器搬进参数面板、单击循环、不要二级界面**
 - 最终形态：参数面板「间隔拍摄」开关按钮**下方**加横向「间隔时间」条
   （横屏 (356,344,692,396) 跨两列、竖屏 (108,628,380,692)），左白标题右绿当前值，
@@ -492,7 +494,7 @@ ImageSettingPage 同级）：顶部 MiniStatusWin ×2、中部 SmartList ×2 叠
   “工程 ABL 必然带回自启副作用”的断言均撤回，不倒推当时未测到的属性值。
 
 ### 当时处置与终态
-- 代码保存于 `6eaf0a5`；设备工件、EDL 工具和本机/外置盘双备份均已保存并校验。
+- 代码保存于 `5be52f3`；设备工件、EDL 工具和本机/外置盘双备份均已保存并校验。
 - [回退脚本](../../../deploy/rollback.sh) 恢复原厂插件配置并停用 daemon；原始 ABL/devinfo
   写后逐字节回读通过。2026-11-14 当时设备回到全原厂、MagicLapse 停用。
 - **2026-11-15 后续单变量对照证明原厂 ABL 也会复现；清理禁止待机调试位后，工程态

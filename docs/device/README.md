@@ -154,7 +154,7 @@ ioreg -p IOUSB -l -w 0 | grep -i QUSB_BULK
 cat "$READS/current-gpt.log"
 ```
 
-此处读日志是操作者步骤，不是仅凭进程退出码判断。只允许一台目标9008设备；Pocket或其他ADB设备可以存在，但绝不对它们发命令。核对USB产品名与Sahara chip serial对应同一台相机；本机例为 `QUSB_BULK_CID:<CID>_SN:<CHIP_SERIAL>` / `<SAHARA_SERIAL>`。重新插线/重进EDL必须重新核对。
+操作者需读日志，核对 USB 产品名 `QUSB_BULK_CID:<CID>_SN:<CHIP_SERIAL>` 与 Sahara 芯片序列号 `<SAHARA_SERIAL>` 对应同一台相机。本机实际值保存在 `.agent-work/action5-archive/device-identity.txt`。只允许一台目标 9008 设备。Pocket 或其他 ADB 设备可以同时连接，操作仅针对本次目标相机。重新插线或重新进入 EDL 后再次核对。
 
 **只在当前输出满足下表时，才采用紧随其后的本机B槽变量**。Offset/Length是字节，除以4096才是扇区；不要把字节地址传给`ws`。
 

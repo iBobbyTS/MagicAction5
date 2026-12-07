@@ -34,6 +34,6 @@ bash deploy/deploy.sh 123456789ABCDEF
 | `deploy/` | 应用安装、停用与启动取证 |
 | `tools/` | 调试、探测和验收脚本 |
 | `tests/` | 主机侧测试 |
-| `reference/`、`evidence/` | 原厂配置快照、对象树、截图和实验结果 |
+| `reference/` | 原厂配置快照、插件配置对照和对象类型参考 |
 
-设备操作遵循[设备操作纪律](docs/device/safety.md)。`.agent-work/` 保存私有工作文件，不入库。
+设备操作遵循[设备操作纪律](docs/device/safety.md)。本机实验快照归档在 `.agent-work/action5-archive/evidence/`。

@@ -10,7 +10,7 @@
 | D-Log | [原生色彩菜单](../../gui/ui_video_color.c)、[色彩状态](../../daemon/video_color.py)、[ISP 调校](../../daemon/dlog_native.c) | 前后屏沿用 D-Log M 的「预览还原」。主录像 ISP 处理曲线和矩阵，原厂 Main10 编码器接手。 |
 | 相机控制 | [命令收发](../../daemon/control_socket.py)、[原厂相机 API](../../daemon/camera_control.py) | GUI 通过本地命令入口让后台串行操作相机。ABI 和固件校验集中在相机控制层。 |
 
-先在拥有对应行为的模块内修改。功能确实需要同一个面板绑定、命令入口或相机调用时，复用表中的共用层。固件快照在 [reference/](../../reference/)，抓屏和对象树在 [evidence/](../../evidence/)。
+先在拥有对应行为的模块内修改。功能确实需要同一个面板绑定、命令入口或相机调用时，复用表中的共用层。固件配置快照见 [reference/](../../reference/)。历史抓屏和对象树归档在本机 `.agent-work/action5-archive/evidence/`。
 
 ## 主机构建与测试
 
