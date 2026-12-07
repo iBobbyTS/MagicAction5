@@ -42,7 +42,8 @@ def receive_command(control_sock, run_dir):
     if len(payload) > 64 or not payload.isascii():
         return "", None
     command = payload.decode("ascii").strip()
-    return command, peer if command.startswith("enable ") else None
+    wants_reply = command.startswith(("enable ", "dlog ")) or command == "dlog"
+    return command, peer if wants_reply else None
 
 
 def send_command(run_dir, command):

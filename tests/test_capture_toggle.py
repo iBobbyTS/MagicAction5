@@ -329,13 +329,41 @@ class CaptureToggleTest(unittest.TestCase):
             endpoint = str(Path(root) / control.SOCKET_NAME)
             server.bind(endpoint)
             server.setblocking(False)
+            rear_address = str(Path(root) / "rear")
+            rear.bind(rear_address)
             (Path(root) / "cmd").write_text("profile")
             front.sendto(b"interval 20", endpoint)
             control.send_command(root, "startdelay")
             rear.sendto(b"dlog on", endpoint)
             control.send_command(root, "stop")
-            self.assertEqual([control.receive_command(server, root)[0] for _ in range(6)],
-                             ["interval 20", "startdelay", "dlog on", "stop", "profile", ""])
+            self.assertEqual([control.receive_command(server, root) for _ in range(6)],
+                             [("interval 20", None), ("startdelay", None), ("dlog on", rear_address),
+                              ("stop", None), ("profile", None), ("", None)])
+
+    def test_video_color_ack_follows_apply_and_camera_close(self):
+        for error in (None, RuntimeError("Camera busy")):
+            with (
+                self.subTest(rejected=bool(error)),
+                patch.object(ml, "Camera") as camera,
+                patch.object(ml, "receive_command", side_effect=[("dlog clog2", "rear"), EndOfInput]),
+                patch.object(ml, "select_dlog_color", side_effect=error) as select_color,
+                patch.object(ml, "write_status"),
+                patch.object(ml, "log"),
+                patch.object(ml.threading, "Thread"),
+                patch.object(ml.select, "select"),
+            ):
+                camera.return_value.device = None
+                control_sock = Mock()
+
+                def assert_processed_before_ack(payload, address):
+                    self.assertEqual((payload, address), (b"ack", "rear"))
+                    select_color.assert_called_once_with(camera.return_value, "clog2", ml.CFG_DIR)
+                    camera.return_value.close.assert_called_once()
+
+                control_sock.sendto.side_effect = assert_processed_before_ack
+                with self.assertRaises(EndOfInput):
+                    ml.run(control_sock)
+                control_sock.sendto.assert_called_once()
 
 
 if __name__ == "__main__":

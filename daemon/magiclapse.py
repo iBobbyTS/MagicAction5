@@ -170,7 +170,7 @@ def run(control_sock):
     threading.Thread(target=key_monitor, args=(state,), daemon=True).start()
     while True:
         now = time.monotonic()
-        cmd, enable_peer = receive_command(control_sock, RUN)
+        cmd, reply_peer = receive_command(control_sock, RUN)
         if cmd.startswith("interval "):
             try:
                 v = int(cmd.split()[1])
@@ -252,10 +252,10 @@ def run(control_sock):
                 log("stop frames=%d" % frames)
             # 空闲即断开：保持零 dcam 连接，关机流程不被相机服务逆转
             cam.close()
-        if enable_peer:
-            # 只通知 GUI 重读已发布状态；拍摄中拒绝时状态保持原样。
+        if reply_peer:
+            # 命令处理完成后，通知 GUI 读取实际状态。拒绝时也回复。
             try:
-                control_sock.sendto(b"ack", enable_peer)
+                control_sock.sendto(b"ack", reply_peer)
             except OSError:
                 pass  # GUI 可能已超时关闭自己的 socket，常规状态轮询仍有效
         # 档位轮询仅在有连接时进行（拍摄期间）；空闲零连接，不在此处 connect

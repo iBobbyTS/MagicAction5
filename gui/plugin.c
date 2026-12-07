@@ -39,7 +39,7 @@ static const uint32_t *ew_update_cycle;
 static int menu_mode,front_display;
 static char state_dir[256];
 static _Atomic int attached;
-static int enable_wake_fd=-1;
+static int command_wake_fd=-1;
 
 static void load_original(void) {
     real_library=dlopen(ML_REAL_IMAGE_PLUGIN,RTLD_NOW|RTLD_LOCAL|RTLD_NODELETE);
@@ -106,16 +106,24 @@ static int read_small(const char *path,char *buf,int cap) {
     return (int)n;
 }
 
-void ml_request_enable(int enabled) {
-    atomic_store(&ml_status.enable_request,enabled);
-    if(enable_wake_fd>=0) {
+static void wake_command_worker(void) {
+    if(command_wake_fd>=0) {
         const uint64_t one=1;
-        (void)write(enable_wake_fd,&one,sizeof(one)); /* 非阻塞；已有唤醒时不必排第二次 */
+        (void)write(command_wake_fd,&one,sizeof(one)); /* 非阻塞；已有唤醒时不必排第二次 */
     }
 }
 
-/* All live camera commands use the same FIFO datagram socket. Enable keeps its
-   quick ACK so both screens reread status immediately after a tap. */
+void ml_request_enable(int enabled) {
+    atomic_store(&ml_status.enable_request,enabled);
+    wake_command_worker();
+}
+
+void ml_request_video_color(int selection) {
+    atomic_store(&ml_status.dlog_request,selection);
+    wake_command_worker();
+}
+
+/* Enable and video color use a completion ACK to refresh their live state. */
 static int send_daemon(const char *command,int wait_for_ack) {
     int fd=socket(AF_UNIX,SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
     if(fd<0)return 0;
@@ -266,8 +274,12 @@ static void *report_worker(void *unused) {
             if(selection==ML_COLOR_DLOG)snprintf(command,sizeof(command),"dlog on");
             else if(selection==ML_COLOR_CLOG2)snprintf(command,sizeof(command),"dlog clog2");
             else snprintf(command,sizeof(command),"dlog %d",-selection-1);
-            if(send_daemon(command,0))
+            if(send_daemon(command,1)) {
+                /* The ACK follows the marker update. A missing reply still
+                   falls back to reading the current marker and periodic polling. */
+                atomic_store(&ml_status.dlog_active,ml_active_video_color());
                 atomic_compare_exchange_strong(&ml_status.dlog_request,&selection,0);
+            }
         } else if(!front_display) {
             int saved=access("/data/magiclapse/dlog-selection.json",R_OK)==0;
             if(!ready || !atomic_load(&ml_status.dlog_eligible) || (active!=ML_COLOR_STOCK)==saved) {
@@ -309,10 +321,10 @@ static void *report_worker(void *unused) {
             }
             if(!req)atomic_store(&ml_status.shoot_busy,0);
         }
-        struct pollfd wake={enable_wake_fd,POLLIN,0};
+        struct pollfd wake={command_wake_fd,POLLIN,0};
         if(poll(&wake,1,500)>0 && (wake.revents&POLLIN)) {
             uint64_t count;
-            (void)read(enable_wake_fd,&count,sizeof(count));
+            (void)read(command_wake_fd,&count,sizeof(count));
         }
     }
     return NULL;
@@ -367,11 +379,11 @@ static void attach_extension(void) {
        worker 都会向 daemon 发一条 "enable 0"，静默关掉持久化配置 */
     atomic_store(&ml_status.enable_request,-1);
     if(ml_ui_prepare(front_display)) {atomic_store(&ml_status.error,2);menu_mode=0;return;}
-    enable_wake_fd=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
+    command_wake_fd=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
     pthread_t worker;
     if(pthread_create(&worker,NULL,report_worker,NULL)) {
-        if(enable_wake_fd>=0)close(enable_wake_fd);
-        enable_wake_fd=-1;
+        if(command_wake_fd>=0)close(command_wake_fd);
+        command_wake_fd=-1;
         return;
     }
     pthread_detach(worker);

@@ -190,7 +190,7 @@ static int dlog_apply_index(int index,int confirming) {
     if(confirming && request==dlog_list.pending)return 1;
     dlog_list.pending=request;
     dlog_list.since=ew.ticks();
-    atomic_store(&ml_status.dlog_request,request);
+    ml_request_video_color(request);
     return 1;
 }
 
