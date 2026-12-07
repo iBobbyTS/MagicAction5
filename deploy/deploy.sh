@@ -130,7 +130,7 @@ reload_rear_gui() {
     return 1
 }
 
-echo "== 1/5 build GUI and D-Log"
+echo "== 1/5 build GUI and recording color profiles"
 ( cd ../gui && ./build.sh )
 if [ "$MODE" = --rear-gui-only ]; then
     adb -s "$SER" shell 'grep -qF "\"control\": 1" /run/magiclapse/status.json' || {
@@ -155,7 +155,7 @@ gui_config check
 dlog_hash=$(shasum -a 256 ../daemon/libmagiclapse_dlog.so | cut -d' ' -f1)
 if ! adb -s "$SER" shell "sha256sum /data/magiclapse/libmagiclapse_dlog.so 2>/dev/null | grep -q '^$dlog_hash '"; then
     adb -s "$SER" shell 'test ! -e /run/magiclapse-dlog/armed && test ! -e /run/magiclapse-dlog/pending' || {
-        echo 'Select a stock color before replacing the loaded D-Log library' >&2
+        echo 'Select a stock color before replacing the loaded recording color library' >&2
         exit 1
     }
 fi
@@ -177,7 +177,7 @@ install_payload ../daemon/preview_compactor.py /data/magiclapse/preview_compacto
 install_payload ../daemon/magiclapse-preview.service /etc/systemd/system/magiclapse-preview.service
 gui_config install
 
-echo "== 4/5 start interval shooting, RAW-only, and D-Log"
+echo "== 4/5 start interval shooting, RAW-only, and recording color profiles"
 adb -s "$SER" shell 'systemctl daemon-reload &&
     (systemctl is-enabled --quiet magiclapse.service || systemctl enable magiclapse.service) &&
     systemctl restart magiclapse.service && systemctl is-active --quiet magiclapse.service'

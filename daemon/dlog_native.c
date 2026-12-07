@@ -14,7 +14,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#define RUNTIME "/run/magiclapse-dlog/"
+#include "video_color_state.h"
+
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 
 typedef int (*gamma_execute_fn)(void *, void *);
@@ -30,16 +31,26 @@ static gamma_setting_fn original_gamma_setting;
 static cc_commands_fn original_cc_commands;
 static copy_fn original_copy;
 static uintptr_t cached_gamma_return;
-static _Thread_local bool main_gamma;
-static _Atomic bool gamma_seen, cc_seen, gamma_applied, cc_applied;
-static float gamma_curve[3][257];
-static uint32_t gamma_words[3][256];
-
-/* Row-major correction in the native stage's channel order. */
-static const float correction[3][3] = {
-    {.9069783965f, -.0007408585f, .0937624620f},
-    {.0557022316f, .7767061057f, .1675916626f},
-    {-.0009384913f, .0058087433f, .9951297481f},
+static _Thread_local int gamma_color;
+static _Atomic bool gamma_seen, cc_seen;
+static struct {
+    float curve[3][257];
+    uint32_t packed[3][256];
+    _Atomic bool gamma_applied, cc_applied;
+    const float correction[3][3];
+} tuning[] = {
+    [ML_COLOR_DLOG - 1] = {.correction = {
+        {.9069783965f, -.0007408585f, .0937624620f},
+        {.0557022316f, .7767061057f, .1675916626f},
+        {-.0009384913f, .0058087433f, .9951297481f},
+    }},
+    /* Post-Gamma correction fitted to the R6 III 5600 K chart.
+       Composition with the active stock matrix retains its WB tuning. */
+    [ML_COLOR_CLOG2 - 1] = {.correction = {
+        {.7326289542f, .0699950745f, .1973759712f},
+        {.1028555478f, .6888021868f, .2083422654f},
+        {.0458199768f, .1349285283f, .8192514950f},
+    }},
 };
 
 static void *pointer_at(const void *object, size_t offset)
@@ -67,21 +78,24 @@ static void log_once(_Atomic bool *seen, const char *message)
 
 static int gamma_execute(void *object, void *input)
 {
-    bool previous = main_gamma;
-    main_gamma = is_recording_pass(object, 0xc0, input);
-    if (main_gamma)
+    int previous = gamma_color;
+    gamma_color = ML_COLOR_STOCK;
+    if (is_recording_pass(object, 0xc0, input)) {
         log_once(&gamma_seen, "stock main recording Gamma151 reached");
+        gamma_color = ml_active_video_color();
+    }
     int result = original_gamma_execute(object, input);
-    main_gamma = previous;
+    gamma_color = previous;
     return result;
 }
 
 static bool gamma_setting(const void *input, const float *region, const void *enable, void *output)
 {
-    if (main_gamma && region && output && access(RUNTIME "armed", R_OK) == 0) {
-        bool result = original_gamma_setting(input, gamma_curve[0], enable, output);
+    if (gamma_color && region && output) {
+        bool result = original_gamma_setting(input, tuning[gamma_color - 1].curve[0], enable, output);
         if (result)
-            log_once(&gamma_applied, "calibrated Gamma151 programmed");
+            log_once(&tuning[gamma_color - 1].gamma_applied, gamma_color == ML_COLOR_CLOG2 ?
+                     "C-Log2 Gamma151 programmed" : "calibrated Gamma151 programmed");
         return result;
     }
     return original_gamma_setting(input, region, enable, output);
@@ -91,11 +105,11 @@ static bool gamma_setting(const void *input, const float *region, const void *en
  * the stock allocation and commit, substituting the source at this call only. */
 static void *gamma_cache_copy(void *destination, const void *source, size_t size)
 {
-    if (main_gamma && size == sizeof(gamma_words) &&
-        (uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)) == cached_gamma_return &&
-        access(RUNTIME "armed", R_OK) == 0) {
-        source = gamma_words;
-        log_once(&gamma_applied, "calibrated Gamma151 cache substituted");
+    if (gamma_color && size == sizeof(tuning[0].packed) &&
+        (uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)) == cached_gamma_return) {
+        source = tuning[gamma_color - 1].packed;
+        log_once(&tuning[gamma_color - 1].gamma_applied, gamma_color == ML_COLOR_CLOG2 ?
+                 "C-Log2 Gamma151 cache substituted" : "calibrated Gamma151 cache substituted");
     }
     return original_copy(destination, source, size);
 }
@@ -104,7 +118,7 @@ static void *gamma_cache_copy(void *destination, const void *source, size_t size
  * Adjust each native matrix while retaining its own gain and other controls. */
 static const uint8_t cc_word[] = {5, 1, 3, 4, 0, 2, 4, 0, 2};
 
-static bool correct_cc_bank(uint32_t *bank, unsigned int q)
+static bool correct_cc_bank(uint32_t *bank, unsigned int q, const float correction[3][3])
 {
     float original[3][3], fresh[3][3];
     if ((bank[6] >> 19) || (bank[7] >> 19) || (bank[8] >> 19))
@@ -137,7 +151,8 @@ static int cc_commands(void *object, void *input, void *offsets)
     if (!is_recording_pass(object, 0x8, input))
         return original_cc_commands(object, input, offsets);
     log_once(&cc_seen, "stock main recording IPECC141 reached");
-    if (access(RUNTIME "armed", R_OK) != 0)
+    int color = ml_active_video_color();
+    if (!color)
         return original_cc_commands(object, input, offsets);
     const uint32_t *stock = pointer_at(object, 0x30);
     uint32_t registers[21];
@@ -148,8 +163,9 @@ static int cc_commands(void *object, void *input, void *offsets)
      * The stock packer leaves unused and reserved register bits untouched. */
     unsigned int first_q = 7 + (registers[10] & 3u);
     unsigned int second_q = 7 + ((registers[10] >> 5) & 3u);
-    if (!correct_cc_bank(registers + 1, first_q) ||
-        ((registers[20] & 1) && !correct_cc_bank(registers + 11, second_q)))
+    const float (*correction)[3] = tuning[color - 1].correction;
+    if (!correct_cc_bank(registers + 1, first_q, correction) ||
+        ((registers[20] & 1) && !correct_cc_bank(registers + 11, second_q, correction)))
         return original_cc_commands(object, input, offsets);
 
     /* CreateCmdList only reads these object fields and copies registers into
@@ -159,7 +175,8 @@ static int cc_commands(void *object, void *input, void *offsets)
     shadow[6] = (uintptr_t)registers;
     int result = original_cc_commands(shadow, input, offsets);
     if (!result)
-        log_once(&cc_applied, "calibrated IPECC141 programmed");
+        log_once(&tuning[color - 1].cc_applied, color == ML_COLOR_CLOG2 ?
+                 "C-Log2 IPECC141 programmed" : "calibrated IPECC141 programmed");
     return result;
 }
 
@@ -224,13 +241,46 @@ static void *wait_for_camx(void *unused)
         fputs("magiclapse-dlog: native CamX callbacks unavailable\n", stderr);
         return NULL;
     }
-    int fd = open(RUNTIME "ready", O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY | O_CLOEXEC, 0600);
+    int fd = open(ML_CLOG2_READY, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd >= 0)
+        close(fd);
+    fd = open(ML_LOG_RUNTIME "ready", O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY | O_CLOEXEC, 0600);
     if (fd >= 0) {
         if (dprintf(fd, "%ld\n", (long)getpid()) <= 0)
-            unlink(RUNTIME "ready");
+            unlink(ML_LOG_RUNTIME "ready");
         close(fd);
     }
     return NULL;
+}
+
+static float dlog_encode(float linear)
+{
+    return linear <= .0078f ? .0929f + 6.025f * linear :
+           .584555f + .256663f * log10f(.0108f + .9892f * linear);
+}
+
+/* Canon Log Gamma Curves, Appendix A. Gamma151 accepts nonnegative input.
+   Canon's scene-linear 1.0 corresponds to 90% reflectance. */
+static float clog2_encode(float linear)
+{
+    return .092864125f + .24136077f * log10f(1.f + 87.099375f * linear);
+}
+
+static void make_gamma(int color, float gain, float (*encode)(float))
+{
+    size_t profile = (size_t)(color - 1);
+    for (size_t i = 0; i < ARRAY_LEN(tuning[profile].curve[0]); ++i) {
+        float knot = roundf(1023.f * encode(gain * (float)i / 256.f));
+        for (size_t channel = 0; channel < 3; ++channel)
+            tuning[profile].curve[channel][i] = knot;
+    }
+    for (size_t i = 0; i < ARRAY_LEN(tuning[profile].packed[0]); ++i) {
+        uint32_t knot = (uint32_t)tuning[profile].curve[0][i];
+        uint32_t delta = (uint32_t)tuning[profile].curve[0][i + 1] - knot;
+        uint32_t word = knot | (delta << 10);
+        for (size_t channel = 0; channel < 3; ++channel)
+            tuning[profile].packed[channel][i] = word;
+    }
 }
 
 static void __attribute__((constructor)) init_dlog(void)
@@ -240,17 +290,8 @@ static void __attribute__((constructor)) init_dlog(void)
     ssize_t size = readlink("/proc/self/exe", executable, sizeof(executable));
     if (size != sizeof(qmmf) - 1 || memcmp(executable, qmmf, sizeof(qmmf) - 1))
         return;
-    for (size_t i = 0; i < ARRAY_LEN(gamma_curve[0]); ++i) {
-        float linear = 1.6271431872f * (float)i / 256.f;
-        float log_code = linear <= .0078f ? .0929f + 6.025f * linear :
-            .584555f + .256663f * log10f(.0108f + .9892f * linear);
-        gamma_curve[0][i] = gamma_curve[1][i] = gamma_curve[2][i] = roundf(1023.f * log_code);
-    }
-    for (size_t i = 0; i < ARRAY_LEN(gamma_words[0]); ++i) {
-        uint32_t knot = (uint32_t)gamma_curve[0][i];
-        uint32_t delta = (uint32_t)gamma_curve[0][i + 1] - knot;
-        gamma_words[0][i] = gamma_words[1][i] = gamma_words[2][i] = knot | (delta << 10);
-    }
+    make_gamma(ML_COLOR_DLOG, 1.6271431872f, dlog_encode);
+    make_gamma(ML_COLOR_CLOG2, 1.8079368747f, clog2_encode);
     pthread_t thread;
     if (!pthread_create(&thread, NULL, wait_for_camx, NULL))
         pthread_detach(thread);

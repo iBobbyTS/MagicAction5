@@ -51,8 +51,8 @@ typedef struct {
     /* 快门接管（配置语义：enabled 时原生快门启停间隔拍摄） */
     _Atomic int enable_cfg;       /* daemon 上报的配置开关 */
     _Atomic int enable_request;   /* GUI 线程置位 1/0，worker 取走后重置为 -1 */
-    _Atomic int dlog_ready, dlog_active, dlog_eligible, dlog_menu;
-    _Atomic int dlog_request;     /* 0=无请求，1=D-Log，2+协议色彩值=原厂颜色 */
+    _Atomic int dlog_ready, dlog_active, dlog_eligible, dlog_menu, clog2_ready;
+    _Atomic int dlog_request;     /* 正数为自定义档，原厂色彩值用 -(值+1)，0=无请求 */
     _Atomic int shutter_hooked;   /* 快门 slot 已置换 */
     /* 倒计时角标：daemon 下一拍 monotonic 时刻（微秒，与 clock_gettime 同基准） */
     _Atomic long shoot_next_us;

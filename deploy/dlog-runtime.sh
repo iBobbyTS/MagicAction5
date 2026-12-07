@@ -42,7 +42,7 @@ remove_override() {
 
 if [ "$mode" = rollback ] || [ "$mode" = recover ]; then
     if [ "$mode" = recover ]; then rm -f "$enabled"; fi
-    rm -f "$runtime/ready" "$runtime/armed" "$runtime/pending"
+    rm -f "$runtime/ready" "$runtime/clog2-ready" "$runtime/armed" "$runtime/pending"
     if [ -f "$conf" ]; then
         remove_override "$conf"
         remove_override "$legacy"
@@ -76,7 +76,7 @@ check_firmware
 
 ready() {
     pid=$(systemctl show -P MainPID qmmf-server.service)
-    [ "$pid" -gt 1 ] && [ -r "$runtime/ready" ] &&
+    [ "$pid" -gt 1 ] && [ -r "$runtime/ready" ] && [ -f "$runtime/clog2-ready" ] &&
         [ "$(cat "$runtime/ready")" = "$pid" ] &&
         grep -Fq " $lib" "/proc/$pid/maps" &&
         ! grep -Fq " $lib (deleted)" "/proc/$pid/maps" &&
@@ -101,7 +101,7 @@ mkdir -p "$(dirname "$conf")"
 systemd-run --quiet --unit=magiclapse-dlog-restore --on-active=55s --timer-property=AccuracySec=1s \
     /bin/sh /data/magiclapse/dlog-runtime.sh recover
 systemctl is-active --quiet magiclapse-dlog-restore.timer
-rm -f "$runtime/ready"
+rm -f "$runtime/ready" "$runtime/clog2-ready"
 cat > "$conf" <<'UNIT'
 # MagicAction5 D-Log
 [Service]

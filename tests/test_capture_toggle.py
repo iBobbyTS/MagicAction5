@@ -15,7 +15,7 @@ class EndOfInput(BaseException):
     pass
 
 
-class DlogColorTest(unittest.TestCase):
+class VideoColorTest(unittest.TestCase):
     def test_explicit_dlog_and_stock_selections(self):
         for current, saved, selection, expected, armed in (
             ((61, vc.DLOG_FORMAT), None, "on", vc.DLOG_SOURCE, [61, "1006000000"]),
@@ -71,6 +71,93 @@ class DlogColorTest(unittest.TestCase):
                 vc.select_dlog_color(camera, "restore", root)
             camera.set_video_settings.assert_not_called()
             self.assertEqual(json.loads((runtime / "armed").read_text()), saved)
+
+    def test_clog2_round_trip_retains_original_format_and_dlog_compatibility(self):
+        with tempfile.TemporaryDirectory() as root:
+            runtime = Path(root) / "run"
+            runtime.mkdir()
+            (runtime / "ready").write_text("123")
+            capability = runtime / "clog2-ready"
+            armed = runtime / "armed"
+            saved = Path(root) / "dlog-selection.json"
+            stock = (60, bytes.fromhex("0a06000000"))
+            current = stock
+            camera = Mock()
+            camera.video_settings.side_effect = lambda: current
+
+            def set_video_settings(color, video_format):
+                nonlocal current
+                current = color, video_format
+
+            def read_file(path, *args, **kwargs):
+                if path == "/proc/meminfo":
+                    return mock_open(read_data="MemAvailable: 1000000 kB\n")()
+                if path == vc.CAMERA_TEMP:
+                    return mock_open(read_data="45000\n")()
+                return open(path, *args, **kwargs)
+
+            camera.set_video_settings.side_effect = set_video_settings
+            with (patch.object(vc, "DLOG_RUN", str(runtime)),
+                  patch.object(vc.os, "readlink", return_value="/usr/bin/qmmf-server"),
+                  patch.object(vc, "open", side_effect=read_file, create=True)):
+                with self.assertRaisesRegex(RuntimeError, "C-Log2 recorder unavailable"):
+                    vc.select_dlog_color(camera, "clog2", root)
+                camera.set_video_settings.assert_not_called()
+                capability.touch()
+                vc.select_dlog_color(camera, "clog2", root)
+                self.assertEqual(current, vc.DLOG_SOURCE)
+                self.assertEqual(json.loads(saved.read_text()), ["clog2", 60, "0a06000000"])
+                self.assertEqual(armed.read_bytes(), b'["clog2",60,"0a06000000"]')
+
+                armed.unlink()
+                vc.select_dlog_color(camera, "restore", root)
+                self.assertEqual(armed.read_bytes(), saved.read_bytes())
+                vc.select_dlog_color(camera, "on", root)
+                self.assertEqual(json.loads(saved.read_text()), [60, "0a06000000"])
+                vc.select_dlog_color(camera, "clog2", root)
+                self.assertEqual(json.loads(saved.read_text()), ["clog2", 60, "0a06000000"])
+                camera.set_video_settings.assert_called_once_with(*vc.DLOG_SOURCE)
+
+                vc.select_dlog_color(camera, "60", root)
+                self.assertEqual(current, stock)
+                self.assertFalse(saved.exists())
+                self.assertFalse(armed.exists())
+
+    def test_failed_clog2_switch_preserves_live_and_saved_dlog(self):
+        with tempfile.TemporaryDirectory() as root:
+            runtime = Path(root) / "run"
+            runtime.mkdir()
+            (runtime / "ready").write_text("123")
+            (runtime / "clog2-ready").touch()
+            armed = runtime / "armed"
+            saved = Path(root) / "dlog-selection.json"
+            original = b'[61,"1006000000"]'
+            armed.write_bytes(original)
+            saved.write_bytes(original)
+            camera = Mock()
+            camera.video_settings.return_value = vc.DLOG_SOURCE
+            real_save = vc.save_dlog_selection
+
+            def fail_runtime_write(path, selection):
+                if Path(path) == armed:
+                    raise OSError("runtime file write failed")
+                real_save(path, selection)
+
+            def read_file(path, *args, **kwargs):
+                values = {"/proc/meminfo": "MemAvailable: 1000000 kB\n", vc.CAMERA_TEMP: "45000\n"}
+                if path in values:
+                    return mock_open(read_data=values[path])()
+                return open(path, *args, **kwargs)
+
+            with (patch.object(vc, "DLOG_RUN", str(runtime)),
+                  patch.object(vc.os, "readlink", return_value="/usr/bin/qmmf-server"),
+                  patch.object(vc, "open", side_effect=read_file, create=True),
+                  patch.object(vc, "save_dlog_selection", side_effect=fail_runtime_write)):
+                with self.assertRaisesRegex(OSError, "runtime file write failed"):
+                    vc.select_dlog_color(camera, "clog2", root)
+            camera.set_video_settings.assert_not_called()
+            self.assertEqual(armed.read_bytes(), original)
+            self.assertEqual(saved.read_bytes(), original)
 
 
 class CaptureToggleTest(unittest.TestCase):

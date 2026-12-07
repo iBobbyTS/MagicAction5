@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include "magiclapse.h"
 #include "sha256.h"
+#include "../daemon/video_color_state.h"
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -158,7 +159,7 @@ static void *report_worker(void *unused) {
             "\"native_items\":%d,\"w\":%d,\"h\":%d,\"control\":%d,\"touch_hits\":%d,\"cmd_result\":%d,"
             "\"error\":%d,\"running\":%d,\"frames\":%d,\"interval\":%d,\"interval_idx\":%d,"
             "\"param\":%d,\"pclicks\":%d,\"shutter\":%d,\"enabled\":%d,\"nextus\":%ld,\"photo\":%d,"
-            "\"dlog_ready\":%d,\"dlog_active\":%d,\"dlog_menu\":%d}\n",
+            "\"dlog_ready\":%d,\"dlog_active\":%d,\"dlog_menu\":%d,\"clog2_ready\":%d}\n",
             (long)getpid(),atomic_load(&attached),atomic_load(&ml_status.callback_ticks),
             atomic_load(&ml_status.ew_update_cycle),atomic_load(&ml_status.callback_tid),
             atomic_load(&ml_status.root_ready),atomic_load(&ml_status.panel_visible),
@@ -173,8 +174,9 @@ static void *report_worker(void *unused) {
             atomic_load(&ml_status.param_visible),atomic_load(&ml_status.param_clicks),
             atomic_load(&ml_status.shutter_hooked),atomic_load(&ml_status.enable_cfg),
             atomic_load(&ml_status.shoot_next_us),atomic_load(&ml_status.photo_mode),
-            atomic_load(&ml_status.dlog_ready),atomic_load(&ml_status.dlog_active),atomic_load(&ml_status.dlog_menu));
-        if(n>0 && (n!=last_len || memcmp(buffer,last_status,(size_t)n))) {
+            atomic_load(&ml_status.dlog_ready),atomic_load(&ml_status.dlog_active),atomic_load(&ml_status.dlog_menu),
+            atomic_load(&ml_status.clog2_ready));
+        if(n>0 && (size_t)n<sizeof(buffer) && (n!=last_len || memcmp(buffer,last_status,(size_t)n))) {
             if(write_file_atomic(target,buffer,n)==0){memcpy(last_status,buffer,(size_t)n);last_len=n;}
         }
         /* 2) 树转储请求 */
@@ -220,8 +222,8 @@ static void *report_worker(void *unused) {
                 unlink(control);
             }
         }
+        int ready=access(ML_LOG_RUNTIME "ready",R_OK)==0;
         if(!front_display) {
-            int ready=access("/run/magiclapse-dlog/ready",R_OK)==0;
             if(!dlog_boot_requested && !ready && atomic_load(&ml_status.root_ready) &&
                access("/data/magiclapse/dlog.enabled",F_OK)==0 &&
                access("/run/magiclapse-dlog-attempted",F_OK)!=0) {
@@ -234,9 +236,9 @@ static void *report_worker(void *unused) {
                 }
             }
         }
-        int ready=access("/run/magiclapse-dlog/ready",R_OK)==0;
-        int active=ready && access("/run/magiclapse-dlog/armed",R_OK)==0;
+        int active=ready?ml_active_video_color():ML_COLOR_STOCK;
         atomic_store(&ml_status.dlog_ready,ready);
+        atomic_store(&ml_status.clog2_ready,ready && access(ML_CLOG2_READY,R_OK)==0);
         atomic_store(&ml_status.dlog_active,active);
         /* Leave failed nonblocking sends pending for the next worker cycle. */
         int ival=atomic_load(&ml_status.interval_request);
@@ -261,13 +263,14 @@ static void *report_worker(void *unused) {
         int selection=atomic_load(&ml_status.dlog_request);
         if(selection && ready) {
             char command[24];
-            if(selection==1)snprintf(command,sizeof(command),"dlog on");
-            else snprintf(command,sizeof(command),"dlog %d",selection-2);
+            if(selection==ML_COLOR_DLOG)snprintf(command,sizeof(command),"dlog on");
+            else if(selection==ML_COLOR_CLOG2)snprintf(command,sizeof(command),"dlog clog2");
+            else snprintf(command,sizeof(command),"dlog %d",-selection-1);
             if(send_daemon(command,0))
                 atomic_compare_exchange_strong(&ml_status.dlog_request,&selection,0);
         } else if(!front_display) {
             int saved=access("/data/magiclapse/dlog-selection.json",R_OK)==0;
-            if(!ready || !atomic_load(&ml_status.dlog_eligible) || active==saved) {
+            if(!ready || !atomic_load(&ml_status.dlog_eligible) || (active!=ML_COLOR_STOCK)==saved) {
                 dlog_restore_requested=0;
             } else if(!dlog_restore_requested) {
                 char brightness[24];

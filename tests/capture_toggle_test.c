@@ -66,14 +66,217 @@ static int stub_color_value(void *model,int index) {
 
 static uint32_t stub_color_ticks(void) {return 100;}
 
-static void test_dlog_selection(void) {
-    unsigned char page[COLOR_PENDING_INDEX+sizeof(int)]={0};
-    dlog_list.page=page;
+static int loaded_color_index;
+static void stub_load_color_row(void *self,void *sender) {
+    (void)sender;
+    loaded_color_index=int_at(self,SMART_LOADING_INDEX);
+}
+static void *stub_color_cast(void *object,void *type) {
+    (void)type;
+    return object;
+}
+
+static const char *rendered_color_row;
+static void set_rendered_color(void *title,void *text) {
+    (void)title;
+    rendered_color_row=text;
+}
+
+static void *stable_color_string(const char *text,int32_t length) {
+    (void)length;
+    return (void *)text;
+}
+
+static void *share_color_string(void *text) {return text;}
+
+static void native_color_row_cache(void *self,void *sender) {
+    (void)sender;
+    void *row=pointer_at(self,SMART_ROW);
+    int index=int_at(self,SMART_LOADING_INDEX)-int_at(self,SMART_PADDING)/2;
+    const char *stock[]={ "Normal 8bit", "Normal 10bit", "HLG", "D-Log M 10bit" };
+    const char *text=index>=0 && index<4?stock[index]:NULL;
+    const char *cache=pointer_at(row,ITEM_CACHED_TITLE);
+    /* OnLoadItem updates the label only if the item's cached text differs. */
+    if(text==cache || (text && cache && !strcmp(text,cache)))return;
+    memcpy((char *)row+ITEM_CACHED_TITLE,&text,sizeof(text));
+    ew.shadow_string((char *)row+ITEM_TITLE,(void *)text);
+}
+
+static void test_dlog_row_recycling(void) {
+    unsigned char list[SMART_PADDING+sizeof(int)]={0};
+    unsigned char row[ITEM_CACHED_TITLE+sizeof(void *)]={0};
+    void *row_object=row;
+    memcpy(list+SMART_ROW,&row_object,sizeof(row_object));
+    dlog_list.list=list;
+    dlog_list.stock_count=4;
+    dlog_list.custom_count=2;
+    color_ew.load=native_color_row_cache;
+    color_ew.share_string=share_color_string;
+    ew.cast=stub_color_cast;
+    ew.new_string=stable_color_string;
+    ew.shadow_string=set_rendered_color;
+
+    const int rows[]={5,4,3,4,3,5,3,5,6};
+    const char *titles[]={"C-Log2","D-Log","D-Log M 10bit","D-Log",
+                          "D-Log M 10bit","C-Log2","D-Log M 10bit","C-Log2",NULL};
+    for(int padding=3;padding<=5;padding+=2) {
+        memcpy(list+SMART_PADDING,&padding,sizeof(padding));
+        for(size_t i=0;i<sizeof(rows)/sizeof(rows[0]);i++) {
+            int loading=rows[i]+padding/2;
+            memcpy(list+SMART_LOADING_INDEX,&loading,sizeof(loading));
+            dlog_load_row(list,NULL);
+            assert(int_at(list,SMART_LOADING_INDEX)==loading);
+            assert(titles[i]?rendered_color_row && !strcmp(rendered_color_row,titles[i]):!rendered_color_row);
+        }
+    }
+}
+
+static int carrier_index,native_color_refreshes,color_scroll_offset;
+static int current_stock_color_index(void *model) {
+    assert(model==dlog_list.model);
+    return carrier_index;
+}
+
+static void record_color_scroll(void *list,int offset) {
+    assert(list==(char *)dlog_list.list+SMART_CORE_LIST);
+    color_scroll_offset=offset;
+}
+
+static void stock_color_refresh(void *list,void *sender) {
+    native_color_refreshes++;
+    if(sender==(char *)list+SMART_OPTION_OBSERVER && ((unsigned char *)list)[SMART_FORWARD_OPTION])return;
+    memcpy((char *)list+SMART_SELECTED,&carrier_index,sizeof(carrier_index));
+    record_color_scroll((char *)list+SMART_CORE_LIST,-73*carrier_index);
+}
+
+static void test_dlog_carrier_refresh(void) {
+    unsigned char list[SMART_FORWARD_OPTION+1]={0};
+    int row_height=73;
+    memcpy(list+SMART_ROW_HEIGHT,&row_height,sizeof(row_height));
+    dlog_list.list=list;
     dlog_list.model=&dlog_list;
     dlog_list.stock_count=4;
+    dlog_list.custom_count=2;
+    color_ew.index=current_stock_color_index;
+    color_ew.value=stub_color_value;
+    color_ew.scroll=record_color_scroll;
+    color_ew.option_changed=stock_color_refresh;
+    carrier_index=3;
+    atomic_store(&ml_status.dlog_active,ML_COLOR_DLOG);
+    dlog_scroll_to(3);
+
+    /* The wheel is at D-Log M. Its native apply timer has yet to send any request. */
+    assert(!dlog_list.pending);
+    dlog_stock_option_changed(list,NULL);
+    assert(int_at(list,SMART_SELECTED)==3 && color_scroll_offset==-219);
+
+    dlog_scroll_to(5);
+    dlog_stock_option_changed(list,NULL);
+    assert(int_at(list,SMART_SELECTED)==5 && color_scroll_offset==-365);
+
+    int refreshes=native_color_refreshes;
+    list[SMART_FORWARD_OPTION]=1;
+    dlog_stock_option_changed(list,list+SMART_OPTION_OBSERVER);
+    assert(native_color_refreshes==refreshes+1 && color_scroll_offset==-365);
+
+    list[SMART_FORWARD_OPTION]=0;
+    carrier_index=2;  /* A real stock model change still updates the wheel. */
+    dlog_stock_option_changed(list,NULL);
+    assert(int_at(list,SMART_SELECTED)==2 && color_scroll_offset==-146);
+    atomic_store(&ml_status.dlog_active,ML_COLOR_STOCK);
+    carrier_index=3;
+    dlog_stock_option_changed(list,NULL);
+    assert(int_at(list,SMART_SELECTED)==3 && color_scroll_offset==-219);
+}
+
+static int video_confirm_calls,video_timer_stops;
+static int expected_confirm_request,expected_timer_stops;
+
+static void stop_color_timer(void *timer) {
+    assert(timer==&video_timer_stops);
+    video_timer_stops++;
+}
+
+static void native_color_confirm(void *page,void *sender) {
+    (void)sender;
+    assert(page==dlog_list.page);
+    assert(atomic_load(&ml_status.dlog_request)==expected_confirm_request);
+    assert(video_timer_stops==expected_timer_stops);
+    video_confirm_calls++;
+}
+
+static void test_dlog_fast_confirm(void) {
+    unsigned char page[COLOR_PENDING_INDEX+sizeof(int)]={0};
+    unsigned char list[SMART_SELECTED+sizeof(int)]={0};
+    void *timer=&video_timer_stops;
+    memcpy(page+COLOR_APPLY_TIMER+CORE_TIMER_HANDLE,&timer,sizeof(timer));
+    dlog_list.page=page;
+    dlog_list.list=list;
+    dlog_list.model=&dlog_list;
+    dlog_list.stock_count=4;
+    dlog_list.custom_count=2;
+    color_ew.index=current_stock_color_index;
+    color_ew.value=stub_color_value;
+    color_ew.confirm=native_color_confirm;
+    color_ew.reset_timer=stop_color_timer;
+    ew.ticks=stub_color_ticks;
+    carrier_index=3;
+    atomic_store(&ml_status.dlog_ready,1);
+    atomic_store(&ml_status.clog2_ready,1);
+    atomic_store(&ml_status.dlog_active,ML_COLOR_DLOG);
+    int selected=5;
+    memcpy(list+SMART_SELECTED,&selected,sizeof(selected));
+    expected_confirm_request=ML_COLOR_CLOG2;
+    expected_timer_stops=1;
+    dlog_confirm_row(page,NULL);
+    assert(dlog_list.pending==ML_COLOR_CLOG2);
+
+    /* The worker already sent this choice. Confirm must not enqueue it again. */
+    atomic_store(&ml_status.dlog_request,0);
+    expected_confirm_request=0;
+    expected_timer_stops=2;
+    dlog_confirm_row(page,NULL);
+
+    dlog_list.pending=0;
+    atomic_store(&ml_status.dlog_active,ML_COLOR_CLOG2);
+    expected_timer_stops=3;
+    dlog_confirm_row(page,NULL);
+
+    atomic_store(&ml_status.dlog_active,ML_COLOR_STOCK);
+    selected=3;
+    memcpy(list+SMART_SELECTED,&selected,sizeof(selected));
+    dlog_confirm_row(page,NULL);
+    assert(video_confirm_calls==4);
+}
+
+static void test_dlog_selection(void) {
+    unsigned char page[COLOR_PENDING_INDEX+sizeof(int)]={0};
+    unsigned char list[SMART_PADDING+sizeof(int)]={0};
+    unsigned char row[ITEM_CACHED_TITLE+sizeof(void *)]={0};
+    dlog_list.page=page;
+    dlog_list.list=list;
+    dlog_list.model=&dlog_list;
+    dlog_list.stock_count=4;
+    dlog_list.custom_count=2;
     color_ew.apply=native_press;
     color_ew.value=stub_color_value;
+    color_ew.load=stub_load_color_row;
+    color_ew.share_string=share_color_string;
     ew.ticks=stub_color_ticks;
+    ew.cast=stub_color_cast;
+    ew.shadow_string=stub_text;
+    void *row_object=row;
+    memcpy(list+SMART_ROW,&row_object,sizeof(row_object));
+    for(int padding=3;padding<=5;padding+=2) {
+        memcpy(list+SMART_PADDING,&padding,sizeof(padding));
+        for(int custom=0;custom<2;custom++) {
+            int loading=4+padding/2+custom;
+            memcpy(list+SMART_LOADING_INDEX,&loading,sizeof(loading));
+            dlog_load_row(list,NULL);
+            assert(loaded_color_index==3+padding/2 && int_at(list,SMART_LOADING_INDEX)==loading);
+            assert(!strcmp(label,custom?"C-Log2":"D-Log"));
+        }
+    }
     int index=3;
     memcpy(page+COLOR_PENDING_INDEX,&index,sizeof(index));
     dlog_apply_row(page,NULL);
@@ -85,20 +288,27 @@ static void test_dlog_selection(void) {
     assert(!atomic_load(&ml_status.dlog_request));
     atomic_store(&ml_status.dlog_ready,1);
     dlog_apply_row(page,NULL);
-    assert(native_presses==1 && atomic_load(&ml_status.dlog_request)==1);
+    assert(native_presses==1 && atomic_load(&ml_status.dlog_request)==ML_COLOR_DLOG);
 
-    atomic_store(&ml_status.dlog_active,1);
-    assert(dlog_is_selected(3) && !dlog_is_selected(2));
+    atomic_store(&ml_status.dlog_active,ML_COLOR_DLOG);
+    assert(dlog_is_selected(3)==ML_COLOR_DLOG && !dlog_is_selected(2));
+    index=5;
+    memcpy(page+COLOR_PENDING_INDEX,&index,sizeof(index));
     dlog_apply_row(page,NULL);
-    assert(atomic_load(&ml_status.dlog_request)==1);
+    assert(atomic_load(&ml_status.dlog_request)==ML_COLOR_DLOG);
+    atomic_store(&ml_status.clog2_ready,1);
+    dlog_apply_row(page,NULL);
+    assert(atomic_load(&ml_status.dlog_request)==ML_COLOR_CLOG2);
+    atomic_store(&ml_status.dlog_active,ML_COLOR_CLOG2);
+    assert(dlog_is_selected(3)==ML_COLOR_CLOG2 && !dlog_is_selected(2));
     index=3;
     memcpy(page+COLOR_PENDING_INDEX,&index,sizeof(index));
     dlog_apply_row(page,NULL);
-    assert(native_presses==1 && atomic_load(&ml_status.dlog_request)==63);
+    assert(native_presses==1 && atomic_load(&ml_status.dlog_request)==-62);
     index=2;
     memcpy(page+COLOR_PENDING_INDEX,&index,sizeof(index));
     dlog_apply_row(page,NULL);
-    assert(native_presses==1 && atomic_load(&ml_status.dlog_request)==62);
+    assert(native_presses==1 && atomic_load(&ml_status.dlog_request)==-61);
 }
 
 static struct {int size,opacity,offset,layouts;uint32_t color,alignment;} ev_style;
@@ -871,6 +1081,9 @@ int main(int argc,char **argv) {
 
     if(!strcmp(argv[1],"raw-format"))test_raw_format_cycle();
     else if(!strcmp(argv[1],"dlog-selection"))test_dlog_selection();
+    else if(!strcmp(argv[1],"dlog-row-recycling"))test_dlog_row_recycling();
+    else if(!strcmp(argv[1],"dlog-carrier-refresh"))test_dlog_carrier_refresh();
+    else if(!strcmp(argv[1],"dlog-fast-confirm"))test_dlog_fast_confirm();
     else if(!strcmp(argv[1],"shared-raw"))test_shared_raw();
     else if(!strcmp(argv[1],"front-badge"))test_front_badge();
     else if(!strcmp(argv[1],"running-tap")) {
