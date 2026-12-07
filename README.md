@@ -34,6 +34,5 @@ bash deploy/deploy.sh 123456789ABCDEF
 | `deploy/` | 应用安装、停用与启动取证 |
 | `tools/` | 调试、探测和验收脚本 |
 | `tests/` | 主机侧测试 |
-| `reference/` | 原厂配置快照、插件配置对照和对象类型参考 |
 
-设备操作遵循[设备操作纪律](docs/device/safety.md)。本机实验快照归档在 `.agent-work/action5-archive/evidence/`。
+设备操作遵循[设备操作纪律](docs/device/safety.md)。原厂配置与实验快照归档在本机 `.agent-work/action5-archive/`，恢复方法见[固件参考文件](docs/findings/firmware-reference.md)。

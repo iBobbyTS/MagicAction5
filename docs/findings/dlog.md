@@ -1,6 +1,6 @@
 # Action 5 原生 D-Log 研究记录
 
-更新于 2026-12-06。参考提交 `6af6d2d7c7029e0dbe60db27536163ef37a82e92`。设备为 Osmo Action 5 Pro（AC204），传感器调校为 OV50H40。相机的 CamX、CHI override 和 Chromatix 文件均与本机固件副本核对过 SHA-256。
+更新于 2026-12-06。参考提交 `b0e5a9b52b2d6acfa62e127f8e312b8ddce8a86c`。设备为 Osmo Action 5 Pro（AC204），传感器调校为 OV50H40。相机的 CamX、CHI override 和 Chromatix 文件均与本机固件副本核对过 SHA-256。
 
 ## 2026-12-06 实装结果
 
@@ -10,7 +10,7 @@
 
 ## 2026-12-05 历史基线与目标
 
-- 已部署的 D-Log 用 HLG 当载体，在原厂 Main10 编码之前取得未编码的线性存储 P010 帧，由 CPU 反解原厂 HLG 曲线、转换色域并应用 D-Log 曲线。现行入口限制为普通 Video Pro 的 1920×1080、`30000/1001` fps。实验片 `0040` 完整解码 37 帧，MP4 的 `nclx` 为 `2,2,1`、有限范围。原生色彩菜单及参数栏已能显示 `D-Log`。相关提交为 `ca9e15f`、`1949eef`。原始证据见本机 `.agent-work/debug/action5-dlog-integration/`。
+- 已部署的 D-Log 用 HLG 当载体，在原厂 Main10 编码之前取得未编码的线性存储 P010 帧，由 CPU 反解原厂 HLG 曲线、转换色域并应用 D-Log 曲线。现行入口限制为普通 Video Pro 的 1920×1080、`30000/1001` fps。实验片 `0040` 完整解码 37 帧，MP4 的 `nclx` 为 `2,2,1`、有限范围。原生色彩菜单及参数栏已能显示 `D-Log`。相关提交为 `1fcb7b6`、`126e0df`。原始证据见本机 `.agent-work/debug/action5-dlog-integration/`。
 - 下一版以原厂 D-Log M 为底层载体。色域和曲线放在 ISP 参数阶段，帧沿原厂 10-bit UBWC 路径进入 Main10 编码器。屏幕采用原厂 D-Log M 显示路径，色彩菜单保留「预览还原」。
 - 本轮已验证 **4K59.94 的原生 D-Log 候选曲线、原厂 Main10 编码和 D-Log M 的预览还原开关**。接入完整 D-Gamut、限定主录像节点、校正文件色彩标记以及部署新版仍待验证。
 
