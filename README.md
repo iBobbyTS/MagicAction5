@@ -36,3 +36,10 @@ bash deploy/deploy.sh 123456789ABCDEF
 | `tests/` | 主机侧测试 |
 
 设备操作遵循[设备操作纪律](docs/device/safety.md)。原厂配置与实验快照归档在本机 `.agent-work/action5-archive/`，恢复方法见[固件参考文件](docs/findings/firmware-reference.md)。
+
+## 参考与致谢
+
+- Alliot 的博客文章记录了 Action 5 Pro 的早期开发工作。 [给 Action 5 Pro 解锁 BL 并开启 adbd](https://blog.alliot.tech/post/osmo-action5pro-unlock-bootloader-adbd)
+- 本项目参考了 Action Control 的原生相机控制和 GUI 插件实现，沿用了其中的 SHA‑256 实现及部分 GUI 代码。 [AlliotTech/action-control](https://github.com/AlliotTech/action-control)
+
+本项目采用 [MIT 许可证](LICENSE)，并保留 AlliotTech 的原版权声明。
