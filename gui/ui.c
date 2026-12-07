@@ -69,6 +69,9 @@ void *string(const char *text) {return ew.new_string(text,(int32_t)strlen(text))
 int is_normal_photo(void) {
     return ew.is_normal_photo && ew.is_normal_photo(NULL);
 }
+int is_normal_video(void) {
+    return ew.is_normal_video && ew.is_normal_video(NULL);
+}
 int touch_tap(const unsigned char *touch) {
     /* 原厂移交会对旧 handler 发一次取消式释放，即使触点还在卡片内。 */
     if(!touch[TOUCH_INSIDE] || touch[TOUCH_AUTO_DEFLECTED])return 0;
@@ -208,6 +211,8 @@ int ml_ui_prepare(int front_only) {
 #undef RESOLVE
     void *symbol=dlsym(RTLD_DEFAULT,"ArchwayCamera_IsNormalPhoto");
     memcpy(&ew.is_normal_photo,&symbol,sizeof(symbol));
+    symbol=dlsym(RTLD_DEFAULT,"ArchwayCamera_IsNormalVideo");
+    memcpy(&ew.is_normal_video,&symbol,sizeof(symbol));
     if(front_display) {
         ew.front_page_class=dlsym(RTLD_DEFAULT,"__vmt_LiveviewLiveviewPage");
         ew.front_param_icon_class=dlsym(RTLD_DEFAULT,"__vmt_LiveviewImageSettingIcon");
@@ -237,10 +242,11 @@ void *find(void *type) {int budget=4096;return find_group(root_object,type,0,&bu
 static void inspect_param(int32_t *changed) {
     void *p=find(ew.pannel_class);
     update_dlog_color_card(p,changed);
-    int photo=p && (int_at(p,VIEW_FLAGS)&FLAG_VISIBLE) && is_normal_photo();
+    int visible=p && (int_at(p,VIEW_FLAGS)&FLAG_VISIBLE);
+    int photo=visible && is_normal_photo(),video=visible && is_normal_video();
     inspect_raw_format(p,photo,changed);
     atomic_store(&ml_status.photo_mode,photo);
-    inspect_interval_cards(p,photo,changed);
+    inspect_interval_cards(p,photo,video,changed);
 }
 
 static void find_three(void *group,void *ta,void *tb,void *tc,void **oa,void **ob,void **oc,int depth,int *budget,int *panel_alive) {

@@ -59,7 +59,8 @@ typedef struct {
     _Atomic int bracket_hooked, bracket_enabled, bracket_running, bracket_frames, bracket_result;
     _Atomic int bracket_enable_request;
     _Atomic int live_ready, live_enabled, live_warm, live_enable_request;
-    _Atomic int heif_ready, heif_enabled, heif_enable_request;
+    _Atomic int native_heif_ready, native_heif, native_heif_busy, photo_format_request;
+    _Atomic int fps_ready, integer_fps, fps_mode_request;
 } MlStatus;
 
 extern MlStatus ml_status;
@@ -73,7 +74,8 @@ void ml_wake_command_worker(void);
 void ml_prepare_bracket(void);
 void ml_request_bracket_enable(int enabled);
 void ml_request_live_enable(int enabled);
-void ml_request_heif_enable(int enabled);
+void ml_request_photo_format(int format);
+void ml_request_fps_mode(int integer);
 int ml_trigger_bracket(uint64_t timestamp);
 void ml_prepare_log_preview(int front);
 void ml_sync_log_preview(int carrier);

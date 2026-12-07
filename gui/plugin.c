@@ -131,8 +131,13 @@ void ml_request_live_enable(int enabled) {
     ml_wake_command_worker();
 }
 
-void ml_request_heif_enable(int enabled) {
-    atomic_store(&ml_status.heif_enable_request,enabled);
+void ml_request_photo_format(int format) {
+    atomic_store(&ml_status.photo_format_request,format);
+    ml_wake_command_worker();
+}
+
+void ml_request_fps_mode(int integer) {
+    atomic_store(&ml_status.fps_mode_request,integer);
     ml_wake_command_worker();
 }
 
@@ -202,7 +207,7 @@ static void *report_worker(void *unused) {
             "\"param\":%d,\"pclicks\":%d,\"shutter\":%d,\"enabled\":%d,\"nextus\":%ld,\"photo\":%d,"
             "\"dlog_ready\":%d,\"dlog_active\":%d,\"dlog_menu\":%d,\"clog2_ready\":%d,\"log_preview\":%d,"
             "\"bracket_hook\":%d,\"bracket\":%d,\"bracket_running\":%d,\"bracket_frames\":%d,\"bracket_result\":%d,"
-            "\"live_ready\":%d,\"live_photo\":%d,\"heif_ready\":%d,\"heif\":%d}\n",
+            "\"live_ready\":%d,\"live_photo\":%d,\"native_heif_ready\":%d,\"native_heif\":%d}\n",
             (long)getpid(),atomic_load(&attached),atomic_load(&ml_status.callback_ticks),
             atomic_load(&ml_status.ew_update_cycle),atomic_load(&ml_status.callback_tid),
             atomic_load(&ml_status.root_ready),atomic_load(&ml_status.panel_visible),
@@ -222,8 +227,8 @@ static void *report_worker(void *unused) {
             atomic_load(&ml_status.bracket_hooked),atomic_load(&ml_status.bracket_enabled),
             atomic_load(&ml_status.bracket_running),atomic_load(&ml_status.bracket_frames),
             atomic_load(&ml_status.bracket_result),atomic_load(&ml_status.live_ready),
-            atomic_load(&ml_status.live_enabled),atomic_load(&ml_status.heif_ready),
-            atomic_load(&ml_status.heif_enabled));
+            atomic_load(&ml_status.live_enabled),atomic_load(&ml_status.native_heif_ready),
+            atomic_load(&ml_status.native_heif));
         if(n>0 && (size_t)n<sizeof(buffer) && (n!=last_len || memcmp(buffer,last_status,(size_t)n))) {
             if(write_file_atomic(target,buffer,n)==0){memcpy(last_status,buffer,(size_t)n);last_len=n;}
         }
@@ -312,10 +317,17 @@ static void *report_worker(void *unused) {
             if(send_daemon(live?"live-enable 1":"live-enable 0",1))
                 atomic_compare_exchange_strong(&ml_status.live_enable_request,&live,-1);
         }
-        int heif=atomic_load(&ml_status.heif_enable_request);
-        if(heif>=0 && atomic_load(&ml_status.param_config_ready)) {
-            if(send_daemon(heif?"heif-enable 1":"heif-enable 0",1))
-                atomic_compare_exchange_strong(&ml_status.heif_enable_request,&heif,-1);
+        int photo_format=atomic_load(&ml_status.photo_format_request);
+        if(photo_format>=0 && atomic_load(&ml_status.param_config_ready)) {
+            char command[24];
+            snprintf(command,sizeof(command),"photo-format %d",photo_format);
+            if(send_daemon(command,1))
+                atomic_compare_exchange_strong(&ml_status.photo_format_request,&photo_format,-1);
+        }
+        int fps=atomic_load(&ml_status.fps_mode_request);
+        if(fps>=0 && atomic_load(&ml_status.param_config_ready)) {
+            if(send_daemon(fps?"fps-mode 1":"fps-mode 0",1))
+                atomic_compare_exchange_strong(&ml_status.fps_mode_request,&fps,-1);
         }
         int req=front_display?0:atomic_load(&ml_status.start_request);
         if(req) {
@@ -349,7 +361,7 @@ static void *report_worker(void *unused) {
         }
         /* 5) 轮询 daemon 状态（running/frames/interval/enabled）；
               连续读失败 >3s（daemon 死亡）→ 状态归零，角标不残留 */
-        char dbuf[512];
+        char dbuf[768];
         int nread=read_small(ML_DAEMON_DIR "/status.json",dbuf,sizeof(dbuf));
         if(nread>0) {
             status_fail=0;
@@ -376,11 +388,18 @@ static void *report_worker(void *unused) {
                 atomic_store(&ml_status.live_ready,live_ready);
                 atomic_store(&ml_status.live_enabled,live_enabled);
                 atomic_store(&ml_status.live_warm,live_warm);
-                int heif_ready=0,heif_enabled=0;
-                parse_status(dbuf,"heif_ready",&heif_ready);
-                parse_status(dbuf,"heif",&heif_enabled);
-                atomic_store(&ml_status.heif_ready,heif_ready);
-                atomic_store(&ml_status.heif_enabled,heif_enabled);
+                int native_heif_ready=0,native_heif=0,native_heif_busy=0;
+                parse_status(dbuf,"native_heif_ready",&native_heif_ready);
+                parse_status(dbuf,"native_heif",&native_heif);
+                parse_status(dbuf,"native_heif_busy",&native_heif_busy);
+                atomic_store(&ml_status.native_heif_ready,native_heif_ready);
+                atomic_store(&ml_status.native_heif,native_heif);
+                atomic_store(&ml_status.native_heif_busy,native_heif_busy);
+                int fps_ready=0,integer_fps=0;
+                parse_status(dbuf,"fps_ready",&fps_ready);
+                parse_status(dbuf,"integer_fps",&integer_fps);
+                atomic_store(&ml_status.fps_ready,fps_ready);
+                atomic_store(&ml_status.integer_fps,integer_fps);
                 /* 使用共同的 CLOCK_MONOTONIC 基准；重读同一份 status 不推迟倒计时。 */
                 long next_us=0;
                 if(running)parse_status_float_us(dbuf,"next_at",&next_us);
@@ -399,8 +418,10 @@ static void *report_worker(void *unused) {
                 atomic_store(&ml_status.live_ready,0);
                 atomic_store(&ml_status.live_enabled,0);
                 atomic_store(&ml_status.live_warm,0);
-                atomic_store(&ml_status.heif_ready,0);
-                atomic_store(&ml_status.heif_enabled,0);
+                atomic_store(&ml_status.native_heif_ready,0);
+                atomic_store(&ml_status.native_heif,0);
+                atomic_store(&ml_status.native_heif_busy,0);
+                atomic_store(&ml_status.fps_ready,0);
                 if(front_display)atomic_store(&ml_status.param_config_ready,0);
             }
             if(!req)atomic_store(&ml_status.shoot_busy,0);
@@ -464,7 +485,8 @@ static void attach_extension(void) {
     atomic_store(&ml_status.enable_request,-1);
     atomic_store(&ml_status.bracket_enable_request,-1);
     atomic_store(&ml_status.live_enable_request,-1);
-    atomic_store(&ml_status.heif_enable_request,-1);
+    atomic_store(&ml_status.photo_format_request,-1);
+    atomic_store(&ml_status.fps_mode_request,-1);
     if(ml_ui_prepare(front_display)) {atomic_store(&ml_status.error,2);menu_mode=0;return;}
     ml_prepare_log_preview(front_display);
     command_wake_fd=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);

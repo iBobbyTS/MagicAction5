@@ -2,6 +2,7 @@
 import ctypes as C
 import hashlib
 import os
+import struct
 import sys
 import time
 
@@ -9,8 +10,27 @@ LIB = "/usr/lib/libdcam_camera_service_client.so"
 LIB_SHA = "98731a8252ee1d1e557af05e3369d33192b9c25142e97513c774f47c16bf27fa"
 
 
+def picture_geometry(value):
+    if value is None or len(value) < 12:
+        return None
+    # The client ABI stores aspect, a reserved word, and size as uint32_t.
+    aspect, _, size = struct.unpack_from("<III", value)
+    return size, aspect
+
+
+def with_picture_geometry(value, size, aspect):
+    updated = bytearray(value)
+    struct.pack_into("<I", updated, 0, aspect)
+    struct.pack_into("<I", updated, 8, size)
+    return bytes(updated)
+
+
 class P(C.Structure):
     _fields_ = [("user_data", C.c_void_p), ("on_disconnect", C.c_void_p)]
+
+
+class Burst(C.Structure):
+    _fields_ = [("milliseconds", C.c_uint32), ("count", C.c_uint8)]
 
 
 class Camera:
@@ -34,7 +54,7 @@ class Camera:
             "camera_get_mode_profile": [C.c_void_p, C.POINTER(C.c_int)],
             "camera_set_mode_profile": [C.c_void_p, C.c_int],
             "camera_get_picture_storage_format": [C.c_void_p, C.POINTER(C.c_int)],
-            "camera_set_picture_storage_format": [C.c_void_p, C.POINTER(C.c_int)],
+            "camera_set_picture_storage_format": [C.c_void_p, C.c_int],
             "camera_get_picture_format": [C.c_void_p, C.POINTER(C.c_ubyte)],
             "camera_set_picture_format": [C.c_void_p, C.POINTER(C.c_ubyte)],
             "camera_get_capture_state": [C.c_void_p, C.POINTER(C.c_int)],
@@ -50,6 +70,10 @@ class Camera:
             "camera_get_video_format": [C.c_void_p, C.c_void_p],
             "camera_set_video_format": [C.c_void_p, C.c_void_p],
             "camera_start_capture": [C.c_void_p],
+            "camera_get_burst_param": [C.c_void_p, C.POINTER(Burst)],
+            "camera_set_burst_param": [C.c_void_p, C.POINTER(Burst)],
+            "camera_start_shooting": [C.c_void_p],
+            "camera_stop_shooting": [C.c_void_p],
         }.items():
             f = getattr(lib, n); f.argtypes = a; f.restype = C.c_int
         p = P(); m = C.c_void_p(); d = C.c_void_p()
@@ -87,9 +111,24 @@ class Camera:
         self.lib.camera_get_picture_storage_format(self.device, C.byref(value))
         return value.value
 
+    def burst_parameters(self):
+        value = Burst()
+        if self.lib.camera_get_burst_param(self.device, C.byref(value)):
+            raise RuntimeError("无法读取原厂定时连拍参数")
+        return value.milliseconds, value.count
+
+    def set_burst_parameters(self, parameters):
+        value = Burst(*parameters)
+        return self.lib.camera_set_burst_param(self.device, C.byref(value))
+
+    def start_burst(self):
+        return self.lib.camera_start_shooting(self.device)
+
+    def stop_burst(self):
+        return self.lib.camera_stop_shooting(self.device)
+
     def set_picture_storage_format(self, storage_format):
-        value = C.c_int(storage_format)
-        return self.lib.camera_set_picture_storage_format(self.device, C.byref(value))
+        return self.lib.camera_set_picture_storage_format(self.device, storage_format)
 
     def picture_format(self):
         value = (C.c_ubyte * 32)()
@@ -174,11 +213,26 @@ class Camera:
             raise RuntimeError("无法读取录像色彩和规格")
         return color.value, bytes(video_format[:5])
 
+    def video_format(self):
+        if self.profile() != 1:
+            raise RuntimeError("帧率模式只用于普通录像")
+        for getter, expected in ((self.lib.camera_get_record_state, 3),
+                                 (self.lib.camera_get_capture_state, 0)):
+            value = C.c_int(-1)
+            if getter(self.device, C.byref(value)) != 0 or value.value != expected:
+                raise RuntimeError("录像空闲后才能切换帧率模式")
+        current = (C.c_ubyte * 64)()
+        if self.lib.camera_get_video_format(self.device, current) != 0:
+            raise RuntimeError("无法读取录像规格")
+        return bytes(current[:5])
+
+    def set_video_format(self, value):
+        return self.lib.camera_set_video_format(self.device, (C.c_ubyte * 5).from_buffer_copy(value))
+
     def set_video_settings(self, color, video_format):
         _, current_format = self.video_settings()
         if current_format != video_format:
-            value = (C.c_ubyte * 5).from_buffer_copy(video_format)
-            if self.lib.camera_set_video_format(self.device, value) != 0:
+            if self.set_video_format(video_format) != 0:
                 raise RuntimeError("录像规格设置失败")
         deadline = time.monotonic() + 3
         while self.video_settings()[1] != video_format:

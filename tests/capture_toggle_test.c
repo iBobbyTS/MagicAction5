@@ -14,7 +14,8 @@ const int ml_interval_count=3;
 void ml_request_enable(int enabled) {atomic_store(&ml_status.enable_request,enabled);}
 void ml_request_bracket_enable(int enabled) {atomic_store(&ml_status.bracket_enable_request,enabled);}
 void ml_request_live_enable(int enabled) {atomic_store(&ml_status.live_enable_request,enabled);}
-void ml_request_heif_enable(int enabled) {atomic_store(&ml_status.heif_enable_request,enabled);}
+void ml_request_photo_format(int format) {atomic_store(&ml_status.photo_format_request,format);}
+void ml_request_fps_mode(int integer) {atomic_store(&ml_status.fps_mode_request,integer);}
 void ml_request_video_color(int selection) {atomic_store(&ml_status.dlog_request,selection);}
 void ml_sync_log_preview(int carrier) {(void)carrier;}
 int ml_log_preview_mode(void) {return 0;}
@@ -588,7 +589,7 @@ static void scan_param(int32_t *changed) {
     else inspect_param(changed);
 }
 
-static void test_param_first_scan(int front) {
+static void test_param_first_scan(int front,int video) {
     front_display=front;
     ew.group_class=&ew.group_class;ew.pannel_class=&ew.pannel_class;ew.dtbtn_class=&ew.dtbtn_class;
     ew.outline_class=&ew.outline_class;ew.param_tail_class=&ew.param_tail_class;
@@ -647,6 +648,29 @@ static void test_param_first_scan(int front) {
     atomic_store(&ml_status.enable_cfg,1);
     atomic_store(&ml_status.shoot_interval,10);
     atomic_store(&ml_status.param_config_ready,1);
+    if(video) {
+        param_toggle_card.value=NULL;
+        ew.is_normal_video=stub_normal_photo;
+        ew.is_normal_photo=NULL;
+        atomic_store(&ml_status.fps_ready,1);
+        scan_param(&changed);
+        refresh_param_toggle(&changed);
+        assert(param_pannel==p && changed && param_mounted_count==1);
+        assert(param_cards_in_order(p) && pointer_at(native[2],VIEW_FRONT)==param_fps_card.view);
+        assert(!strcmp(views[view_index(param_fps_card.title)].text,"帧率模式"));
+        assert(!strcmp(views[view_index(param_fps_card.value)].text,"分数帧率"));
+        AcPoint at={40,60};
+        atomic_store(&ml_status.fps_mode_request,-1);
+        send_touch(param_fps_card,0xb0,at,at,1,0);
+        assert(atomic_load(&ml_status.fps_mode_request)==1);
+        atomic_store(&ml_status.integer_fps,1);
+        scan_param(&changed);
+        refresh_param_toggle(&changed);
+        assert(!strcmp(views[view_index(param_fps_card.value)].text,"整数帧率"));
+        send_touch(param_fps_card,0xb0,at,at,1,0);
+        assert(atomic_load(&ml_status.fps_mode_request)==0);
+        return;
+    }
     normal_photo=0;
     scan_param(&changed);
     assert(!param_pannel && !changed);
@@ -916,6 +940,45 @@ static void tap_format(ParamCard card) {
     send_touch(card,0xb0,at,at,1,0);
 }
 static const char *format_text(ParamCard card) {return pointer_at(card.view,0xaa0+0x4b8);}
+
+static void test_native_photo_format_cycle(int front) {
+    static const char *const labels[]={"JPEG","HEIC","RAW","JPEG+RAW","HEIC+RAW"};
+    const int stock[]={2,2,3,3,3};
+    const int heif[]={0,1,0,0,2};
+    int compactor=mock_compactor();
+    stock_format=2;
+    front_display=front;
+    ParamCard card=make_format_fixture();
+    int dir=raw_directory();
+    assert(dir>=0);
+    int peer=front?raw_control_lock(dir,".rear-shared"):-1;
+    assert(!front || peer>=0);
+    atomic_store(&ml_status.native_heif_ready,1);
+    atomic_store(&ml_status.param_config_ready,1);
+    for(int selection=0;selection<5;selection++) {
+        stock_format=stock[selection];
+        stub_format_update(card.view);
+        atomic_store(&ml_status.native_heif,heif[selection]);
+        if(selection==2)assert(arm_raw_format(dir) && remember_raw_format());
+        scan_format();
+        assert(!strcmp(format_text(card),labels[selection]));
+        atomic_store(&ml_status.photo_format_request,-1);
+        tap_format(card);
+        assert(atomic_load(&ml_status.photo_format_request)==(selection+1)%5);
+        if(selection==2) {
+            disarm_raw_format();
+            assert(forget_raw_preference());
+        }
+    }
+    atomic_store(&ml_status.native_heif_busy,1);
+    atomic_store(&ml_status.photo_format_request,-1);
+    tap_format(card);
+    assert(atomic_load(&ml_status.photo_format_request)==-1 && !native_presses);
+    if(peer>=0)close(peer);
+    close(dir);
+    close(compactor);
+}
+
 static void exchange_display(int request,int reply,char action) {
     char ack=0;
     assert(write(request,&action,1)==1 && read(reply,&ack,1)==1 && ack==action);
@@ -1086,6 +1149,8 @@ int main(int argc,char **argv) {
     atomic_store(&ml_status.enable_request,-1);
 
     if(!strcmp(argv[1],"raw-format"))test_raw_format_cycle();
+    else if(!strcmp(argv[1],"photo-format"))test_native_photo_format_cycle(0);
+    else if(!strcmp(argv[1],"front-photo-format"))test_native_photo_format_cycle(1);
     else if(!strcmp(argv[1],"dlog-selection"))test_dlog_selection();
     else if(!strcmp(argv[1],"dlog-row-recycling"))test_dlog_row_recycling();
     else if(!strcmp(argv[1],"dlog-carrier-refresh"))test_dlog_carrier_refresh();
@@ -1141,9 +1206,13 @@ int main(int argc,char **argv) {
     } else if(!strcmp(argv[1],"capture-badge")) {
         test_capture_badge();
     } else if(!strcmp(argv[1],"param-first-scan")) {
-        test_param_first_scan(0);
+        test_param_first_scan(0,0);
     } else if(!strcmp(argv[1],"front-param")) {
-        test_param_first_scan(1);
+        test_param_first_scan(1,0);
+    } else if(!strcmp(argv[1],"fps-card")) {
+        test_param_first_scan(0,1);
+    } else if(!strcmp(argv[1],"front-fps-card")) {
+        test_param_first_scan(1,1);
     } else {
         assert(0 && "unknown test case");
     }

@@ -1,4 +1,4 @@
-"""Prepare the AC204's normal 4K30 and 4K60 video profiles in RAM."""
+"""Prepare the AC204's normal integer video profiles in RAM."""
 
 import copy
 import hashlib
@@ -9,17 +9,87 @@ import stat
 import struct
 import sys
 import tempfile
+import time
 
 
 RUNTIME = Path("/run/magiclapse-fps")
+RATE_PREFERENCE = Path("/data/magiclapse/integer-fps.selected")
 GST_PROFILE = Path("/system/etc/gst_frwk_sp.json")
 DEFAULT_SETTINGS = Path("/system/etc/dji_default_camera_ov50h40_us.json")
 CURRENT_SETTINGS = Path("/data/camera/dji_current_camera_ov50h40_us.json")
 TIMECODE_SETTINGS = Path("/data/camera/dji_tc_recovery.bin")
+BURST_TRIAL = RUNTIME / "computational-burst-trial"
+BURST_PREFERENCE = Path("/data/magiclapse/native-burst.enabled")
+BURST_PROFILE = RUNTIME / "computational-burst-profile"
+BURST_THREE = "e803000003"
+BURST_FIVE = "e803000005"
 GST_DIGEST = "d449fe3993368b9d533681bc3ed42f0beba492dbb4e86fc040e804a4c8fc7769"
 SETTINGS_DIGEST = "6e460f80e71bc64b1406a76b8350e8efa8b21bc5ad131921e68980b7b07b4c53"
-RATES = ((30, 2997, 3, 14, 15), (60, 5994, 6, 16, 12))
-UHD_16_9 = 0x10
+# fps, stock group suffix, stock enum, exact enum, formal sensor mode.
+RATES = ((24, 2397, 1, 13, 17), (30, 2997, 3, 14, 15), (48, 4795, 4, 15, 14),
+         (60, 5994, 6, 16, 12), (120, 11988, 7, 24, 27))
+VIDEO_GEOMETRIES = {
+    0x0A: ("1920x1080", False),
+    0x10: ("3840x2160", False),
+    0x2D: ("2688x1512", False),
+    0x5F: ("2688x2016", True),
+    0x67: ("3840x2880", True),
+}
+
+
+def video_rate_variant(value, integer):
+    if len(value) != 5 or value[0] not in VIDEO_GEOMETRIES:
+        return value
+    for _, _, fraction, exact, _ in RATES:
+        if value[1] in (fraction, exact):
+            return value[:1] + bytes([exact if integer else fraction]) + value[2:]
+    return value
+
+
+def integer_mode_selected():
+    try:
+        info = RATE_PREFERENCE.lstat()
+    except FileNotFoundError:
+        return False
+    return (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+            and stat.S_IMODE(info.st_mode) == 0o600 and not info.st_size)
+
+
+def save_integer_mode(integer):
+    if integer:
+        if integer_mode_selected():
+            return
+        fd = os.open(RATE_PREFERENCE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    elif integer_mode_selected():
+        RATE_PREFERENCE.unlink()
+
+
+def select_video_rate_mode(camera, integer):
+    current = camera.video_format()
+    selected = video_rate_variant(current, integer)
+    previous = integer_mode_selected()
+    # The native format handler reads the preference before applying a request.
+    # Disable it before requesting a fractional format and restore it on failure.
+    if previous and not integer:
+        save_integer_mode(False)
+    try:
+        if selected != current:
+            if camera.set_video_format(selected):
+                raise RuntimeError("相机拒绝切换帧率模式")
+            deadline = time.monotonic() + 3
+            while camera.video_format() != selected:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("相机未确认帧率切换")
+                time.sleep(0.05)
+        if integer:
+            save_integer_mode(True)
+    except (OSError, RuntimeError):
+        save_integer_mode(previous)
+        raise
 
 
 def read_factory(path, digest):
@@ -33,16 +103,18 @@ def stream_profiles(settings):
     profiles = settings["stream_profile"]
     groups = profiles["video_stream_groups"]
     switches = profiles["stream_group_switch_map"]
-    if len(groups) != 149 or len(switches) + len(RATES) > 150:
+    if len(groups) != 149 or len(switches) + len(RATES) * len(VIDEO_GEOMETRIES) > 150:
         raise ValueError("unexpected factory stream group limits")
-    for hz, fractional, _, _, sensor_mode in RATES:
-        source = f"video_3840x2160_{fractional}"
-        name = f"video_3840x2160_{100 * hz}"
-        group, = (item for item in groups if item["group_id"] == source)
-        switch, = (row for row in switches if row[0] == source)
-        if group["group_param"]["formal_sensormode"] != sensor_mode:
-            raise ValueError(f"unexpected sensor mode for {source}")
-        switches.append([name, *switch[1:]])
+    for size, full_height in VIDEO_GEOMETRIES.values():
+        for hz, fractional, _, _, sensor_mode in RATES:
+            source = f"video_{size}_{fractional}"
+            name = f"video_{size}_{100 * hz}"
+            group, = (item for item in groups if item["group_id"] == source)
+            switch, = (row for row in switches if row[0] == source)
+            expected_mode = 0 if full_height and hz == 120 else sensor_mode
+            if group["group_param"]["formal_sensormode"] != expected_mode:
+                raise ValueError(f"unexpected sensor mode for {source}")
+            switches.append([name, *switch[1:]])
     return settings
 
 
@@ -56,6 +128,46 @@ def normal_video_camera(settings):
     return camera
 
 
+def burst_trial_enabled():
+    for marker in (BURST_TRIAL, BURST_PREFERENCE):
+        try:
+            info = marker.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(info.st_mode) and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o600 and not info.st_size:
+            return True
+    return False
+
+
+def configure_middle_burst(settings, enabled):
+    """Alias the factory short burst only in the normal M still size."""
+    still, = (node for node in settings["topmode"]["nodes"] if node["node_key"].startswith("05;"))
+    default, = (node for node in still["custom_id"]["nodes"] if node["node_key"].startswith("00;"))
+    camera, = (node for node in default["camdev"]["nodes"] if node["node_key"].startswith("00;"))
+    matched = 0
+    for advance in camera.get("advance_mode", {}).get("nodes", ()):
+        for storage in advance.get("p_storage_format", {}).get("nodes", ()):
+            for size in storage.get("p_size", {}).get("nodes", ()):
+                if "0300" not in size["node_key"].split(";", 1)[0].split(","):
+                    continue
+                burst = size.get("time_limited_burst_param", {})
+                for node in burst.get("nodes", ()):
+                    encoded, _, attributes = node["node_key"].partition(";")
+                    keys = encoded.split(",")
+                    if BURST_FIVE not in keys:
+                        continue
+                    matched += 1
+                    keys = [key for key in keys if key != BURST_THREE]
+                    if enabled:
+                        keys.append(BURST_THREE)
+                    node["node_key"] = ",".join(keys) + ";" + attributes
+                current, sep, attributes = burst.get("cur_node", "").partition(";")
+                if not enabled and current == BURST_THREE:
+                    burst["cur_node"] = "0000000001" + sep + attributes
+    if enabled and matched != 3:
+        raise ValueError("unexpected AC204 middle-size burst settings")
+
+
 def format_rational(encoded):
     fmt = bytes.fromhex(encoded)
     if len(fmt) != 26:
@@ -63,26 +175,39 @@ def format_rational(encoded):
     return struct.unpack_from("<BII", fmt)
 
 
+def restore_selected_integer_rate(settings):
+    video = normal_video_camera(settings)["v_format"]
+    encoded, attributes = video["cur_node"].split(";", 1)
+    rate = format_rational(encoded)
+    if rate and rate[0] in VIDEO_GEOMETRIES and rate[2] == 1001 and any(rate[1] == hz * 1000 for hz, *_ in RATES):
+        fmt = bytearray.fromhex(encoded)
+        struct.pack_into("<I", fmt, 5, 1000)
+        if struct.unpack_from("<II", fmt, 18) == (rate[1], 1001):
+            struct.pack_into("<I", fmt, 22, 1000)
+        video["cur_node"] = fmt.hex() + ";" + attributes
+
+
 def add_video_formats(settings):
     camera = normal_video_camera(settings)
-    for hz, _, _, _, _ in RATES:
-        fractional = (UHD_16_9, hz * 1000, 1001)
-        exact = (UHD_16_9, hz * 1000, 1000)
-        matches = 0
-        for node in camera["v_format"]["nodes"]:
-            encoded, attributes = node["node_key"].split(";", 1)
-            keys = encoded.split(",")
-            formats = [format_rational(key) for key in keys]
-            if fractional not in formats:
-                continue
-            matches += 1
-            if exact not in formats:
-                template = bytearray.fromhex(keys[formats.index(fractional)])
-                struct.pack_into("<I", template, 5, 1000)
-                keys.append(template.hex())
-                node["node_key"] = ",".join(keys) + ";" + attributes
-        if matches != 1:
-            raise ValueError(f"missing unique 4K{hz} setting")
+    for resolution in VIDEO_GEOMETRIES:
+        for hz, _, _, _, _ in RATES:
+            fractional = (resolution, hz * 1000, 1001)
+            exact = (resolution, hz * 1000, 1000)
+            matches = 0
+            for node in camera["v_format"]["nodes"]:
+                encoded, attributes = node["node_key"].split(";", 1)
+                keys = encoded.split(",")
+                formats = [format_rational(key) for key in keys]
+                if fractional not in formats:
+                    continue
+                matches += 1
+                if exact not in formats:
+                    template = bytearray.fromhex(keys[formats.index(fractional)])
+                    struct.pack_into("<I", template, 5, 1000)
+                    keys.append(template.hex())
+                    node["node_key"] = ",".join(keys) + ";" + attributes
+            if matches != 1:
+                raise ValueError(f"missing unique {resolution:#04x} {hz} fps setting")
 
     cap = bytes.fromhex(camera["camcap_video_format"])
     if len(cap) < 7 or cap[:4] != b"\x02\x00\x00\x01":
@@ -91,10 +216,11 @@ def add_video_formats(settings):
     if length != 1 + 3 * count or len(cap) != 7 + 3 * count:
         raise ValueError("unexpected video format capability length")
     rows = list(struct.iter_unpack("<3B", cap[7:]))
-    for _, _, fraction_enum, exact_enum, _ in RATES:
-        _, _, flags = next(row for row in rows if row[:2] == (UHD_16_9, fraction_enum))
-        if not any(row[:2] == (UHD_16_9, exact_enum) for row in rows):
-            rows.append((UHD_16_9, exact_enum, flags))
+    for resolution in VIDEO_GEOMETRIES:
+        for _, _, fraction_enum, exact_enum, _ in RATES:
+            _, _, flags = next(row for row in rows if row[:2] == (resolution, fraction_enum))
+            if not any(row[:2] == (resolution, exact_enum) for row in rows):
+                rows.append((resolution, exact_enum, flags))
     data = b"".join(struct.pack("<3B", *row) for row in rows)
     camera["camcap_video_format"] = (cap[:4] + struct.pack("<HB", 1 + len(data), len(rows)) + data).hex()
     return settings
@@ -103,7 +229,7 @@ def add_video_formats(settings):
 def remove_video_formats(settings):
     camera = normal_video_camera(settings)
     video = camera["v_format"]
-    exact = {(UHD_16_9, rate * 1000, 1000) for rate, *_ in RATES}
+    exact = {(resolution, rate * 1000, 1000) for resolution in VIDEO_GEOMETRIES for rate, *_ in RATES}
     current, remainder = video["cur_node"].split(";", 1)
     if format_rational(current) in exact:
         fmt = bytearray.fromhex(current)
@@ -127,7 +253,7 @@ def remove_video_formats(settings):
     length, count = struct.unpack_from("<HB", raw, 4)
     if length != 1 + 3 * count or len(raw) != 7 + 3 * count:
         raise ValueError("unexpected video format capability length")
-    exact_rows = {(UHD_16_9, enum) for _, _, _, enum, _ in RATES}
+    exact_rows = {(resolution, enum) for resolution in VIDEO_GEOMETRIES for _, _, _, enum, _ in RATES}
     kept = [row for row in struct.iter_unpack("<3B", raw[7:]) if row[:2] not in exact_rows]
     if len(kept) != count:
         data = b"".join(struct.pack("<3B", *row) for row in kept)
@@ -166,6 +292,12 @@ def prepare():
         current = add_video_formats(current)
     else:
         current = default
+    if integer_mode_selected():
+        restore_selected_integer_rate(current)
+    burst_trial = burst_trial_enabled()
+    configure_middle_burst(default, burst_trial)
+    if current is not default:
+        configure_middle_burst(current, burst_trial)
     RUNTIME.mkdir(mode=0o700, exist_ok=True)
     if RUNTIME.is_symlink() or RUNTIME.stat().st_uid != 0 or RUNTIME.stat().st_mode & 0o077:
         raise ValueError("unexpected integer rate runtime directory")
@@ -174,9 +306,21 @@ def prepare():
     publish(RUNTIME / "gst-frwk-candidate.json", gst)
     publish(RUNTIME / "default-usf-candidate.json", default)
     publish(RUNTIME / "current-usf-candidate.json", current)
+    if burst_trial:
+        try:
+            info = BURST_PROFILE.lstat()
+        except FileNotFoundError:
+            fd = os.open(BURST_PROFILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            os.close(fd)
+        else:
+            if not stat.S_ISREG(info.st_mode) or info.st_uid or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size:
+                raise ValueError("unexpected native burst activation marker")
+    receipt = RUNTIME / "settings-source"
+    receipt.write_text(f"{hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}:{int(burst_trial)}\n")
 
 
 def restore_factory_formats():
+    BURST_PROFILE.unlink(missing_ok=True)
     try:
         descriptor = os.open(TIMECODE_SETTINGS, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
     except FileNotFoundError:
@@ -189,7 +333,7 @@ def restore_factory_formats():
             data = os.pread(descriptor, 179, 0)
             if owner.st_size == len(data) == 179:
                 numerator, denominator = struct.unpack_from("<II", data, 3)
-                if numerator in (30000, 60000) and denominator == 1000:
+                if denominator == 1000 and any(numerator == hz * 1000 for hz, *_ in RATES):
                     if os.pwrite(descriptor, struct.pack("<I", 1001), 7) != 4:
                         raise OSError("could not restore the factory timecode rate")
                     os.fsync(descriptor)
@@ -201,6 +345,7 @@ def restore_factory_formats():
     if current.get("version") != "0051":
         raise ValueError("unexpected camera settings version")
     factory = remove_video_formats(copy.deepcopy(current))
+    configure_middle_burst(factory, False)
     if factory != current:
         publish(CURRENT_SETTINGS, factory, preserve_existing=True)
 

@@ -9,6 +9,8 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include "integer_fps_rates.h"
+
 #define QMMF_CONFIGURE "_ZN4qmmf13cameraadaptor19Camera3DeviceClient22ConfigureStreamsLockedEb"
 
 static bool read_self(const void *source, void *dest, size_t size)
@@ -54,12 +56,12 @@ static bool read_mode(const uint8_t *row, struct mode_data *mode)
     return mode->settings[0] && mode->settings[1] && mode->settings[2] && mode->settings[3];
 }
 
-static bool sensor_modes(struct mode_data *mode_60, struct mode_data *mode_30)
+static const uint8_t *sensor_modes(void)
 {
-    bool result = false;
+    const uint8_t *rows = NULL;
     void *hal = dlopen("/usr/lib/hw/camera.qcom.so", RTLD_NOLOAD | RTLD_LAZY);
     if (!hal)
-        return result;
+        return NULL;
     void *(*hardware)(void) = dlsym(hal, "_ZN4CamX11HwInterface11GetInstanceEv");
     void *(*module_for)(const void *, unsigned) = dlsym(hal, "_ZNK4CamX11HwInterface24GetImageSensorModuleDataEj");
     const uint8_t *(*resolution_for)(const void *) = dlsym(hal, "_ZNK4CamX15ImageSensorData17GetResolutionInfoEv");
@@ -73,15 +75,12 @@ static bool sensor_modes(struct mode_data *mode_60, struct mode_data *mode_30)
         goto out;
     const uint8_t *resolution = resolution_for(sensor);
     unsigned modes = 0;
-    const uint8_t *rows = NULL;
     if (!resolution || !read_self(resolution + 0xc, &modes, sizeof(modes)) || modes != 31 ||
         !read_self(resolution + 0x18, &rows, sizeof(rows)) || !rows)
-        goto out;
-
-    result = read_mode(rows + 12 * 0x2f0, mode_60) && read_mode(rows + 15 * 0x2f0, mode_30);
+        rows = NULL;
 out:
     dlclose(hal);
-    return result;
+    return rows;
 }
 
 struct timing_values {
@@ -90,10 +89,25 @@ struct timing_values {
     uint32_t registers[4];
 };
 
-static const struct timing_values factory_30 = {{1398, 7160}, 29.97099, {5, 118, 6, 254}};
-static const struct timing_values factory_60 = {{1409, 3552}, 59.94283, {5, 129, 3, 120}};
-static const struct timing_values integer_30 = {{1392, 7184}, 29.999616004915136, {5, 112, 7, 4}};
-static const struct timing_values integer_60 = {{1392, 3592}, 59.99923200983027, {5, 112, 3, 130}};
+struct sensor_timing {
+    unsigned mode;
+    struct timing_values factory, integer;
+};
+
+/* The clock and readout geometry stay stock. Frame length is in sensor VTS
+ * units of four lines. On the device an odd VTS rounded up to the next even
+ * value in the 24 and 48 fps modes. Use even VTS values for these candidates. */
+#define TIMING(hts, vts, rate) {{hts, (vts) * 4}, rate, {(hts) >> 8, (hts) & 255, (vts) >> 8, (vts) & 255}}
+#define TUNE(hts, vts) TIMING(hts, vts, 300000000.0 / ((hts) * (vts) * 4))
+static const struct sensor_timing rates[121] = {
+    [24] = {17, TIMING(1394, 2244, 23.97594), TUNE(1384, 2258)},
+    [30] = {15, TIMING(1398, 1790, 29.97099), TUNE(1392, 1796)},
+    [48] = {14, TIMING(1394, 1122, 47.95188), TUNE(1390, 1124)},
+    [60] = {12, TIMING(1409, 888, 59.94283), TUNE(1392, 898)},
+    [120] = {27, TIMING(692, 904, 119.89104), TUNE(690, 906)},
+};
+#undef TUNE
+#undef TIMING
 
 static bool matches(const struct mode_data *mode, const struct timing_values *timing)
 {
@@ -120,10 +134,10 @@ static unsigned requested_rate(void)
     char content[8] = {0};
     ssize_t size = read(fd, content, sizeof(content));
     close(fd);
-    if (size == 3 && !memcmp(content, "30\n", 3))
-        return 30;
-    if (size == 3 && !memcmp(content, "60\n", 3))
-        return 60;
+#define ML_FPS_INTENT(hz, full, stock, fraction, exact, sensor, selector) \
+    if (size == sizeof(#hz "\n") - 1 && !memcmp(content, #hz "\n", sizeof(#hz "\n") - 1)) return hz;
+    ML_FPS_RATES(ML_FPS_INTENT)
+#undef ML_FPS_INTENT
     return 0;
 }
 
@@ -142,6 +156,16 @@ static bool apply_timing(const struct mode_data *mode, const struct timing_value
     return false;
 }
 
+static bool apply_rate(const uint8_t *rows, unsigned rate, unsigned selector, bool enabled)
+{
+    struct mode_data mode = {0};
+    const struct sensor_timing *timing = &rates[rate];
+    /* 4:3 mode 0 shares mode 27's HTS/VTS and clock, but keeps its own crop. */
+    unsigned sensor_mode = rate == 120 && selector == ML_FPS_120_4_3_SELECTOR ? 0 : timing->mode;
+    return read_mode(rows + sensor_mode * 0x2f0, &mode) &&
+           apply_timing(&mode, &timing->factory, &timing->integer, enabled);
+}
+
 __attribute__((visibility("default")))
 int configure_with_sensor_timing(const uint8_t *client, bool forced) __asm__(QMMF_CONFIGURE);
 
@@ -156,23 +180,26 @@ int configure_with_sensor_timing(const uint8_t *client, bool forced)
     (void)read_self(client + 0xafc, &selector, sizeof(selector));
     (void)read_self(client + 0xaf4, fps_range, sizeof(fps_range));
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    static unsigned active_rate;
+    static unsigned active_rate, active_selector;
     unsigned intent = requested_rate();
-    unsigned enable = 0;
-    if (intent == 30 && selector == 0x130f && fps_range[0] == 30 && fps_range[1] == 30)
-        enable = 30;
-    if (intent == 60 && selector == 0x130c && fps_range[0] == 60 && fps_range[1] == 60)
-        enable = 60;
+    unsigned enable = ml_known_sensor_selector(intent, selector) &&
+                      fps_range[0] == intent && fps_range[1] == intent ? intent : 0;
+    unsigned enabled_selector = enable ? selector : 0;
     pthread_mutex_lock(&lock);
-    if (enable != active_rate) {
-        struct mode_data mode_60 = {0}, mode_30 = {0};
-        if (forced || (state != 3 && state != 4) || !sensor_modes(&mode_60, &mode_30) ||
-            !apply_timing(&mode_60, &factory_60, &integer_60, enable == 60) ||
-            !apply_timing(&mode_30, &factory_30, &integer_30, enable == 30)) {
+    if (enable != active_rate || enabled_selector != active_selector) {
+        const uint8_t *rows = forced || (state != 3 && state != 4) ? NULL : sensor_modes();
+        if (!rows || (active_rate && !apply_rate(rows, active_rate, active_selector, false))) {
+            pthread_mutex_unlock(&lock);
+            return -22;
+        }
+        active_rate = 0;
+        active_selector = 0;
+        if (enable && !apply_rate(rows, enable, enabled_selector, true)) {
             pthread_mutex_unlock(&lock);
             return -22;
         }
         active_rate = enable;
+        active_selector = enabled_selector;
     }
     int result = original(client, forced);
     pthread_mutex_unlock(&lock);

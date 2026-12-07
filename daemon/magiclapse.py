@@ -21,20 +21,24 @@ PHOTO_MODE = 5
 FMT_JPEG_RAW = 2
 
 if __package__:
-    from .camera_control import Camera
+    from .camera_control import Camera, picture_geometry, with_picture_geometry
     from .control_socket import open_command_socket, receive_command, send_command
-    from .heif_service import heif_ready, watch_heif_companions
-    from .live_photo_service import ENABLE as LIVE_ENABLE, WARM as LIVE_WARM, enable_live_photo, live_photo_ready, watch_live_photos
-    from .photo_bracket import run_bracket
+    from .heif_service import (arm_native_heif, disable_native_heif, native_heif_busy,
+                               native_heif_ready, watch_native_heif)
+    from .integer_fps_profiles import RUNTIME as FPS_RUNTIME, integer_mode_selected, select_video_rate_mode
+    from .live_photo_service import ENABLE as LIVE_ENABLE, WARM as LIVE_WARM, enable_live_photo, live_photo_ready, wait_live_photo_drained, watch_live_photos
+    from .photo_bracket import RAW_PREFERENCE, confirm_computational_raw, run_bracket, select_computational_raw, settle
     from .video_color import select_dlog_color
 else:
     # The service uses -I. Resolve sibling modules from its installed directory.
     sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-    from camera_control import Camera
+    from camera_control import Camera, picture_geometry, with_picture_geometry
     from control_socket import open_command_socket, receive_command, send_command
-    from heif_service import heif_ready, watch_heif_companions
-    from live_photo_service import ENABLE as LIVE_ENABLE, WARM as LIVE_WARM, enable_live_photo, live_photo_ready, watch_live_photos
-    from photo_bracket import run_bracket
+    from heif_service import (arm_native_heif, disable_native_heif, native_heif_busy,
+                              native_heif_ready, watch_native_heif)
+    from integer_fps_profiles import RUNTIME as FPS_RUNTIME, integer_mode_selected, select_video_rate_mode
+    from live_photo_service import ENABLE as LIVE_ENABLE, WARM as LIVE_WARM, enable_live_photo, live_photo_ready, wait_live_photo_drained, watch_live_photos
+    from photo_bracket import RAW_PREFERENCE, confirm_computational_raw, run_bracket, select_computational_raw, settle
     from video_color import select_dlog_color
 
 
@@ -70,11 +74,8 @@ def prepare_interval(camera, *, photo_only=False):
     else:
         return False, "照片格式设置失败=%s" % storage_format
     picture_format = camera.picture_format()
-    if picture_format is not None:
-        cur = bytearray(picture_format)
-        if cur[8] != 0x04 or cur[9] != 0x00:  # LARGE + 4:3
-            cur[8], cur[9] = 0x04, 0x00
-            camera.set_picture_format(cur)
+    if picture_format is not None and picture_geometry(picture_format) != (4, 0):
+        camera.set_picture_format(with_picture_geometry(picture_format, 4, 0))
     return True, "ok"
 
 
@@ -151,20 +152,20 @@ def main():
 
 
 def run(control_sock):
-    cfg = {"interval": 5, "enabled": 0, "bracket_enabled": 0, "live_photo": 0, "heif": 0}
+    cfg = {"interval": 5, "enabled": 0, "computational_photo": 0, "live_photo": 0}
     try:
         cfg.update(json.load(open(CFG_DIR + "/config.json")))
     except Exception:
         pass
     interval = cfg["interval"]
     enabled = bool(cfg["enabled"])   # 配置开关：原生快门接管间隔拍摄
-    bracket = {"bracket_enabled": int(bool(cfg["bracket_enabled"]) and not enabled),
+    bracket = {"bracket_enabled": int(bool(cfg["computational_photo"]) and not enabled),
                "bracket_running": 0, "bracket_frames": 0, "bracket_result": 0}
     live_photo = bool(cfg["live_photo"]) and not enabled and not bracket["bracket_enabled"]
     live_worker = None
-    heif_enabled = bool(cfg["heif"]) and not enabled and not bracket["bracket_enabled"] and not live_photo
-    heif_signal = threading.Event()
-    heif_worker = None
+    native_heif = 0
+    native_worker = None
+    disable_native_heif()
     bracket_finished = 0
     cam = Camera(log)
     running = False
@@ -178,9 +179,10 @@ def run(control_sock):
 
     def save_cfg():
         cfg["interval"], cfg["enabled"] = interval, int(enabled)
-        cfg["bracket_enabled"] = bracket["bracket_enabled"]
+        cfg["computational_photo"] = bracket["bracket_enabled"]
+        cfg.pop("bracket_enabled", None)
         cfg["live_photo"] = int(live_photo)
-        cfg["heif"] = int(heif_enabled)
+        cfg.pop("heif", None)
         with open(CFG_DIR + "/config.json.tmp", "w") as f:
             json.dump(cfg, f)
         os.replace(CFG_DIR + "/config.json.tmp", CFG_DIR + "/config.json")
@@ -190,7 +192,10 @@ def run(control_sock):
         write_status(*args, **kwargs, bracket={
             **bracket, "live_ready": int(ready), "live_photo": int(live_photo and ready),
             "live_warm": int(live_photo and ready and LIVE_WARM.is_file()),
-            "heif_ready": int(heif_ready()), "heif": int(heif_enabled),
+            "native_heif_ready": int(native_heif_ready()), "native_heif": native_heif,
+            "native_heif_busy": int(native_heif_busy()),
+            "fps_ready": int((FPS_RUNTIME / "current-usf-candidate.json").is_file()),
+            "integer_fps": int(integer_mode_selected()),
         })
 
     def sync_live():
@@ -207,21 +212,10 @@ def run(control_sock):
         except (OSError, RuntimeError) as exc:
             log(f"live photo: {exc}")
 
-    def sync_heif():
-        nonlocal heif_worker
-        if heif_enabled and heif_ready():
-            heif_signal.set()
-            if not heif_worker:
-                heif_worker = threading.Thread(target=watch_heif_companions,
-                                               args=(heif_signal,log),daemon=True)
-                heif_worker.start()
-        else:
-            heif_signal.clear()
-
     def bracket_progress(shot, paths):
         bracket["bracket_frames"] = shot
         log("bracket %d %s" % (shot, ", ".join(path.name for path in paths)))
-        publish(running, frames, interval, "包围曝光", enabled, profile=profile, profile_at=profile_at)
+        publish(running, frames, interval, "计算摄影", enabled, profile=profile, profile_at=profile_at)
 
     log("daemon start, interval=%d enabled=%d" % (interval, enabled))
     publish(False, 0, interval, "就绪", enabled, 0.0, profile)   # 清残留：重启后立即归零
@@ -238,6 +232,9 @@ def run(control_sock):
                     save_cfg()
             except ValueError:
                 pass
+        elif (cmd in ("enable", "enable 1", "bracket-enable 1", "live-enable 1")
+              and native_heif_busy()):
+            log("HEIC: 上一张照片还在写入")
         # GUI 状态轮询有延迟；运行中的配置变更由 daemon 最终拒绝。
         elif cmd.startswith("enable") and not running:
             try:
@@ -247,9 +244,9 @@ def run(control_sock):
             if enabled:
                 bracket["bracket_enabled"] = 0
                 live_photo = False
-                heif_enabled = False
+                disable_native_heif()
+                native_heif = 0
                 sync_live()
-                sync_heif()
             state["enabled"] = enabled
             save_cfg()
             publish(running, frames, interval, "已停止" if frames else "就绪",
@@ -257,17 +254,29 @@ def run(control_sock):
             last_status = time.monotonic()
             log("enable=%d" % enabled)
         elif cmd in ("bracket-enable 0", "bracket-enable 1") and not running:
-            bracket["bracket_enabled"] = int(cmd.endswith("1"))
             bracket["bracket_result"] = bracket["bracket_frames"] = 0
-            if bracket["bracket_enabled"]:
-                enabled = state["enabled"] = False
-                live_photo = False
-                heif_enabled = False
+            chosen = cmd.endswith("1")
+            try:
+                if chosen:
+                    if not cam.connect():
+                        raise RuntimeError("连接相机失败")
+                    enable_live_photo(False)
+                    wait_live_photo_drained()
+                    select_computational_raw(cam)
+                    enabled = state["enabled"] = False
+                    live_photo = False
+                    disable_native_heif()
+                    native_heif = 0
+                    sync_live()
+                bracket["bracket_enabled"] = int(chosen)
+                save_cfg()
+            except (OSError, RuntimeError) as exc:
+                log(f"计算摄影: {exc}")
                 sync_live()
-                sync_heif()
-            save_cfg()
+            finally:
+                cam.close()
             publish(running, frames, interval, "就绪", enabled, profile=profile, profile_at=profile_at)
-        elif cmd in ("live-enable 0", "live-enable 1") and not running:
+        elif cmd in ("live-enable 0", "live-enable 1") and not running and not bracket["bracket_enabled"]:
             try:
                 chosen = cmd.endswith("1")
                 enable_live_photo(chosen)
@@ -278,20 +287,58 @@ def run(control_sock):
                 if live_photo:
                     enabled = state["enabled"] = False
                     bracket["bracket_enabled"] = 0
-                    heif_enabled = False
-                    sync_heif()
+                    disable_native_heif()
+                    native_heif = 0
                 sync_live()
                 save_cfg()
             publish(running, frames, interval, "就绪", enabled, profile=profile, profile_at=profile_at)
-        elif cmd in ("heif-enable 0", "heif-enable 1") and not running:
-            heif_enabled = cmd.endswith("1") and heif_ready()
-            if heif_enabled:
-                enabled = state["enabled"] = False
-                bracket["bracket_enabled"] = 0
-                live_photo = False
-                sync_live()
-            sync_heif()
-            save_cfg()
+        elif (cmd in ("photo-heif 0", "photo-heif 1", "photo-heif 2",
+                      "photo-format 0", "photo-format 1", "photo-format 2", "photo-format 3", "photo-format 4")
+              and not running and not bracket["bracket_enabled"]):
+            selected = int(cmd[-1]) if cmd.startswith("photo-format ") else None
+            requested = int(cmd[-1]) if selected is None else (1 if selected == 1 else 2 if selected == 4 else 0)
+            if native_heif_busy():
+                log("HEIC: 上一张照片还在写入")
+            elif requested == 0 and selected is None:
+                disable_native_heif()
+                native_heif = 0
+            else:
+                original_storage = None
+                try:
+                    if enabled or not cam.connect() or not cam.photo_idle():
+                        raise RuntimeError("HEIC 需要空闲的普通照片模式")
+                    original_storage = cam.picture_storage_format()
+                    if original_storage not in (1, 2):
+                        raise RuntimeError("无法确认原厂照片格式")
+                    if requested:
+                        if not native_heif_ready():
+                            raise RuntimeError("HEIC 未压缩取帧模块未就绪")
+                        enable_live_photo(False)
+                        wait_live_photo_drained()
+                        settle(cam, cam.picture_storage_format, cam.set_picture_storage_format, requested)
+                        arm_native_heif(cam.picture_format(), requested)
+                        live_photo = False
+                    else:
+                        if selected == 2:
+                            select_computational_raw(cam)
+                        else:
+                            storage = 2 if selected == 3 else 1
+                            settle(cam, cam.picture_storage_format, cam.set_picture_storage_format, storage)
+                        disable_native_heif()
+                    if selected is not None and selected != 2:
+                        RAW_PREFERENCE.unlink(missing_ok=True)
+                    native_heif = requested
+                    if requested and native_worker is None:
+                        native_worker = threading.Thread(target=watch_native_heif, args=(log,), daemon=True)
+                        native_worker.start()
+                    save_cfg()
+                except (OSError, RuntimeError) as exc:
+                    log(f"HEIC: {exc}")
+                    if original_storage and cam.photo_idle() and cam.picture_storage_format() != original_storage:
+                        cam.set_picture_storage_format(original_storage)
+                    sync_live()
+                finally:
+                    cam.close()
             publish(running, frames, interval, "就绪", enabled, profile=profile, profile_at=profile_at)
         elif cmd.startswith("bracket ") and bracket["bracket_enabled"] and not running:
             stamp = cmd[8:]
@@ -300,10 +347,11 @@ def run(control_sock):
                 shutter_us = int(stamp)
                 if bracket_finished < shutter_us <= now_us and now_us - shutter_us < 1_500_000:
                     bracket.update(bracket_running=1, bracket_frames=0, bracket_result=0)
-                    publish(running, frames, interval, "包围曝光", enabled, profile=profile, profile_at=profile_at)
+                    publish(running, frames, interval, "计算摄影", enabled, profile=profile, profile_at=profile_at)
                     try:
                         if not cam.connect():
                             raise RuntimeError("连接相机失败")
+                        confirm_computational_raw(cam)
                         run_bracket(cam, bracket_progress)
                         bracket["bracket_result"] = 1
                     except (OSError, RuntimeError, ValueError) as exc:
@@ -313,8 +361,19 @@ def run(control_sock):
                         cam.close()
                         bracket_finished = time.monotonic_ns() // 1_000
                         bracket["bracket_running"] = 0
-                        message = "包围曝光完成" if bracket["bracket_result"] == 1 else "包围曝光中止"
+                        message = "计算摄影完成" if bracket["bracket_result"] == 1 else "计算摄影中止"
                         publish(running, frames, interval, message, enabled, profile=profile, profile_at=profile_at)
+        elif cmd in ("fps-mode 0", "fps-mode 1") and not running:
+            try:
+                if not cam.connect():
+                    raise RuntimeError("连接相机失败")
+                chosen = cmd.endswith("1")
+                select_video_rate_mode(cam, chosen)
+            except (OSError, ValueError, RuntimeError) as exc:
+                log(f"{cmd}: {exc}")
+            finally:
+                cam.close()
+            publish(running, frames, interval, "就绪", enabled, profile=profile, profile_at=profile_at)
         elif (cmd == "dlog" or cmd.startswith("dlog ")) and not running:
             try:
                 if cam.connect():
@@ -417,7 +476,6 @@ def run(control_sock):
                         next_deadline = time.monotonic() + 2.0
         if time.monotonic() - last_status >= (0.25 if running else 0.5):
             sync_live()
-            sync_heif()
             publish(running, frames, interval,
                          "拍摄中" if running else ("已停止" if frames else "就绪"),
                          enabled, next_at, profile, profile_at)

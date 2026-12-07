@@ -6,6 +6,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "integer_fps_rates.h"
+
 /* The camera settings save path prints a native cJSON tree before writing it. */
 struct json {
     struct json *next, *previous, *child;
@@ -26,10 +28,33 @@ static struct json *find_node(GetItem get, const struct json *parent, const char
     return NULL;
 }
 
+static int hex_digit(char value)
+{
+    if (value >= '0' && value <= '9')
+        return value - '0';
+    if (value >= 'a' && value <= 'f')
+        return value - 'a' + 10;
+    return -1;
+}
+
+static int decode_byte(const char *text)
+{
+    int high = hex_digit(text[0]), low = hex_digit(text[1]);
+    return high < 0 || low < 0 ? -1 : 16 * high + low;
+}
+
 static bool integer_format(const char *value, size_t length)
 {
-    return length == 52 && (!memcmp(value, "1030750000e8030000", 18) ||
-                            !memcmp(value, "1060ea0000e8030000", 18));
+    if (length != 52 || !ml_integer_geometry(decode_byte(value)) || memcmp(value + 10, "e8030000", 8))
+        return false;
+    uint32_t numerator = 0;
+    for (unsigned i = 0; i < 4; i++) {
+        int high = hex_digit(value[2 + 2 * i]), low = hex_digit(value[3 + 2 * i]);
+        if (high < 0 || low < 0)
+            return false;
+        numerator |= (uint32_t)(16 * high + low) << (8 * i);
+    }
+    return numerator % 1000 == 0 && ml_integer_fps(numerator / 1000);
 }
 
 static void remove_alias_keys(char *key)
@@ -55,13 +80,18 @@ static void remove_alias_keys(char *key)
     }
 }
 
-static int hex_digit(char value)
+static bool integer_capability(const char *item)
 {
-    if (value >= '0' && value <= '9')
-        return value - '0';
-    if (value >= 'a' && value <= 'f')
-        return value - 'a' + 10;
-    return -1;
+    if (!ml_integer_geometry(decode_byte(item)))
+        return false;
+    switch (decode_byte(item + 2)) {
+#define ML_FPS_ENUM(hz, full, stock, fraction, exact, sensor, selector) case exact:
+        ML_FPS_RATES(ML_FPS_ENUM)
+#undef ML_FPS_ENUM
+        return true;
+    default:
+        return false;
+    }
 }
 
 static void hex_byte(char *where, unsigned byte)
@@ -84,7 +114,7 @@ static void remove_capabilities(char *cap)
     unsigned kept = 0;
     for (unsigned i = 0; i < count; i++) {
         char *item = cap + 14 + 6 * i;
-        if (memcmp(item, "100e", 4) && memcmp(item, "1010", 4)) {
+        if (!integer_capability(item)) {
             memmove(cap + 14 + 6 * kept, item, 6);
             kept++;
         }
@@ -171,7 +201,7 @@ int timecode_recovery_info_save(const uint8_t *info)
     uint32_t numerator, denominator;
     memcpy(&numerator, info + 3, sizeof(numerator));
     memcpy(&denominator, info + 7, sizeof(denominator));
-    if ((numerator != 30000 && numerator != 60000) || denominator != 1000)
+    if (denominator != 1000 || numerator % 1000 != 0 || !ml_integer_fps(numerator / 1000))
         return original(info);
     uint8_t compatible[179];
     memcpy(compatible, info, sizeof(compatible));

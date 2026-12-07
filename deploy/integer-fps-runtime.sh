@@ -51,9 +51,27 @@ mapped() {
         ! grep -Fq " $2 (deleted)" "/proc/$pid/maps"
 }
 
+native_heif_state_matches() {
+    local producer=/run/magiclapse-native-heif/producer.pid
+    local enabled=/data/magiclapse/native-heif.enabled
+    local expected actual
+    expected=$(systemctl show -P MainPID qmmf-server.service)
+    actual=$(cat "$producer" 2>/dev/null || true)
+    if [ -f "$enabled" ]; then
+        [ "$actual" = "$expected" ]
+    else
+        return 0
+    fi
+}
+
 if [ -f "$qmmf" ] && [ -f "$camera" ] && mapped qmmf-server.service "$sensor" &&
-    mapped dji_camera3.service "$video"; then
-    exit 0
+    mapped dji_camera3.service "$video" && native_heif_state_matches; then
+    expected=$(sha256sum "$profiles" | cut -d' ' -f1)
+    burst=0
+    if [ -f "$run/computational-burst-trial" ] || [ -f "$root/native-burst.enabled" ]; then burst=1; fi
+    if [ "$(cat "$run/settings-source" 2>/dev/null || true)" = "$expected:$burst" ]; then
+        exit 0
+    fi
 fi
 for payload in "$sensor" "$video" "$profiles" "$live"; do
     test -f "$payload" && test ! -L "$payload"
@@ -62,6 +80,7 @@ grep -qFx '# MagicAction5 Live Photo' "$live"
 sh "$root/dlog-runtime.sh" preflight
 timeout 5 /usr/bin/python3 -I -B "$root/camera_control.py" --check-idle
 for entry in \
+    da7713234f19353054fd9faede2fa9feb211a99564ba4352d796d538cf9c859f:/usr/lib/libdcam_camera_service_server.so \
     88e1f68458e2f13afc0c9dfed669b673603d6bd7511316d391ca6a9b79d85340:/usr/lib/libqmmf_camera_adaptor.so \
     dc99ba992566b046ad9092a7d6934c78a6f4cd676c282f1db08c91039e4ef64c:/usr/lib/libtimecode.so \
     47446eafb62c854b64473e9c7666fe364964153e189ea666d8366e35521586f0:/usr/lib/libdcam_frwk_gst_eng.so; do

@@ -7,7 +7,12 @@ adb -s "$SER" get-state >/dev/null
 [ "$(adb -s "$SER" shell getprop ro.product.name | tr -d '\r')" = qcs8550_ac204 ]
 adb -s "$SER" shell -T '/usr/bin/python3 -I -B - check' < gui-config.py
 adb -s "$SER" shell -T 'timeout 4 /usr/bin/python3 -I -B - --check-idle' < ../daemon/camera_control.py
+adb -s "$SER" shell 'test ! -e /run/magiclapse-native-heif/shutter' || {
+    echo 'Wait for the current HEIC photo to finish writing' >&2
+    exit 1
+}
 adb -s "$SER" shell 'set -e;
+    rm -f /data/magiclapse/native-heif.enabled;
     systemctl stop magiclapse-integer-fps-restore.timer 2>/dev/null || :;
     if [ -f /data/magiclapse/integer-fps-runtime.sh ]; then sh /data/magiclapse/integer-fps-runtime.sh rollback; fi;
     rm -f /data/magiclapse/dlog.enabled /data/magiclapse/preview-compaction.enabled;

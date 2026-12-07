@@ -1,12 +1,12 @@
 #!/bin/bash
 # 部署全套到相机（ADB serial 固定，切勿指到 Pocket 4P）
-# 用法: ./deploy.sh [serial] [--rear-gui-only]，默认 123456789ABCDEF
+# 用法: ./deploy.sh [serial] [--rear-gui-only|--live-photo-only]，默认 123456789ABCDEF
 set -eo pipefail
 cd "$(dirname "$0")"
 SER="${1:-123456789ABCDEF}"
 MODE="${2:-}"
-if [ "$#" -gt 2 ] || { [ -n "$MODE" ] && [ "$MODE" != --rear-gui-only ]; }; then
-    echo "usage: $0 [serial] [--rear-gui-only]" >&2
+if [ "$#" -gt 2 ] || { [ -n "$MODE" ] && [ "$MODE" != --rear-gui-only ] && [ "$MODE" != --live-photo-only ]; }; then
+    echo "usage: $0 [serial] [--rear-gui-only|--live-photo-only]" >&2
     exit 2
 fi
 adb -s "$SER" get-state >/dev/null
@@ -29,6 +29,17 @@ install_payload() {
 
 gui_config() {
     adb -s "$SER" shell -T "/usr/bin/python3 -I -B - $1" < gui-config.py
+}
+
+update_live_photo() {
+    local source=../daemon/libmagiclapse_live_photo.so live=/data/magiclapse/libmagiclapse_live_photo.so
+    local checksum
+    checksum=$(shasum -a 256 "$source" | cut -d' ' -f1)
+    if adb -s "$SER" shell "sha256sum '$live' 2>/dev/null | grep -q '^$checksum '"; then
+        return 0
+    fi
+    install_payload "$source" "$live.candidate" 755
+    adb -s "$SER" shell -T 'sh -s' < live-photo-update.sh
 }
 
 clear_standby_debug_bit() {
@@ -132,6 +143,12 @@ reload_rear_gui() {
 
 echo "== 1/5 build GUI and recording color profiles"
 ( cd ../gui && ./build.sh )
+if [ "$MODE" = --live-photo-only ]; then
+    adb -s "$SER" shell -T 'sh -s preflight' < dlog-runtime.sh
+    adb -s "$SER" shell 'test ! -L /data/magiclapse && test -f /data/magiclapse/libmagiclapse_live_photo.so'
+    update_live_photo
+    exit 0
+fi
 if [ "$MODE" = --rear-gui-only ]; then
     adb -s "$SER" shell 'grep -qF "\"control\": 1" /run/magiclapse/status.json' || {
         echo 'Run a full deployment once to install the shared command socket' >&2
@@ -145,6 +162,10 @@ fi
 
 echo "== 2/5 check firmware, idle camera, and original GUI configurations"
 adb -s "$SER" shell -T 'sh -s preflight' < dlog-runtime.sh
+adb -s "$SER" shell 'test ! -e /run/magiclapse-native-heif/shutter' || {
+    echo 'Wait for the current HEIC photo to finish writing' >&2
+    exit 1
+}
 adb -s "$SER" shell 'test "$(cat /sys/class/backlight/panel0-backlight/brightness)" -gt 0' || {
     echo 'Wake the rear display before deploying on an idle camera' >&2
     exit 1
@@ -174,7 +195,12 @@ install_payload ../daemon/live_photo_service.py /data/magiclapse/live_photo_serv
 install_payload ../daemon/heif_grid.py /data/magiclapse/heif_grid.py
 install_payload ../daemon/heif_service.py /data/magiclapse/heif_service.py
 install_payload ../daemon/libmagiclapse_heif.so /data/magiclapse/libmagiclapse_heif.so 755
-install_payload ../daemon/libmagiclapse_live_photo.so /data/magiclapse/libmagiclapse_live_photo.so 755
+if adb -s "$SER" shell 'pid=$(systemctl show -P MainPID dji_camera3.service) &&
+    test "$pid" -gt 1 && test "$(cat /run/magiclapse-photo/live.pid 2>/dev/null)" = "$pid"'; then
+    update_live_photo
+else
+    install_payload ../daemon/libmagiclapse_live_photo.so /data/magiclapse/libmagiclapse_live_photo.so 755
+fi
 install_payload ../daemon/libmagiclapse_integer_sensor.so /data/magiclapse/libmagiclapse_integer_sensor.so 755
 install_payload ../daemon/libmagiclapse_integer_video.so /data/magiclapse/libmagiclapse_integer_video.so 755
 install_payload ../daemon/integer_fps_profiles.py /data/magiclapse/integer_fps_profiles.py
@@ -200,6 +226,28 @@ adb -s "$SER" shell 'set -e; umask 077; p=/data/magiclapse/preview-compaction.en
 adb -s "$SER" shell "sh /data/magiclapse/dlog-runtime.sh $dlog_start_mode"
 adb -s "$SER" shell 'sh /data/magiclapse/live-photo-runtime.sh start'
 adb -s "$SER" shell 'sh /data/magiclapse/integer-fps-runtime.sh start'
+adb -s "$SER" shell 'set -e
+    p=/data/magiclapse/native-heif.enabled
+    created=0
+    test ! -L "$p"
+    if [ -e "$p" ]; then
+        test -f "$p" && test "$(stat -c "%u:%a:%s" "$p")" = 0:600:0
+    else
+        (umask 077; set -C; : > "$p")
+        created=1
+    fi
+    for attempt in $(seq 1 18); do
+        pid=$(systemctl show -P MainPID qmmf-server.service)
+        if [ "$pid" -gt 1 ] &&
+           [ "$(cat /run/magiclapse-native-heif/disk.pid 2>/dev/null || true)" = "$pid" ] &&
+           grep -q "\"native_heif_ready\": 1" /run/magiclapse/status.json; then
+            exit 0
+        fi
+        sleep 1
+    done
+    if [ "$created" = 1 ]; then rm -f "$p"; fi
+    echo "Native HEIC did not become ready" >&2
+    exit 1'
 adb -s "$SER" shell 'set -e;
     umask 077; p=/data/magiclapse/dlog.enabled;
     test ! -L "$p"; if [ -e "$p" ]; then test -f "$p"; else : > "$p"; fi'

@@ -33,6 +33,7 @@ static const char *raw_gate_dir="/run/magiclapse-gui/raw-format";
 static const char *raw_preference_path="/data/magiclapse/raw.selected";
 static int raw_gate_fd=-1,raw_rear_lease=-1,format_shows_raw,raw_rear_was_native;
 static void *format_button,*format_panel;
+static void *overlay_text;
 
 void prepare_raw_format(void) {
 #define FORMAT_SYMBOL(field,name) do {void *p=dlsym(RTLD_DEFAULT,name); if(!p)return; memcpy(&format_ew.field,&p,sizeof(p));} while(0)
@@ -162,14 +163,18 @@ static void paint_raw_format(int selected,int32_t *changed) {
     if(selected) {
         void *view=(char *)format_button+DTBTN_VALUE;
         void *before=pointer_at(view,ADV_TEXT_FORMAT_STRING);
-        void *text=format_ew.variant_string(format_ew.raw_label);
+        if(selected==format_shows_raw && overlay_text && before==overlay_text)return;
+        void *text=selected==1?format_ew.variant_string(format_ew.raw_label)
+                              :string(selected==2?"HEIC":"HEIC+RAW");
         if(!text)return;
         parameter_ew.label(view,text);
-        format_shows_raw=1;
-        if(changed && before!=pointer_at(view,ADV_TEXT_FORMAT_STRING))*changed=1;
+        format_shows_raw=selected;
+        overlay_text=pointer_at(view,ADV_TEXT_FORMAT_STRING);
+        if(changed && before!=overlay_text)*changed=1;
     } else if(format_shows_raw) {
         parameter_ew.update(format_button);
         format_shows_raw=0;
+        overlay_text=NULL;
         if(changed)*changed=1;
     }
 }
@@ -187,7 +192,8 @@ static void raw_format_release(void *self,void *sender) {
     if(sender!=button+FORMAT_TOUCH || !touch_tap(sender)
        || !(int_at(self,VIEW_FLAGS)&FLAG_VISIBLE) || !(int_at(format_panel,VIEW_FLAGS)&FLAG_VISIBLE)
        || int_at(self,FORMAT_BLOCKED) || button[FORMAT_DISABLED]
-       || atomic_load(&ml_status.shoot_busy) || atomic_load(&ml_status.shoot_running)) {
+       || atomic_load(&ml_status.shoot_busy) || atomic_load(&ml_status.shoot_running)
+       || atomic_load(&ml_status.bracket_enabled)) {
         format_ew.pressed(self,0);
         return;
     }
@@ -202,6 +208,20 @@ static void raw_format_release(void *self,void *sender) {
     int native_release=0;
     if(guard>=0) {
         int state=raw_file_state(dir,"selected"), format=format_ew.get_int(option);
+        if(atomic_load(&ml_status.native_heif_ready) && atomic_load(&ml_status.param_config_ready)) {
+            int current;
+            int heif=atomic_load(&ml_status.native_heif);
+            if(heif==1 && format==FORMAT_JPEG) current=1;
+            else if(heif==2 && format==FORMAT_JPEG_RAW) current=4;
+            else if(format==FORMAT_JPEG && state==0) current=0;
+            else current=(state==1 || raw_preference_saved())?2:3;
+            if(!atomic_load(&ml_status.native_heif_busy))
+                ml_request_photo_format((current+1)%5);
+            close(guard);
+            close(dir);
+            format_ew.pressed(self,0);
+            return;
+        }
         if(raw_gate_fd>=0 && !same_raw_file(dir,"selected",raw_gate_fd))forget_raw_owner();
         if(state==1) {
             /* Revoke first, even when this screen didn't create the gate. */
@@ -255,11 +275,11 @@ void inspect_raw_format(void *p,int visible,int32_t *changed) {
             if(shared)selected=raw_file_state(dir,"selected");
             /* The saved choice is separate from the compactor's live lease.
                The rear owns recovery, even when nobody opens the format card. */
-            if(!front_display && ((!raw_native && selected==1) || (restore && selected==0))) {
+            if(!front_display && (((!raw_native || !raw_preference_saved()) && selected==1) || (restore && selected==0))) {
                 int guard=raw_control_lock(dir,".ui-transition");
                 if(guard>=0) {
                     selected=raw_file_state(dir,"selected");
-                    if(!raw_native && selected==1 && !unlinkat(dir,"selected",0)) {
+                    if((!raw_native || !raw_preference_saved()) && selected==1 && !unlinkat(dir,"selected",0)) {
                         forget_raw_owner();
                         selected=0;
                     } else if(restore && selected==0 && raw_preference_saved() && raw_compactor_online(dir)
@@ -299,5 +319,11 @@ void inspect_raw_format(void *p,int visible,int32_t *changed) {
             memcpy(slot_address,&slot,sizeof(slot));
         }
     }
-    paint_raw_format(selected==1 && raw_native,changed);
+    int heif=atomic_load(&ml_status.native_heif);
+    int overlay=selected==1 && raw_native;
+    if(atomic_load(&ml_status.native_heif_ready) && supported) {
+        if(heif==1 && format_ew.get_int(option)==FORMAT_JPEG)overlay=2;
+        if(heif==2 && raw_native)overlay=3;
+    }
+    paint_raw_format(overlay,changed);
 }

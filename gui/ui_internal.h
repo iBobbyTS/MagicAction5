@@ -53,7 +53,7 @@ typedef struct {
     void (*native_load)(void *,void *);
     void (*open_settings)(void *,void *);
     void (*native_snapshot)(void *,void *);
-    uint8_t (*is_normal_photo)(void *);
+    uint8_t (*is_normal_photo)(void *),(*is_normal_video)(void *);
     void *pannel_class,*dtbtn_class,*aod_class,*adv_text_class,*outline_class,*param_tail_class;
     void (*param_native_outline_changed)(void *,void *);
     void (*group_visible)(void *,int32_t);
@@ -98,12 +98,13 @@ int32_t int_at(void *object,size_t offset);
 AcRect bounds_of(void *object);
 void *string(const char *text);
 int is_normal_photo(void);
+int is_normal_video(void);
 int touch_tap(const unsigned char *touch);
 void *find_group(void *group,void *type,int depth,int *budget);
 void *find(void *type);
 
 void prepare_param_style(void);
-void inspect_interval_cards(void *p,int photo,int32_t *changed);
+void inspect_interval_cards(void *p,int photo,int video,int32_t *changed);
 void drop_param_cards(int restore_position);
 void refresh_param_toggle(int32_t *changed);
 void update_capture_badge(void *liveview,int32_t *changed);

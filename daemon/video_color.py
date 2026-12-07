@@ -3,9 +3,15 @@ import json
 import os
 import tempfile
 
+if __package__:
+    from .integer_fps_profiles import integer_mode_selected, video_rate_variant
+else:
+    from integer_fps_profiles import integer_mode_selected, video_rate_variant
+
 DLOG_RUN = "/run/magiclapse-dlog"
 DLOG_FORMAT = bytes.fromhex("1006000000")
 DLOG_SOURCE = (61, DLOG_FORMAT)
+_LOG_CARRIER_FORMATS = (DLOG_FORMAT, video_rate_variant(DLOG_FORMAT, True))
 STOCK_VIDEO_COLORS = (0, 60, 61, 63)
 CAMERA_TEMP = "/sys/class/thermal/thermal_zone60/temp"
 
@@ -62,7 +68,8 @@ def select_dlog_color(camera, selection, config_dir):
     before = camera.video_settings()
     previous = read_dlog_selection(armed)
     saved = read_dlog_selection(saved_path)
-    active = previous is not None and before == DLOG_SOURCE
+    integer = integer_mode_selected()
+    active = previous is not None and before[0] == DLOG_SOURCE[0] and before[1] in _LOG_CARRIER_FORMATS
     if selection == "toggle":  # 已安装旧版 GUI 仍可使用
         selection = str(previous[1]) if active else "on"
     if selection == "restore":
@@ -74,7 +81,7 @@ def select_dlog_color(camera, selection, config_dir):
         restore = previous[1:] if active else (before[0], before[1].hex())
 
     if selection in ("on", "clog2"):
-        after = DLOG_SOURCE
+        after = (DLOG_SOURCE[0], video_rate_variant(DLOG_SOURCE[1], integer))
         desired = (selection, *restore)
         if selection == "clog2" and not os.path.isfile(os.path.join(DLOG_RUN, "clog2-ready")):
             raise RuntimeError("C-Log2 recorder unavailable")
@@ -91,7 +98,7 @@ def select_dlog_color(camera, selection, config_dir):
         color = int(selection)
         if color not in STOCK_VIDEO_COLORS:
             raise ValueError("unsupported stock video color")
-        after = color, bytes.fromhex(restore[1])
+        after = color, video_rate_variant(bytes.fromhex(restore[1]), integer)
         desired = None
 
     saved_changed = False

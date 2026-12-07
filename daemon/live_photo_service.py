@@ -19,6 +19,7 @@ RUNTIME = Path("/run/magiclapse-photo")
 ENABLE = RUNTIME / "live.enabled"
 LOADED = RUNTIME / "live.pid"
 WARM = RUNTIME / "live.warm"
+ACTIVE = RUNTIME / "live.encoder"
 READY = RUNTIME / "live.frames"
 MUX = Path("/data/magiclapse/magiclapse-live-mux")
 HEADER = struct.Struct("<8sQQQQQ")
@@ -43,6 +44,14 @@ def enable_live_photo(enable):
     else:
         ENABLE.unlink(missing_ok=True)
         WARM.unlink(missing_ok=True)
+
+
+def wait_live_photo_drained():
+    deadline = time.monotonic() + 3
+    while ACTIVE.exists():
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Live Photo 编码器尚未释放")
+        time.sleep(0.05)
 
 
 def selected_still(wall_ns):

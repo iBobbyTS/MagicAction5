@@ -1,7 +1,8 @@
-"""Encode a HEIC companion from a stock JPEG using the hardware HEVC encoder."""
+"""Encode still images with the camera's hardware HEVC encoder."""
 import ctypes as C
 import os
 import signal
+import stat
 import struct
 import sys
 import time
@@ -49,7 +50,7 @@ def memory():
     with open("/proc/meminfo") as stream:
         return int(next(row.split()[1] for row in stream if row.startswith("MemAvailable:")))
 
-def encode(planes,width,height,output,packer,tiff,rotation,next_stripe=None):
+def encode(planes,width,height,output,packer,tiff,rotation,next_stripe=None,*,nv12=False):
     cols,rows=GRID_LAYOUT[width,height]
     w,h=width//cols,height//rows
     fn("gst_init",[P,P],None)(None,None)
@@ -125,10 +126,14 @@ def encode(planes,width,height,output,packer,tiff,rotation,next_stripe=None):
                         assert at+w<=m.size
                         C.memmove(m.data+at,planes[0]+begin,w)
                     for line in range(h//2):
-                        begin=(start_line//2+line)*(width//2)+x*w//2
                         at=layout.offsets[1]+line*layout.strides[1]
                         assert at+w<=m.size
-                        interleave(m.data+at,planes[1]+begin,planes[2]+begin,w//2)
+                        if nv12:
+                            begin=(start_line//2+line)*width+x*w
+                            C.memmove(m.data+at,planes[1]+begin,w)
+                        else:
+                            begin=(start_line//2+line)*(width//2)+x*w//2
+                            interleave(m.data+at,planes[1]+begin,planes[2]+begin,w//2)
                     fn("gst_buffer_unmap",[P,C.POINTER(Map)],None)(frame,C.byref(m))
                     m.data=None
                     pts=submitted*1000000000//30
@@ -200,6 +205,40 @@ def jpeg_exif(jpeg):
     return b"",0
 
 
+def encode_nv12(stream, out, packer, width, height, exif=b"", rotation=0):
+    """Read a tightly packed owned NV12 frame in one tile row at a time."""
+    if (width, height) not in GRID_LAYOUT:
+        raise ValueError("unsupported uncompressed still size")
+    info = os.fstat(stream.fileno())
+    luma = width * height
+    if not stat.S_ISREG(info.st_mode) or info.st_size != luma * 3 // 2:
+        raise ValueError("incorrect packed NV12 size")
+    _, rows = GRID_LAYOUT[width, height]
+    stripe = luma // rows
+    minimum = MIN_ENCODING_KIB + STRIPED_ENCODER_HEADROOM_KIB + (stripe * 3 // 2 + 1023) // 1024
+    if memory() < minimum:
+        raise RuntimeError(f"NV12 HEIC needs {minimum} KiB before encoding")
+    pixels = bytearray(stripe * 3 // 2)
+    mapped = (C.c_ubyte * len(pixels)).from_buffer(pixels)
+    base = C.addressof(mapped)
+    planes = (P * 3)(base, base + stripe, None)
+    luma_rows = memoryview(pixels)[:stripe]
+    chroma_rows = memoryview(pixels)[stripe:]
+    row = 0
+
+    def read_stripe():
+        nonlocal row
+        stream.seek(row * stripe)
+        if stream.readinto(luma_rows) != stripe:
+            raise ValueError("truncated NV12 luma")
+        stream.seek(luma + row * (stripe // 2))
+        if stream.readinto(chroma_rows) != stripe // 2:
+            raise ValueError("truncated NV12 chroma")
+        row += 1
+
+    encode(planes, width, height, out, packer, exif, rotation, read_stripe, nv12=True)
+
+
 def encode_jpeg(stream,out,packer):
     size=os.fstat(stream.fileno()).st_size
     if not 0<size<=16*1024**2:raise ValueError("JPEG size outside still encoder limit")
@@ -265,12 +304,26 @@ if __name__=="__main__":
     os.environ["GST_PLUGIN_SYSTEM_PATH_1_0"]=""
     os.environ["GST_PLUGIN_PATH_1_0"]=""
     os.environ["GST_REGISTRY_UPDATE"]="no"
-    source,out,packer=sys.argv[1:]
-    if source.startswith("jpeg-fd:"):
+    source,out,packer,*dimensions=sys.argv[1:]
+    nv12 = source.startswith("nv12-fd:")
+    if source.startswith("jpeg-fd:") or nv12:
         fd=os.dup(int(source[8:]))
     else:
         fd=os.open(source,os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW)
     signal.alarm(16)
     with os.fdopen(fd,"rb") as stream:
-        encode_jpeg(stream,out,packer)
+        if nv12:
+            width,height = map(int, dimensions[:2])
+            exif,rotation = b"",0
+            if dimensions[2:]:
+                metadata, = dimensions[2:]
+                if not metadata.startswith("exif-fd:"):
+                    raise ValueError("expected a still metadata descriptor")
+                with os.fdopen(os.dup(int(metadata[8:])), "rb") as reference:
+                    exif,rotation=jpeg_exif(reference.read(1024**2))
+            encode_nv12(stream, out, packer, width, height, exif, rotation)
+        elif not dimensions:
+            encode_jpeg(stream,out,packer)
+        else:
+            raise ValueError("JPEG dimensions are read from the file")
     signal.alarm(0)

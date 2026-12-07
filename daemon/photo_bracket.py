@@ -1,15 +1,18 @@
-"""One L still followed by a three-exposure M bracket in ordinary Photo mode."""
+"""Three M exposures followed by one L still in ordinary Photo mode."""
 from fractions import Fraction
 import os
 from pathlib import Path
 import select
+import stat
 import struct
 import time
 
 if __package__:
-    from .preview_compactor import CLOSE, CREATE, DCF_DIR, ISDIR, MEDIA, MOVED_TO, Watch
+    from .camera_control import picture_geometry, with_picture_geometry
+    from .preview_compactor import CLOSE, CREATE, DCF_DIR, ISDIR, MEDIA, MOVED_TO, OPT_IN, RAW_GATE, Watch, open_raw_gate
 else:
-    from preview_compactor import CLOSE, CREATE, DCF_DIR, ISDIR, MEDIA, MOVED_TO, Watch
+    from camera_control import picture_geometry, with_picture_geometry
+    from preview_compactor import CLOSE, CREATE, DCF_DIR, ISDIR, MEDIA, MOVED_TO, OPT_IN, RAW_GATE, Watch, open_raw_gate
 
 EXPOSURE_STEP = 3
 START_MEMORY = 780_000
@@ -17,6 +20,13 @@ MEDIUM_MEMORY = 735_000
 ACTIVE_MEMORY = 625_000
 THERMAL = Path("/sys/class/thermal/thermal_zone60/temp")
 STORAGE_EXTENSIONS = {1: {".JPG"}, 2: {".JPG", ".DNG"}, 16: {".DNG"}}
+RAW_PREFERENCE = Path("/data/magiclapse/raw.selected")
+JPEG_RAW = 2
+BURST_DIR = Path("/run/magiclapse-fps")
+BURST_ENABLED = BURST_DIR / "computational-burst-profile"
+BURST_READY = BURST_DIR / "computational-burst.pid"
+BURST_SHOT = BURST_DIR / "computational-burst-shot"
+BURST_RECEIPT = BURST_DIR / "computational-burst.receipt"
 
 
 def health(floor):
@@ -27,6 +37,18 @@ def health(floor):
     temperature = int(THERMAL.read_text())
     if available < floor or temperature >= 65_000:
         raise RuntimeError(f"相机内存或温度超限 ({available} KiB, {temperature / 1000:.1f} °C)")
+
+
+def wait_for_photo_memory(floor, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            health(floor)
+            return
+        except RuntimeError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.15)
 
 
 def shutter_fraction(payload):
@@ -63,21 +85,69 @@ def settle(camera, getter, setter, value):
     if not camera.photo_idle():
         raise RuntimeError("照片模式已退出或相机正在拍摄")
     if getter() == value:
-        return
+        return False
     code = setter(value)
     if code:
-        raise RuntimeError(f"相机拒绝设置 ({code})")
+        raise RuntimeError(f"相机拒绝 {getattr(setter, '__name__', '照片设置')} ({code})")
     deadline = time.monotonic() + 4
     consecutive = 0
     while time.monotonic() < deadline:
         if camera.photo_idle() and getter() == value:
             consecutive += 1
             if consecutive == 2:
-                return
+                return True
         else:
             consecutive = 0
         time.sleep(0.08)
     raise RuntimeError("相机未确认照片设置")
+
+
+def select_computational_raw(camera):
+    """Select the same RAW format and preview policy as the native Format card."""
+    if not camera.photo_idle() or not OPT_IN.is_file():
+        raise RuntimeError("计算摄影需要空闲的普通拍照与 RAW 预览服务")
+    previous = camera.picture_storage_format()
+    if previous not in (1, JPEG_RAW):
+        raise RuntimeError("无法读取原厂照片格式")
+    created = False
+    try:
+        settle(camera, camera.picture_storage_format, camera.set_picture_storage_format, JPEG_RAW)
+        try:
+            fd = os.open(RAW_PREFERENCE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            info = RAW_PREFERENCE.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size):
+                raise RuntimeError("RAW 格式状态无效")
+        else:
+            created = True
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            raw = open_raw_gate(RAW_GATE)
+            if raw is not None:
+                raw.close()
+                return
+            time.sleep(0.05)
+        raise RuntimeError("RAW 格式未生效")
+    except (OSError, RuntimeError):
+        if created:
+            RAW_PREFERENCE.unlink(missing_ok=True)
+        if previous != camera.picture_storage_format() and camera.photo_idle():
+            settle(camera, camera.picture_storage_format, camera.set_picture_storage_format, previous)
+        raise
+
+
+def confirm_computational_raw(camera):
+    raw = open_raw_gate(RAW_GATE)
+    if raw is None:
+        raise RuntimeError("计算摄影需要 RAW 格式")
+    raw.close()
+    if camera.picture_storage_format() != JPEG_RAW:
+        raise RuntimeError("计算摄影的 RAW 格式已变化")
 
 
 def media_folders():
@@ -143,7 +213,7 @@ def capture(camera, files, required, timeout):
         busy |= state != 0
         closed.update(files.drain())
         if len({path.with_suffix("") for path in closed}) > 1:
-            raise RuntimeError("同时检测到其他快门，包围曝光已停止")
+            raise RuntimeError("同时检测到其他快门，拍摄序列已停止")
         if health_error is None:
             try:
                 health(ACTIVE_MEMORY)
@@ -156,49 +226,122 @@ def capture(camera, files, required, timeout):
     raise RuntimeError("无法确认照片写入完成")
 
 
+def native_middle_burst_ready():
+    try:
+        pid = int(BURST_READY.read_text())
+        return (BURST_ENABLED.is_file() and pid > 1 and
+                os.readlink(f"/proc/{pid}/exe") == "/usr/bin/dji_camera3")
+    except (OSError, ValueError):
+        return False
+
+
+def capture_middle_burst(camera, files, progress, original_burst):
+    """Let the stock timed burst own all three frames and the storage index."""
+    health(875000)
+    settle(camera, camera.burst_parameters, camera.set_burst_parameters, (1000, 3))
+    BURST_RECEIPT.unlink(missing_ok=True)
+    active = False
+    armed = False
+    try:
+        fd = os.open(BURST_SHOT, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        os.close(fd)
+        armed = True
+        tuple(files.drain())
+        if camera.start_burst():
+            raise RuntimeError("相机拒绝启动三张 M 连拍")
+        active = True
+        shots = {}
+        reported = set()
+        deadline = time.monotonic() + 14
+        while time.monotonic() < deadline:
+            select.select([files.watch.fd], [], [], 0.06)
+            health(MEDIUM_MEMORY)
+            for path in files.drain():
+                shots.setdefault(path.with_suffix(""), {})[path.suffix] = path
+            if len(shots) > 3:
+                raise RuntimeError("检测到额外照片，定时连拍已停止")
+            for stem, items in sorted(shots.items()):
+                if stem in reported or not {".DNG", ".JPG"} <= items.keys():
+                    continue
+                if any(not path.is_file() or not path.stat().st_size for path in items.values()):
+                    raise RuntimeError("未收到完整的连拍照片")
+                reported.add(stem)
+                progress(len(reported), sorted(items.values()))
+            if len(reported) == 3 and camera.photo_idle():
+                receipt = BURST_RECEIPT.read_text()
+                if {i for i in range(3) if f"first={i} count=1 result=1" in receipt} != {0, 1, 2}:
+                    raise RuntimeError("三张 M 已保留，逐帧曝光没有全部确认")
+                return
+        raise RuntimeError("无法确认三张 M 连拍均已写入")
+    finally:
+        if armed:
+            BURST_SHOT.unlink(missing_ok=True)
+        if active and not camera.photo_idle() and camera.profile() == 5:
+            camera.stop_burst()
+            deadline = time.monotonic() + 6
+            while not camera.photo_idle() and time.monotonic() < deadline and camera.profile() == 5:
+                time.sleep(0.1)
+        if camera.photo_idle():
+            settle(camera, camera.burst_parameters, camera.set_burst_parameters, original_burst)
+
+
 def run_bracket(camera, progress):
     """Serialize accepted shutters and restore the settings on a normal exit or error."""
-    health(START_MEMORY)
+    health(ACTIVE_MEMORY)
     if not camera.photo_idle():
-        raise RuntimeError("包围曝光需要空闲的普通照片模式")
+        raise RuntimeError("计算摄影需要空闲的普通照片模式")
     original = camera.picture_format()
-    if not original or original[8] not in (3, 4) or original[9] not in (0, 1):
-        raise RuntimeError("当前照片比例或尺寸不支持 L/M 包围曝光")
+    geometry = picture_geometry(original)
+    if not geometry or geometry[0] not in (3, 4) or geometry[1] not in (0, 1):
+        raise RuntimeError("当前照片比例或尺寸不支持计算摄影")
+    _, aspect = geometry
     storage = camera.picture_storage_format()
     if storage not in STORAGE_EXTENSIONS:
-        raise RuntimeError("当前照片文件格式不支持包围曝光")
+        raise RuntimeError("当前照片文件格式不支持计算摄影")
     mode = camera.exposure_mode()
     get_exposure, set_exposure, baseline, bracket = photo_settings(camera, mode)
+    native = None
+    if mode == 1 and baseline == 16 and storage == JPEG_RAW and native_middle_burst_ready():
+        if camera.burst_parameters() == (0, 1):
+            native = (0, 1)
 
     files = ShotFiles()
+
+    def shoot(shot, exposure):
+        health(ACTIVE_MEMORY)
+        changed = settle(camera, get_exposure, set_exposure, exposure)
+        if camera.exposure_mode() != mode or camera.picture_storage_format() != storage:
+            raise RuntimeError("曝光模式或存储格式已改变")
+        if changed and mode == 1:
+            time.sleep(0.35)
+        timeout = max(15, float(shutter_fraction(exposure)) + 12) if mode == 4 else 15
+        paths, pressure = capture(camera, files, STORAGE_EXTENSIONS[storage], timeout)
+        progress(shot, paths)
+        if pressure:
+            raise pressure
+
     try:
-        for shot, (size, exposure) in enumerate(
-            [(4, baseline), *((3, exposure) for exposure in bracket)], 1
-        ):
-            health(ACTIVE_MEMORY)
-            fmt = original[:8] + bytes([size]) + original[9:]
-            settle(camera, camera.picture_format, camera.set_picture_format, fmt)
-            if size == 3:
-                # Rebuilding the M streams releases the L buffers asynchronously.
-                deadline = time.monotonic() + 6
-                while True:
-                    try:
-                        health(MEDIUM_MEMORY)
-                        break
-                    except RuntimeError:
-                        if time.monotonic() >= deadline:
-                            raise
-                        time.sleep(0.15)
-            settle(camera, get_exposure, set_exposure, exposure)
-            if camera.exposure_mode() != mode or camera.picture_storage_format() != storage:
-                raise RuntimeError("曝光模式或存储格式已改变")
-            if exposure != baseline and mode == 1:
-                time.sleep(0.35)
-            timeout = max(15, float(shutter_fraction(exposure)) + 12) if mode == 4 else 15
-            paths, pressure = capture(camera, files, STORAGE_EXTENSIONS[storage], timeout)
-            progress(shot, paths)
-            if pressure:
-                raise pressure
+        middle = with_picture_geometry(original, 3, aspect)
+        settle(camera, camera.picture_format, camera.set_picture_format, middle)
+        if native is not None:
+            try:
+                wait_for_photo_memory(875000, 8)
+            except RuntimeError:
+                # The sequential photo path needs less headroom than the factory burst.
+                native = None
+        if native is not None:
+            capture_middle_burst(camera, files, progress, native)
+        else:
+            wait_for_photo_memory(START_MEMORY, 6)
+            for shot, exposure in enumerate(bracket, 1):
+                shoot(shot, exposure)
+
+        # Finish the M burst and drain its writes before rebuilding the graph for L.
+        health(ACTIVE_MEMORY)
+        large = with_picture_geometry(original, 4, aspect)
+        settle(camera, camera.picture_format, camera.set_picture_format, large)
+        wait_for_photo_memory(START_MEMORY, 6)
+        shoot(4, baseline)
     finally:
         files.close()
         deadline = time.monotonic() + 6
