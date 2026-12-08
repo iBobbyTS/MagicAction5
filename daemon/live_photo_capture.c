@@ -36,15 +36,18 @@ static struct ml_live_plan clip;
 static struct ml_live_au previous={0};
 static unsigned char pending_au[ML_LIVE_CACHE_MAX_AU_BYTES];
 static FILE *spool;
+static int clip_heic;
 static size_t spool_bytes;
 static uint64_t shutter_gap_ns;
+static uint64_t omitted_ns;
 static unsigned shutter_gaps;
 static void *prototype;
 static void (*unref_sample)(void *);
 static int starting_sample;
 static _Atomic unsigned preview_pauses;
 static uint64_t still_pts,wall_ns;
-static int request;
+enum clip_request { NO_CLIP, JPEG_CLIP, HEIC_CLIP };
+static enum clip_request request;
 static _Atomic int streaming;
 static _Atomic uint64_t last_sample_pts,last_sample_clock;
 static _Atomic uint64_t shutter_wait_until;
@@ -117,7 +120,9 @@ static void spool_close(int success) {
     if(fclose(spool))ok=0;
     spool=NULL;
     atomic_store(&shutter_wait_until,0);
-    int published=success && ok && link(ML_LIVE_PART,ML_LIVE_READY)==0;
+    const char *destination=clip_heic?ML_LIVE_HEIC_READY:ML_LIVE_READY;
+    int owned=!clip_heic || access(ML_HEIF_NATIVE_STAMP,F_OK)==0;
+    int published=success && ok && owned && link(ML_LIVE_PART,destination)==0;
     trace("spool closed success=%d published=%d bytes=%zu\n",success,published,spool_bytes);
     (void)published;
     unlink(ML_LIVE_PART);
@@ -130,8 +135,7 @@ static int spool_unit(const struct ml_live_au *unit,uint64_t end) {
         .pts_ns=unit->pts_ns,.duration_ns=end-unit->pts_ns,
         .flags=unit->flags,.size=(uint32_t)unit->size,
     };
-    if(end<unit->pts_ns || (end==unit->pts_ns && !(unit->flags&ML_LIVE_AU_TAIL_ANCHOR)) ||
-       unit->size>ML_LIVE_CACHE_MAX_AU_BYTES
+    if(end<=unit->pts_ns || unit->size>ML_LIVE_CACHE_MAX_AU_BYTES
        || spool_bytes+sizeof(packet)+unit->size>ML_LIVE_SPOOL_LIMIT)
         return -1;
     if(fwrite(&packet,sizeof(packet),1,spool)!=1 ||
@@ -158,7 +162,7 @@ static void record_unit(const struct ml_live_au *unit) {
 
 static void open_clip(uint64_t incoming_pts) {
     if(pthread_mutex_trylock(&trigger_lock))return;
-    if(!request || spool || access(ML_LIVE_READY,F_OK)==0) {
+    if(!request || spool || access(ML_LIVE_READY,F_OK)==0 || access(ML_LIVE_HEIC_READY,F_OK)==0) {
         pthread_mutex_unlock(&trigger_lock);
         return;
     }
@@ -173,13 +177,14 @@ static void open_clip(uint64_t incoming_pts) {
         /* No retained frame predates the shutter. Start with the first
          * decodable post-shutter frame and use the whole window for post-roll. */
         if(first->pts_ns-anchor>ML_LIVE_CACHE_MAX_GAP_NS) {
-            request=0;
+            request=NO_CLIP;
             pthread_mutex_unlock(&trigger_lock);
             return;
         }
         anchor=first->pts_ns;
     }
-    request=0;
+    clip_heic=request==HEIC_CLIP;
+    request=NO_CLIP;
     pthread_mutex_unlock(&trigger_lock);
     if(ml_live_cache_plan(&cache,anchor,&clip)) {
         trace("plan failed anchor=%llu cache=%zu\n",(unsigned long long)anchor,cache.count);
@@ -193,6 +198,7 @@ static void open_clip(uint64_t incoming_pts) {
     spool=fdopen(fd,"wb");
     if(!spool){close(fd);unlink(ML_LIVE_PART);return;}
     shutter_gap_ns=0;
+    omitted_ns=0;
     shutter_gaps=0;
     struct ml_live_header header={
         .marker="MLLIVE1",.decode_start_ns=clip.decode_start_ns,.clip_start_ns=clip.clip_start_ns,
@@ -218,16 +224,17 @@ static void on_unit(void *unused,const uint8_t *bytes,size_t size,uint64_t pts,
     if(!spool && !(flags&ML_LIVE_AU_DISCONTINUITY))
         open_clip(pts);
     if(spool) {
-        uint64_t gap=pts>previous.pts_ns?pts-previous.pts_ns:0;
+        uint64_t adjusted=pts>=omitted_ns?pts-omitted_ns:0;
+        uint64_t gap=adjusted>previous.pts_ns?adjusted-previous.pts_ns:0;
         uint64_t anchor=clip.clip_start_ns+clip.still_time_ns;
         int around_shutter=previous.pts_ns<=anchor+SHUTTER_GAP_AFTER_NS &&
-                          pts+SHUTTER_GAP_BEFORE_NS>=anchor;
-        int needs_repair=previous.data && gap>=SHUTTER_GAP_MIN_NS &&
-            (pts<clip.clip_end_ns || clip.clip_end_ns-previous.pts_ns>=SHUTTER_GAP_MIN_NS);
-        int shutter_gap=needs_repair && around_shutter && shutter_gaps<2 &&
+                          adjusted+SHUTTER_GAP_BEFORE_NS>=anchor;
+        int discontinuous=previous.data && gap>=SHUTTER_GAP_MIN_NS &&
+            (adjusted<clip.clip_end_ns || clip.clip_end_ns-previous.pts_ns>=SHUTTER_GAP_MIN_NS);
+        int shutter_gap=discontinuous && around_shutter && shutter_gaps<2 &&
                         gap<=SHUTTER_GAP_TOTAL_NS-shutter_gap_ns;
         if(flags&ML_LIVE_AU_DISCONTINUITY ||
-           (previous.data && (!gap || (needs_repair && !shutter_gap)))) {
+           (previous.data && (!gap || (discontinuous && !shutter_gap)))) {
             trace("encoder discontinuity flags=%u gap=%llu\n",flags,
                   (unsigned long long)(pts-previous.pts_ns));
             spool_close(0);
@@ -235,19 +242,18 @@ static void on_unit(void *unused,const uint8_t *bytes,size_t size,uint64_t pts,
             if(shutter_gap) {
                 ++shutter_gaps;
                 shutter_gap_ns+=gap;
-                trace("retained shutter gap ns=%llu\n",(unsigned long long)gap);
+                uint64_t cadence=previous.duration_ns;
+                if(!cadence || cadence>UINT64_C(100000000))cadence=UINT64_C(33333333);
+                uint64_t resume=previous.pts_ns+cadence;
+                if(adjusted>=anchor && resume<anchor)resume=anchor;
+                if(resume<adjusted) {
+                    omitted_ns+=adjusted-resume;
+                    trace("removed stock shutter pause ns=%llu\n",(unsigned long long)(adjusted-resume));
+                    adjusted=resume;
+                }
             }
-            /* Retain both sides of the gap on the original sensor clock. */
-            struct ml_live_au sample={(uint8_t *)bytes,size,pts,duration,flags};
-            if(shutter_gap && pts>=clip.clip_end_ns) {
-                /* Keep the first real resumed frame for interpolation. Its
-                 * timestamp can lie beyond the unchanged presentation end. */
-                sample.flags|=ML_LIVE_AU_TAIL_ANCHOR;
-                int written=!spool_unit(&previous,clip.clip_end_ns) && !spool_unit(&sample,pts);
-                spool_close(written);
-            } else {
-                record_unit(&sample);
-            }
+            struct ml_live_au sample={(uint8_t *)bytes,size,adjusted,duration,flags};
+            record_unit(&sample);
             /* Keep one coded AU for its duration, which is set by the next
              * sensor timestamp. The codec releases its borrowed bytes here. */
             if(spool && previous.data==bytes) {
@@ -310,14 +316,16 @@ static void *supervise(void *unused) {
         unsigned normal=armed || current?memory():0;
         atomic_store(&general_kib,normal);
         int temperature=armed || current?camera_temp():0;
-        int render=armed && access(ML_LIVE_RENDER,F_OK)==0;
-        int paused=atomic_load(&preview_pauses)!=0;
-        int allow=armed && !paused && !render && !retry.error &&
+        int paused=atomic_load(&preview_pauses)!=0 || access(ML_LIVE_HEIC_ENCODING,F_OK)==0;
+        int allow=armed && !paused && !retry.error &&
             temperature>0 && temperature<62000 && normal>=STOP_GENERAL_KIB;
         /* This path borrows existing GBM surfaces. The witnessed stock HEVC
          * encoder uses the system DMA-BUF heap instead of adding a CMA stream. */
         uint64_t now=clock_ns(CLOCK_MONOTONIC);
-        atomic_store(&enabled,allow && (current || (normal>=START_GENERAL_KIB && now>=retry.after)));
+        int heic_ready=current || access(ML_HEIF_NATIVE_ENABLE,F_OK)!=0 ||
+                       access(ML_HEIF_NATIVE_SLOT,F_OK)==0;
+        atomic_store(&enabled,allow && heic_ready &&
+                     (current || (normal>=START_GENERAL_KIB && now>=retry.after)));
         pthread_mutex_lock(&control);
         void *sample=prototype;
         prototype=NULL;
@@ -342,7 +350,7 @@ static void *supervise(void *unused) {
             atomic_store(&warmed,0);
             atomic_store(&streaming,0);
             pthread_mutex_lock(&trigger_lock);
-            request=0;
+            request=NO_CLIP;
             pthread_mutex_unlock(&trigger_lock);
             current=NULL;
         }
@@ -353,7 +361,7 @@ static void *supervise(void *unused) {
                     close(active);
                     /* The disable path removes the request before checking this
                      * marker, so it cannot miss a late encoder startup. */
-                    if(access(ML_LIVE_ENABLE,R_OK)==0 && access(ML_LIVE_RENDER,F_OK)!=0) {
+                    if(access(ML_LIVE_ENABLE,R_OK)==0 && access(ML_LIVE_HEIC_ENCODING,F_OK)!=0) {
                         ml_live_cache_init(&cache,ML_LIVE_CACHE_MAX_BYTES);
                         current=ml_live_codec_open(sample,on_unit,NULL);
                         if(!current)encoder_failed(&retry,errno);
@@ -482,10 +490,28 @@ int gst_frwk_cap_start_capture(void *handle,const void *params) {
         if(!stock || stock==gst_frwk_cap_start_capture)return -1001;
         atomic_store(&original,stock);
     }
-    uint64_t scene=atomic_load(&last_sample_pts), capture_wall=clock_ns(CLOCK_REALTIME);
-    int heif = ml_heif_request_shutter(params && *((const unsigned char *)params + 0x14) == 1);
+    int single=params && *((const unsigned char *)params+0x14)==1;
+    int live_heic=single && access(ML_HEIF_NATIVE_ENABLE,R_OK)==0 && access(ML_LIVE_ENABLE,R_OK)==0;
+    if(live_heic && (!atomic_load(&warmed) || access(ML_LIVE_HEIC_ENCODING,F_OK)==0 ||
+                     access(ML_LIVE_HEIC_READY,F_OK)==0))
+        return -EAGAIN;
+    int heif = ml_heif_request_shutter(single);
     if (heif < 0)
         return heif;
+    uint64_t scene=atomic_load(&last_sample_pts), capture_wall=clock_ns(CLOCK_REALTIME);
+    if(live_heic) {
+        int receipt=heif && scene && atomic_load(&streaming)?
+            open(ML_HEIF_NATIVE_STAMP,O_WRONLY|O_CLOEXEC|O_NOFOLLOW):-1;
+        int recorded=receipt>=0 && write(receipt,&capture_wall,sizeof(capture_wall))==sizeof(capture_wall);
+        if(receipt>=0)close(receipt);
+        if(!recorded) {
+            if(heif) {
+                unlink(ML_HEIF_NATIVE_REQUEST);
+                unlink(ML_HEIF_NATIVE_STAMP);
+            }
+            return -EAGAIN;
+        }
+    }
     ml_photo_burst_begin(params);
     int result=stock(handle,params);
     ml_photo_burst_end();
@@ -496,13 +522,12 @@ int gst_frwk_cap_start_capture(void *handle,const void *params) {
     if(params && atomic_load(&enabled))
         trace("capture rc=%d count=%u stream=%d pts=%llu\n",result,
               *((const unsigned char *)params+0x14),atomic_load(&streaming),(unsigned long long)scene);
-    if(!result && params && *((const unsigned char *)params+0x14)==1 &&
-       scene && atomic_load(&enabled) && atomic_load(&streaming) &&
-       !pthread_mutex_trylock(&trigger_lock)) {
+    if(!result && single && scene && atomic_load(&enabled) && atomic_load(&streaming) &&
+       !(live_heic?pthread_mutex_lock(&trigger_lock):pthread_mutex_trylock(&trigger_lock))) {
         if(!request && access(ML_LIVE_READY,F_OK)!=0 && access(ML_LIVE_PART,F_OK)!=0) {
             still_pts=scene;
             wall_ns=capture_wall;
-            request=1;
+            request=live_heic?HEIC_CLIP:JPEG_CLIP;
             atomic_store(&shutter_wait_until,clock_ns(CLOCK_MONOTONIC)+SHUTTER_WAIT_NS);
         }
         pthread_mutex_unlock(&trigger_lock);

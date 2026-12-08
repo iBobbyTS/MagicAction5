@@ -1,3 +1,4 @@
+import io
 import os
 import struct
 from pathlib import Path
@@ -6,7 +7,8 @@ import unittest
 from unittest.mock import patch
 
 from daemon import live_photo_pair as pair, live_photo_service as service
-from daemon import live_photo_timeline as timeline
+from daemon import preview_compactor
+from tests.test_preview_compactor import sample_jpg
 
 
 class LivePhotoWindowTest(unittest.TestCase):
@@ -21,52 +23,45 @@ class LivePhotoWindowTest(unittest.TestCase):
                 service.enable_live_photo(False)
             self.assertEqual(list(root.iterdir()), [])
 
-    def test_shutter_gaps_preserve_two_intervals_and_the_photo_clock(self):
-        stamp = 1_000_000_000
-        durations = [50_000_000] * 30 + [150_000_000, 1_010_000_000] + [40_000_000] * 8 + [20_000_000]
-        self.assertEqual(sum(durations), timeline.VISIBLE_NS)
+    def test_compactor_waits_until_both_live_files_are_published(self):
         with tempfile.TemporaryDirectory() as root:
-            spool = Path(root) / "live.frames"
-            blob = bytearray(timeline.HEADER.pack(b"MLLIVE1\0", stamp, stamp,
-                                                 stamp + timeline.VISIBLE_NS, 1_500_000_000, 18))
-            for index, duration in enumerate(durations):
-                blob += timeline.PACKET.pack(stamp, duration, int(index == 0), 1) + b"x"
-                stamp += duration
-            spool.write_bytes(blob)
-            still, leading, wall, frames = timeline.read_spool(spool)
-            self.assertEqual((still, leading, wall), (1_500_000_000, 0, 18))
-            self.assertEqual(timeline.shutter_gaps(frames, still), {30, 31})
-            self.assertEqual(frames[32][0], 2_660_000_000)
-            with self.assertRaisesRegex(ValueError, "断流"):
-                timeline.shutter_gaps(frames, 500_000_000)
-            spool.write_bytes(blob[:-1])
-            with self.assertRaisesRegex(ValueError, "帧时间或大小"):
-                timeline.read_spool(spool)
+            folder = Path(root)
+            still = folder / "DJI_20261207000000_0123_D.JPG"
+            staged = folder / "live.frames.tmp"
+            enabled = folder / "live.enabled"
+            with patch.object(preview_compactor, "LIVE_RUNTIME", folder):
+                self.assertFalse(preview_compactor.live_photo_needs_primary(still, 0.3))
+                enabled.touch()
+                self.assertTrue(preview_compactor.live_photo_needs_primary(still, 0.3))
+                self.assertFalse(preview_compactor.live_photo_needs_primary(still, 6))
+                staged.touch()
+                enabled.unlink()
+                self.assertTrue(preview_compactor.live_photo_needs_primary(still, 6))
+                published = folder / "Live" / still.stem
+                published.mkdir(parents=True)
+                (published / still.name).touch()
+                self.assertTrue(preview_compactor.live_photo_needs_primary(still, 6))
+                (published / still.with_suffix(".MOV").name).touch()
+                self.assertFalse(preview_compactor.live_photo_needs_primary(still, 6))
 
-    def test_post_window_frame_can_anchor_the_last_visible_gap(self):
-        start = 1_000_000_000
-        end = start + timeline.VISIBLE_NS
-        path_end = end + 300_000_000
-        with tempfile.TemporaryDirectory() as root:
-            path = Path(root) / "live.frames"
-            blob = bytearray(timeline.HEADER.pack(b"MLLIVE1\0", start, start, end, 1_500_000_000, 18))
-            for index in range(28):
-                pts = start + index * 50_000_000
-                duration = 50_000_000 if index < 27 else end - pts
-                blob += timeline.PACKET.pack(pts, duration, int(index == 0), 1) + b"x"
-            blob += timeline.PACKET.pack(path_end, 0, timeline.TAIL_ANCHOR, 1) + b"y"
-            path.write_bytes(blob)
-            replay = Path(root) / "decode.data"
-            with replay.open("wb") as encoded:
-                still, leading, _, frames = timeline.read_spool(path, encoded)
-            self.assertEqual((still, leading), (1_500_000_000, 0))
-            self.assertEqual(sum(frames[-2]), timeline.VISIBLE_NS)
-            self.assertEqual(frames[-1], (3_300_000_000, 0))
-            self.assertEqual(timeline.shutter_gaps(frames, still), {27})
-            self.assertEqual(replay.read_bytes(), b"x" * 28 + b"y")
-            path.write_bytes(blob + b"z")
-            with self.assertRaisesRegex(ValueError, "锚点无效"):
-                timeline.read_spool(path)
+    def test_live_still_copies_primary_scan_without_the_small_preview(self):
+        original, *_ = sample_jpg((3648, 2736), (960, 720))
+        layout = preview_compactor.jpg_layout(original)
+        scan, end = layout[:2]
+        paired = io.BytesIO()
+        pair_exif = pair._exif("pair-id")
+        # The compactor fixture uses a short synthetic Exif block.
+        with (patch.object(pair, "_COPY_BLOCK", 1),
+              patch.object(pair, "_exif", return_value=pair_exif)):
+            pair._write_jpeg(io.BytesIO(original), paired, len(original), "pair-id")
+        data = paired.getvalue()
+        out_scan, _, mpf, _ = preview_compactor.jpeg_header(data)
+        self.assertIsNone(mpf)
+        self.assertEqual(data[out_scan:], original[scan:end])
+        compacted = preview_compactor.advance(original, layout)
+        with (patch.object(pair, "_exif", return_value=pair_exif),
+              self.assertRaisesRegex(ValueError, "缺少完整 JPEG 主图")):
+            pair._write_jpeg(io.BytesIO(compacted), io.BytesIO(), len(compacted), "pair-id")
 
     def test_stock_qtmux_zero_duration_terminal_sample(self):
         # Keep the same packet count as the real camera witness and isolate

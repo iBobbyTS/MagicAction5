@@ -75,7 +75,7 @@ def _append_ifd(tiff, endian, entries, next_offset):
     return _append_exif(tiff, payload)
 
 
-def _exif(identifier, original=None):
+def live_photo_tiff(identifier, original=None):
     tiff = bytearray(original if original is not None else b"MM\x00*\x00\x00\x00\x08" + bytes(6))
     endian = {b"II": "<", b"MM": ">"}.get(bytes(tiff[:2]))
     if endian is None or len(tiff) < 8:
@@ -108,7 +108,11 @@ def _exif(identifier, original=None):
         ifd0.append(struct.pack(endian + "HHII", 0x8769, 4, 1, new_exif))
         new_ifd0 = _append_ifd(tiff, endian, ifd0, next_ifd0)
         struct.pack_into(endian + "I", tiff, 4, new_ifd0)
-    payload = b"Exif\0\0" + tiff
+    return bytes(tiff)
+
+
+def _exif(identifier, original=None):
+    payload = b"Exif\0\0" + live_photo_tiff(identifier, original)
     if len(payload) > 65533:
         raise ValueError("Exif segment too large after adding Live Photo ID")
     return b"\xff\xe1" + struct.pack(">H", len(payload) + 2) + payload
@@ -119,6 +123,7 @@ def _write_jpeg(source, output, size, identifier):
         raise ValueError("Live Photo still input is not a JPEG")
     output.write(b"\xff\xd8")
     paired = False
+    indexed_preview = False
     while source.tell() < _JPEG_HEADER_LIMIT:
         if _read(source, 1) != b"\xff":
             raise ValueError("invalid JPEG marker")
@@ -137,14 +142,37 @@ def _write_jpeg(source, output, size, identifier):
                 raise ValueError("multiple Exif segments in the still image")
             output.write(_exif(identifier, payload[6:]))
             paired = True
+        elif marker == 0xe2 and payload.startswith(b"MPF\0"):
+            indexed_preview = True
         else:
             if marker == 0xda and not paired:
                 output.write(_exif(identifier))
             output.write(bytes((0xff, marker)) + size_bytes + payload)
         if marker == 0xda:
-            _copy_count(source, output, size-source.tell())
+            prefix = _read(source, 2)
+            if prefix == b"\xff\xd9":
+                raise ValueError("Live Photo 静帧缺少完整 JPEG 主图")
+            if indexed_preview:
+                # The stock MPF index addresses a separate small preview. The
+                # paired still is a standalone JPEG with the original main scan.
+                _copy_primary_jpeg(source, output, size, prefix)
+            else:
+                output.write(prefix)
+                _copy_count(source, output, size-source.tell())
             return
     raise ValueError("JPEG headers exceed the scan limit")
+
+
+def _copy_primary_jpeg(source, output, size, pending):
+    while source.tell() < size:
+        block = pending + _read(source, min(size-source.tell(), _COPY_BLOCK))
+        end = block.find(b"\xff\xd9")
+        if end >= 0:
+            output.write(block[:end+2])
+            return
+        output.write(block[:-1])
+        pending = block[-1:]
+    raise ValueError("Live Photo JPEG 主图未写完")
 
 
 def _atom(kind, payload):
@@ -454,6 +482,17 @@ def _copy_count(source, output, count):
         block = _read(source, min(count, _COPY_BLOCK))
         output.write(block)
         count -= len(block)
+
+
+def write_paired_movie(source, destination, identifier, still_ns, visible_start_ns, visible_duration_ns):
+    # The caller publishes its private staging directory only on success.
+    with _open_input(source) as movie, open(destination, "xb") as output:
+        state = _source_state(movie, _MOV_LIMIT)
+        _write_mov(movie, output, state[0], identifier, still_ns, visible_start_ns, visible_duration_ns)
+        if _source_state(movie, _MOV_LIMIT) != state:
+            raise ValueError("movie source changed while pairing")
+        output.flush()
+        os.fsync(output.fileno())
 
 
 def pair_live_photo(jpeg_source, movie_source, still_ns, jpeg_output, movie_output, *,

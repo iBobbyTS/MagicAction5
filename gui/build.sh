@@ -23,8 +23,6 @@ echo "built: $(cd ../daemon && pwd)/libmagiclapse_live_photo.so"
 "$ZIG" cc -target aarch64-linux-gnu.2.35 -O2 \
     -o ../daemon/magiclapse-live-mux ../daemon/live_photo_mux.c ../daemon/live_photo_movie.c -ldl
 echo "built: $(cd ../daemon && pwd)/magiclapse-live-mux"
-"$ZIG" cc -target aarch64-linux-gnu.2.35 -O3 -fPIC -shared \
-    -o ../daemon/libmagiclapse_live_motion.so ../daemon/live_photo_motion.c
 "$ZIG" cc -target aarch64-linux-gnu.2.35 -O2 -fPIC -shared \
     -o ../daemon/libmagiclapse_heif.so ../daemon/heif_capture.c ../daemon/heif_jpeg.c -ldl
 echo "built: $(cd ../daemon && pwd)/libmagiclapse_heif.so"

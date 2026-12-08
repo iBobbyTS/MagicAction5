@@ -14,7 +14,6 @@
 enum {
     ML_LIVE_AU_KEYFRAME = 1,
     ML_LIVE_AU_DISCONTINUITY = 2,
-    ML_LIVE_AU_TAIL_ANCHOR = 4,
 };
 
 struct ml_live_au {

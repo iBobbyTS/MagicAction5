@@ -23,7 +23,6 @@ BURST_MEMORY = 875_000
 MEDIUM_MEMORY = 735_000
 ACTIVE_MEMORY = 625_000
 THERMAL = Path("/sys/class/thermal/thermal_zone60/temp")
-STORAGE_EXTENSIONS = {1: {".JPG"}, 2: {".JPG", ".DNG"}, 16: {".DNG"}}
 RAW_PREFERENCE = Path("/data/magiclapse/raw.selected")
 JPEG_RAW = 2
 BURST_DIR = Path("/run/magiclapse-fps")
@@ -404,12 +403,12 @@ def run_bracket(camera, progress):
         raise RuntimeError("当前照片比例或尺寸不支持计算摄影")
     _, aspect = geometry
     storage = camera.picture_storage_format()
-    if storage not in STORAGE_EXTENSIONS:
-        raise RuntimeError("当前照片文件格式不支持计算摄影")
+    if storage != JPEG_RAW:
+        raise RuntimeError("计算摄影需要 RAW 格式")
     mode = camera.exposure_mode()
     get_exposure, set_exposure, baseline, bracket = photo_settings(camera, mode)
     native = None
-    if mode == 1 and baseline == 16 and storage == JPEG_RAW and native_middle_burst_ready():
+    if mode == 1 and baseline == 16 and native_middle_burst_ready():
         if camera.burst_parameters() == (0, 1):
             native = (0, 1)
 
@@ -423,7 +422,7 @@ def run_bracket(camera, progress):
         if changed and mode == 1:
             time.sleep(0.35)
         timeout = max(15, float(shutter_fraction(exposure)) + 12) if mode == 4 else 15
-        paths, pressure = capture(camera, files, STORAGE_EXTENSIONS[storage], timeout)
+        paths, pressure = capture(camera, files, {".JPG", ".DNG"}, timeout)
         progress(shot, paths)
         if pressure:
             raise pressure

@@ -6,8 +6,73 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from daemon import heif_service as heif, photo_bracket
+from daemon import heif_service as heif, live_photo_service as live, photo_bracket
 from daemon.camera_control import picture_geometry
+
+
+class HeifJpegCleanupTest(unittest.TestCase):
+    def test_live_receipt_matches_exact_shutter_and_keeps_the_pair_separate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            receipt = root / "shutter"
+            video = root / "live.heic.frames"
+            receipt.touch()
+            with patch.object(heif, "STAMP", receipt):
+                self.assertEqual(heif.live_shutter(), (receipt.stat().st_mtime_ns, None))
+                receipt.write_bytes(heif.LIVE_RECEIPT.pack(35))
+                self.assertEqual(heif.live_shutter(), (receipt.stat().st_mtime_ns, 35))
+            video.touch()
+            with (patch.object(heif, "HEIC_READY", video),
+                  patch.object(heif, "spool_header", side_effect=[(10, 11, 34), (12, 13, 35)])):
+                self.assertEqual(heif.wait_for_live_spool(35), (12, 13, 35))
+            self.assertFalse(video.exists())
+
+    def test_live_pause_drains_video_before_encoding_and_clears_after_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder) / "live.heic.encoding"
+            drained = []
+            def check():
+                self.assertTrue(marker.is_file())
+                drained.append(True)
+
+            with (patch.object(live, "HEIC_ENCODING", marker),
+                  patch.object(live, "wait_live_photo_drained", side_effect=check),
+                  self.assertRaisesRegex(RuntimeError, "test failure")):
+                with live.pause_for_heic():
+                    self.assertEqual(drained, [True])
+                    self.assertTrue(marker.is_file())
+                    raise RuntimeError("test failure")
+            self.assertFalse(marker.exists())
+
+    def test_only_removes_jpeg_after_verified_heic_is_published(self):
+        for verified in (False, True):
+            with self.subTest(verified=verified), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                jpeg = root / "photo.JPG"
+                raw = root / "photo.DNG"
+                frame = root / "capture.nv12"
+                jpeg.write_bytes(b"original")
+                raw.write_bytes(b"raw")
+                frame.write_bytes(bytes(24))
+
+                def encode(args, **options):
+                    self.assertEqual(os.fstat(options["pass_fds"][1]).st_ino, jpeg.stat().st_ino)
+                    Path(args[5]).write_bytes(b"\0\0\0\x0cftypheic")
+                    return Mock(returncode=0, stdout="exif-verified\n" if verified else "")
+
+                with (patch.object(heif, "memory_available", return_value=heif.ENCODE_MEMORY),
+                      patch.object(heif.subprocess, "run", side_effect=encode)):
+                    if verified:
+                        result = heif.encode_native_still(frame, jpeg, (4, 4))
+                        self.assertTrue(result.is_file())
+                        self.assertFalse(jpeg.exists())
+                    else:
+                        with self.assertRaisesRegex(ValueError, "EXIF"):
+                            heif.encode_native_still(frame, jpeg, (4, 4))
+                        self.assertEqual(jpeg.read_bytes(), b"original")
+                        self.assertFalse(jpeg.with_suffix(".HEIC").exists())
+                self.assertEqual(raw.read_bytes(), b"raw")
+                self.assertFalse((root / ".ml-heic-carriers").exists())
 
 
 class HeifMemoryReleaseTest(unittest.TestCase):

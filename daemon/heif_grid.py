@@ -6,6 +6,7 @@ import stat
 import struct
 import sys
 import time
+from uuid import UUID
 
 P, I, U, U64, Z, B = C.c_void_p, C.c_int, C.c_uint, C.c_uint64, C.c_size_t, C.c_char_p
 ROOT = "/usr/lib/"
@@ -176,6 +177,8 @@ def encode(planes,width,height,output,packer,tiff,rotation,next_stripe=None,*,nv
 
 
 def jpeg_exif(jpeg):
+    if not jpeg.startswith(b"\xff\xd8"):
+        raise ValueError("invalid JPEG header")
     pos=2
     while pos+4<=min(len(jpeg),1024**2) and jpeg[pos]==255:
         marker=jpeg[pos+1]
@@ -187,7 +190,9 @@ def jpeg_exif(jpeg):
             if len(tiff)<8 or tiff[:2] not in (b"II",b"MM"):
                 raise ValueError("invalid JPEG Exif")
             endian="<" if tiff[:2]==b"II" else ">"
-            offset,=struct.unpack_from(endian+"I",tiff,4)
+            magic,offset=struct.unpack_from(endian+"HI",tiff,2)
+            if magic!=42 or not 8<=offset<=len(tiff)-2:
+                raise ValueError("invalid JPEG Exif directory")
             count,=struct.unpack_from(endian+"H",tiff,offset)
             if offset+2+12*count+4>len(tiff):
                 raise ValueError("invalid JPEG Exif directory")
@@ -316,12 +321,29 @@ if __name__=="__main__":
             width,height = map(int, dimensions[:2])
             exif,rotation = b"",0
             if dimensions[2:]:
-                metadata, = dimensions[2:]
+                metadata, *pairing = dimensions[2:]
                 if not metadata.startswith("exif-fd:"):
                     raise ValueError("expected a still metadata descriptor")
                 with os.fdopen(os.dup(int(metadata[8:])), "rb") as reference:
                     exif,rotation=jpeg_exif(reference.read(1024**2))
+                if not exif:
+                    raise ValueError("原厂 JPEG 缺少 EXIF")
+                if pairing:
+                    identifier, = pairing
+                    identifier = str(UUID(identifier)).upper()
+                    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+                    from live_photo_pair import live_photo_tiff
+                    exif = live_photo_tiff(identifier, exif)
             encode_nv12(stream, out, packer, width, height, exif, rotation)
+            if exif:
+                # The grid writer places the Exif item last in mdat, with a
+                # four-byte TIFF offset. Read it back before releasing the JPEG.
+                expected = bytes(4) + exif
+                with open(out, "rb") as encoded:
+                    encoded.seek(-len(expected), os.SEEK_END)
+                    if encoded.read(len(expected)) != expected:
+                        raise ValueError("HEIC EXIF 写入校验失败")
+                print("exif-verified", flush=True)
         elif not dimensions:
             encode_jpeg(stream,out,packer)
         else:

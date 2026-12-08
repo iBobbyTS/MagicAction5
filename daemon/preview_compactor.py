@@ -180,6 +180,8 @@ OPT_IN = Path('/data/magiclapse/preview-compaction.enabled')
 RAW_GATE = Path('/run/magiclapse-gui/raw-format/selected')
 DO_NOT_DISTURB = 0.30  # quiet after the last CLOSE_WRITE; never substitutes for the index
 PAIR_TIMEOUT = 20.0
+LIVE_START_GRACE = 4.0
+LIVE_RUNTIME = Path('/run/magiclapse-photo')
 MAX_JPG = 32 * 1024 * 1024
 FIRMWARE = {
     '/usr/lib/libdcam_camera_service_server.so': 'da7713234f19353054fd9faede2fa9feb211a99564ba4352d796d538cf9c859f',
@@ -478,6 +480,15 @@ class PairQueue:
                 yield jpg,closed
 
 
+def live_photo_needs_primary(jpg, age):
+    capture_pending = any((LIVE_RUNTIME / name).is_file()
+                          for name in ('live.frames.tmp', 'live.frames'))
+    if not capture_pending and (age >= LIVE_START_GRACE or not (LIVE_RUNTIME / 'live.enabled').is_file()):
+        return False
+    paired = jpg.parent / 'Live' / jpg.stem
+    return not ((paired / jpg.name).is_file() and (paired / (jpg.stem + '.MOV')).is_file())
+
+
 class Watch:
     def __init__(self):
         self.lib = C.CDLL(None,use_errno=True)
@@ -728,6 +739,11 @@ def watch_volume(media, mid, wait, gate, deadline, once):
             for jpg, closed in queue.due(time.monotonic()):
                 dng = jpg.with_suffix('.DNG')
                 try:
+                    def live_owns_primary():
+                        return live_photo_needs_primary(jpg, time.monotonic() - closed[0][1])
+
+                    if apply and live_owns_primary():
+                        continue
                     rows = index.rows(jpg,dng)
                     pair = Prepared(media,jpg,tuple(x[0] for x in closed),rows)
                     if apply:
@@ -741,6 +757,8 @@ def watch_volume(media, mid, wait, gate, deadline, once):
                             guard_mount()
                             require(queue.closed(jpg) == closed, 'a newer event invalidated the pair')
                             require(index.rows(jpg,dng) == rows,'stock index changed')
+                            if live_owns_primary():
+                                raise Pending('Live Photo still needs the original JPEG')
                         pair.apply(guard, lambda: require_raw_gate(gate))
                 except Pending:
                     continue

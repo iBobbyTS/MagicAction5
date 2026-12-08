@@ -245,3 +245,10 @@ class PhotoBracketTest(unittest.TestCase):
         with patch.object(photo_bracket, "health"), self.assertRaisesRegex(RuntimeError, "范围"):
             photo_bracket.run_bracket(self.camera, Mock())
         self.camera.set_picture_format.assert_not_called()
+
+    def test_refuses_jpeg_only_before_taking_a_bracket(self):
+        self.camera.picture_storage_format.return_value = 1
+        with (patch.object(photo_bracket, "health"),
+              self.assertRaisesRegex(RuntimeError, "需要 RAW 格式")):
+            photo_bracket.run_bracket(self.camera, Mock())
+        self.camera.set_picture_format.assert_not_called()

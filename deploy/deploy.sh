@@ -57,9 +57,6 @@ update_live_photo() {
 install_live_photo_processing() {
     install_payload ../daemon/live_photo_pair.py /data/magiclapse/live_photo_pair.py
     install_payload ../daemon/live_photo_service.py /data/magiclapse/live_photo_service.py
-    install_payload ../daemon/live_photo_timeline.py /data/magiclapse/live_photo_timeline.py
-    install_payload ../daemon/live_photo_repair.py /data/magiclapse/live_photo_repair.py
-    install_payload ../daemon/libmagiclapse_live_motion.so /data/magiclapse/libmagiclapse_live_motion.so 755
     install_payload ../daemon/magiclapse-live-mux /data/magiclapse/magiclapse-live-mux 755
 }
 
@@ -168,11 +165,14 @@ if [ "$MODE" = --live-photo-only ]; then
     adb -s "$SER" shell -T 'sh -s preflight' < dlog-runtime.sh
     adb -s "$SER" shell 'test ! -L /data/magiclapse && test -f /data/magiclapse/libmagiclapse_live_photo.so'
     install_payload ../daemon/photo_bracket.py /data/magiclapse/photo_bracket.py
+    install_payload ../daemon/magiclapse.py /data/magiclapse/magiclapse.py
+    install_payload ../daemon/preview_compactor.py /data/magiclapse/preview_compactor.py
+    install_payload ../daemon/heif_grid.py /data/magiclapse/heif_grid.py
     install_payload ../daemon/heif_service.py /data/magiclapse/heif_service.py
     install_payload dlog-runtime.sh /data/magiclapse/dlog-runtime.sh
     install_live_photo_processing
     update_live_photo
-    adb -s "$SER" shell 'systemctl try-restart magiclapse.service'
+    adb -s "$SER" shell 'systemctl try-restart magiclapse-preview.service magiclapse.service'
     exit 0
 fi
 if [ "$MODE" = --rear-gui-only ]; then
