@@ -154,34 +154,80 @@ class HeifMemoryReleaseTest(unittest.TestCase):
                          [photo_bracket.ACTIVE_MEMORY, photo_bracket.MEDIUM_MEMORY])
         self.assertEqual(camera.picture_format(), original)
 
-    def test_disk_capture_recovers_below_shutter_floor_after_encoding(self):
-        mode = (3648, 2736, 2, 2)
+    def test_disk_capture_recovers_only_when_the_next_shot_needs_memory(self):
         with tempfile.TemporaryDirectory() as folder:
             volume = Path(folder) / "media"
             volume.mkdir()
             enabled = Path(folder) / "enabled"
             enabled.touch()
             shutter = Path(folder) / "shutter"
+            shutter.touch()
             with (patch.object(heif, "ENABLED", enabled), patch.object(heif, "STAMP", shutter),
                   patch.object(heif, "DISK_FRAME", volume / ".scratch" / "frame.nv12"),
-                  patch.object(heif, "native_capture_mode", return_value=mode) as selection,
-                  patch.object(heif, "memory_available", return_value=853316) as available,
+                  patch.object(heif, "native_capture_mode") as selection,
+                  patch.object(heif, "memory_available") as available,
                   patch.object(heif, "release_native_photo_memory") as release):
-                # A detached disk cannot accept a reservation.
-                heif.recover_disk_capture_memory(mode, Mock())
-                release.assert_not_called()
-                with self.media_mount(volume):
-                    heif.recover_disk_capture_memory(mode, Mock())
-                    release.assert_called_once_with((3648, 2736), 2)
-                    available.return_value = heif.DISK_CAPTURE_MEMORY
-                    heif.recover_disk_capture_memory(mode, Mock())
-                    available.return_value = 853316
-                    selection.return_value = (4000, 2256, 2, 2)
-                    heif.recover_disk_capture_memory(mode, Mock())
+                for dimensions, floor in (((3648, 2736), heif.DISK_CAPTURE_MEMORY),
+                                          ((7296, 5472), heif.LARGE_RECOVERY_MEMORY),
+                                          ((8000, 4512), heif.LARGE_RECOVERY_MEMORY)):
+                    mode = (*dimensions, 2, 2)
                     selection.return_value = mode
-                    shutter.touch()
-                    heif.recover_disk_capture_memory(mode, Mock())
-                    release.assert_called_once()
+                    available.return_value = floor - 1
+                    heif.recover_disk_capture_memory(mode, dimensions, Mock())
+                    release.assert_not_called()
+                    with self.media_mount(volume):
+                        heif.recover_disk_capture_memory(mode, dimensions, Mock())
+                        release.assert_called_once_with(dimensions, 2)
+                        release.reset_mock()
+                        available.return_value = floor
+                        heif.recover_disk_capture_memory(mode, dimensions, Mock())
+                        release.assert_not_called()
+                with self.media_mount(volume):
+                    available.return_value = 850_000
+                    selection.return_value = (4000, 2256, 2, 2)
+                    heif.recover_disk_capture_memory(mode, dimensions, Mock())
+                    selection.return_value = mode
+                    shutter.unlink()
+                    heif.recover_disk_capture_memory(mode, dimensions, Mock())
+                    release.assert_not_called()
+
+    def test_large_finish_releases_shutter_after_draining_live_and_rebuilding(self):
+        mode = (8000, 4512, 2, 2)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            volume = root / "media"
+            volume.mkdir()
+            enabled = root / "enabled"
+            enabled.touch()
+            shutter = root / "shutter"
+            shutter.touch()
+            rejected = root / "reject"
+            rejected.touch()
+            paused = root / "paused"
+            log = Mock()
+
+            def rebuild(dimensions, storage):
+                self.assertEqual((dimensions, storage), (mode[:2], 2))
+                self.assertTrue(shutter.exists())
+                self.assertTrue(paused.exists())
+                self.assertFalse(rejected.exists())
+                raise RuntimeError("mock rebuild failure")
+
+            with (patch.object(heif, "ENABLED", enabled), patch.object(heif, "STAMP", shutter),
+                  patch.object(heif, "SLOT", root / "slot"), patch.object(heif, "REQUEST", root / "request"),
+                  patch.object(heif, "READY", root / "ready"), patch.object(heif, "REJECT", rejected),
+                  patch.object(heif, "HEIC_READY", root / "clip"), patch.object(live, "HEIC_ENCODING", paused),
+                  patch.object(live, "wait_live_photo_drained") as drain, self.media_mount(volume),
+                  patch.object(heif, "DISK_FRAME", volume / ".scratch" / "frame.nv12"),
+                  patch.object(heif, "native_capture_mode", return_value=mode),
+                  patch.object(heif, "memory_available", return_value=900_000),
+                  patch.object(heif, "release_native_photo_memory", side_effect=rebuild) as release):
+                self.assertTrue(heif.finish_native_heif_shot(mode, mode[:2], log, pause_live=True))
+                drain.assert_called_once()
+                release.assert_called_once()
+            self.assertFalse(shutter.exists())
+            self.assertFalse(paused.exists())
+            log.assert_called_once_with("HEIC 缓冲恢复: mock rebuild failure")
 
     def test_disk_ticket_is_private_and_describes_the_reserved_file(self):
         with tempfile.TemporaryDirectory() as folder:

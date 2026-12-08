@@ -46,6 +46,8 @@ PACK_BYTES = 8 * 1024 * 1024
 PACK_BLOCK = 256 * 1024
 ENCODE_MEMORY = 800_000
 DISK_CAPTURE_MEMORY = 875_000
+# A large stock still can use about 315 MiB before HEIC encoding starts.
+LARGE_RECOVERY_MEMORY = 975_000
 LIVE_RECEIPT = struct.Struct("<Q")
 _flock = ctypes.CDLL(None, use_errno=True).flock
 _flock.argtypes = [ctypes.c_int, ctypes.c_int]
@@ -235,20 +237,35 @@ def wait_for_native_encoder(dimensions, storage, log):
         time.sleep(0.15)
 
 
-def recover_disk_capture_memory(mode, log):
-    width, height, packed, storage = mode
-    if packed != 2 or STAMP.exists() or not ENABLED.exists() or native_capture_mode() != mode:
+def recover_disk_capture_memory(mode, dimensions, log, *, pause_live=False):
+    if mode[2] != 2 or not STAMP.exists() or not ENABLED.exists() or native_capture_mode() != mode:
         return
+    large = dimensions[0] > 4000
+    minimum = LARGE_RECOVERY_MEMORY if large else DISK_CAPTURE_MEMORY
     available = memory_available()
-    if available >= DISK_CAPTURE_MEMORY:
+    if available >= minimum:
         return
     volume = DISK_FRAME.parent.parent
     if volume.stat().st_dev == volume.parent.stat().st_dev:
         return
-    # The encoder can succeed below the next shutter's memory requirement.
-    # Reclaim the idle still graph once after this photo so the disk slot rearms.
-    release_native_photo_memory((width, height), storage)
-    log(f"HEIC native: 恢复下次拍摄内存 {available} → {memory_available()} KiB")
+    with pause_for_heic() if pause_live else nullcontext():
+        release_native_photo_memory(dimensions, mode[3])
+        label = "L 档拍后回收" if large else "恢复下次拍摄内存"
+        log(f"HEIC native: {label} {available} → {memory_available()} KiB")
+
+
+def finish_native_heif_shot(mode, dimensions, log, *, pause_live=False):
+    # Free the disk slot and keep the shutter ticket until the idle graph is
+    # ready. Neither another shutter nor a HEIC format switch may take it yet.
+    if not clear_native_heif_shot(keep_ticket=True):
+        return False
+    try:
+        recover_disk_capture_memory(mode, dimensions, log, pause_live=pause_live)
+    except (OSError, RuntimeError, ValueError) as exc:
+        log(f"HEIC 缓冲恢复: {exc}")
+    finally:
+        clear_native_heif_shot()
+    return True
 
 
 def reserve_native_frame(width, height, packed):
@@ -565,30 +582,27 @@ def watch_native_heif(log):
                             log("HEIC Live Photo: 动态缓冲未完成，保存 HEIC 静帧")
                         captured_dimensions = disk_capture_dimensions() if packed == 2 else dimensions
                         with pause_for_heic() if live_wall is not None else nullcontext():
-                            directory, frame = stage_native_frame(shots[0], captured_dimensions, packed)
-                            with directory:
-                                wait_for_native_encoder(captured_dimensions, storage, log)
-                                if live_timing is None:
-                                    destination = encode_native_still(frame, shots[0], captured_dimensions)
-                                else:
-                                    destination = encode_live_heic(frame, shots[0], captured_dimensions, live_timing)
-                            released = clear_native_heif_shot()
+                            try:
+                                directory, frame = stage_native_frame(shots[0], captured_dimensions, packed)
+                                with directory:
+                                    wait_for_native_encoder(captured_dimensions, storage, log)
+                                    if live_timing is None:
+                                        destination = encode_native_still(frame, shots[0], captured_dimensions)
+                                    else:
+                                        destination = encode_live_heic(frame, shots[0], captured_dimensions, live_timing)
+                                label = "HEIC Live Photo" if live_timing else "HEIC native"
+                                log(f"{label} {destination.name} (暂存={packed})")
+                            finally:
+                                finish_native_heif_shot(mode, captured_dimensions, log)
                             recent.clear()
-                            label = "HEIC Live Photo" if live_timing else "HEIC native"
-                            log(f"{label} {destination.name} (暂存={packed})")
-                            if released:
-                                try:
-                                    recover_disk_capture_memory(mode, log)
-                                except (OSError, RuntimeError, ValueError) as exc:
-                                    # A new format or shutter can arrive during recovery.
-                                    # The preceding shot was already finalized.
-                                    log(f"HEIC 缓冲恢复: {exc}")
-                                if live_wall is not None and ENABLED.exists():
-                                    reserve_native_frame(*mode[:3])
-                    elif (REJECT.exists() and shots) or len(shots) > 1 or now - started > 20_000_000_000:
+                    elif (REJECT.exists() and complete) or len(shots) > 1 or now - started > 20_000_000_000:
                         captured, requested = READY.exists(), REQUEST.exists()
                         reason = REJECT.read_text().strip() if REJECT.exists() else ""
-                        if clear_native_heif_shot():
+                        if complete:
+                            released = finish_native_heif_shot(mode, dimensions, log, pause_live=live_wall is not None)
+                        else:
+                            released = clear_native_heif_shot()
+                        if released:
                             recent.clear()
                             log(f"HEIC native: 保留原厂照片 (提交={int(requested)}, 未压缩帧={int(captured)}, JPEG={len(shots)}, 原因={reason or '收尾超时'})")
                 elif ENABLED.exists():
