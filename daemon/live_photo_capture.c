@@ -18,7 +18,9 @@
 #include <unistd.h>
 
 #define STOCK "/usr/lib/libgst_frwk_base.so"
+#define CAMERA_SERVER "/usr/lib/libdcam_camera_service_server.so"
 #define PHOTO_DISPLAY_CALLER 0xaf2c
+#define PHOTO_PROFILE 5
 #define START_GENERAL_KIB 850000U
 #define LOW_GENERAL_KIB 685000U
 #define STOP_GENERAL_KIB 620000U
@@ -52,6 +54,7 @@ static _Atomic int streaming;
 static _Atomic uint64_t last_sample_pts,last_sample_clock;
 static _Atomic uint64_t shutter_wait_until;
 static _Atomic unsigned general_kib;
+static _Atomic int photo_profile;
 static _Atomic int enabled;
 static _Atomic int warmed;
 
@@ -317,7 +320,7 @@ static void *supervise(void *unused) {
         atomic_store(&general_kib,normal);
         int temperature=armed || current?camera_temp():0;
         int paused=atomic_load(&preview_pauses)!=0 || access(ML_LIVE_HEIC_ENCODING,F_OK)==0;
-        int allow=armed && !paused && !retry.error &&
+        int allow=armed && atomic_load(&photo_profile) && !paused && !retry.error &&
             temperature>0 && temperature<62000 && normal>=STOP_GENERAL_KIB;
         /* This path borrows existing GBM surfaces. The witnessed stock HEVC
          * encoder uses the system DMA-BUF heap instead of adding a CMA stream. */
@@ -409,6 +412,7 @@ uint64_t gst_frwk_display_push_sample(void *sample) {
     if(!sample || !dladdr(caller,&info) || !info.dli_fname || strcmp(info.dli_fname,STOCK) ||
        (uintptr_t)caller-(uintptr_t)info.dli_fbase!=PHOTO_DISPLAY_CALLER)return result;
     ml_photo_burst_note_preview(sample);
+    if(!atomic_load(&photo_profile))return result;
     if(!atomic_load(&supervisor_started) && access(ML_LIVE_ENABLE,R_OK)==0)
         pthread_once(&supervisor_once,start_supervisor);
     if(!atomic_load(&enabled) || pthread_mutex_trylock(&control))return result;
@@ -449,6 +453,66 @@ static int wait_for_live_references(void)
     return -EBUSY;
 }
 
+static int pause_live_preview(void)
+{
+    pthread_mutex_lock(&control);
+    atomic_fetch_add(&preview_pauses,1);
+    atomic_store(&enabled,0);
+    pthread_mutex_unlock(&control);
+    return wait_for_live_references();
+}
+
+static int camera_call(const void *caller,const void *stock,
+                       uintptr_t caller_offset,uintptr_t stock_offset)
+{
+    Dl_info info={0},target={0};
+    return dladdr(caller,&info) && info.dli_fname && !strcmp(info.dli_fname,CAMERA_SERVER) &&
+           (uintptr_t)caller-(uintptr_t)info.dli_fbase==caller_offset &&
+           dladdr(stock,&target) && target.dli_fbase==info.dli_fbase &&
+           (uintptr_t)stock-(uintptr_t)target.dli_fbase==stock_offset;
+}
+
+/* Still and Timelapse share the stock display callback. Use the confirmed
+ * top-mode notification to allow pre-roll only in ordinary Photo. */
+__attribute__((visibility("default"),noinline))
+int camera_on_mode_profile_changed(void *camera,int profile)
+{
+    typedef int (*profile_fn)(void *,int);
+    static _Atomic(profile_fn) original;
+    profile_fn stock=atomic_load(&original);
+    if(!stock) {
+        stock=dlsym(RTLD_NEXT,"camera_on_mode_profile_changed");
+        if(!stock || stock==camera_on_mode_profile_changed)return -1001;
+        atomic_store(&original,stock);
+    }
+    const void *caller=__builtin_extract_return_addr(__builtin_return_address(0));
+    if(camera && camera_call(caller,(const void *)stock,0x11368c,0x1be370))
+        atomic_store(&photo_profile,profile==PHOTO_PROFILE);
+    return stock(camera,profile);
+}
+
+/* Release borrowed frames before the native mode handler starts switching
+ * graphs. The confirmed top-mode notification controls when pre-roll resumes. */
+__attribute__((visibility("default"),noinline))
+int cam_event_handler_set_mode_profile(void *camera,int profile)
+{
+    typedef int (*profile_fn)(void *,int);
+    static _Atomic(profile_fn) original;
+    profile_fn stock=atomic_load(&original);
+    if(!stock) {
+        stock=dlsym(RTLD_NEXT,"cam_event_handler_set_mode_profile");
+        if(!stock || stock==cam_event_handler_set_mode_profile)return -1001;
+        atomic_store(&original,stock);
+    }
+    const void *caller=__builtin_extract_return_addr(__builtin_return_address(0));
+    if(!camera || !camera_call(caller,(const void *)stock,0x150850,0x9b840))
+        return stock(camera,profile);
+    int result=pause_live_preview();
+    if(!result)result=stock(camera,profile);
+    atomic_fetch_sub(&preview_pauses,1);
+    return result;
+}
+
 /* The native rear/front photo format picker reaches this Binder call. */
 __attribute__((visibility("default"),noinline))
 int cam_event_handler_set_picture_format(void *camera,const void *format)
@@ -461,20 +525,11 @@ int cam_event_handler_set_picture_format(void *camera,const void *format)
         if(!stock || stock==cam_event_handler_set_picture_format)return -1001;
         atomic_store(&original,stock);
     }
-    Dl_info info={0}, target={0};
-    uintptr_t caller=(uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0));
-    if(!camera || !format || !dladdr((void *)caller,&info) || !info.dli_fname ||
-       strcmp(info.dli_fname,"/usr/lib/libdcam_camera_service_server.so") ||
-       caller-(uintptr_t)info.dli_fbase!=0x150b40 ||
-       !dladdr((void *)stock,&target) || target.dli_fbase!=info.dli_fbase ||
-       (uintptr_t)stock-(uintptr_t)target.dli_fbase!=0x9cbf0)
+    const void *caller=__builtin_extract_return_addr(__builtin_return_address(0));
+    if(!camera || !format || !camera_call(caller,(const void *)stock,0x150b40,0x9cbf0))
         return stock(camera,format);
 
-    pthread_mutex_lock(&control);
-    atomic_fetch_add(&preview_pauses,1);
-    atomic_store(&enabled,0);
-    pthread_mutex_unlock(&control);
-    int result=wait_for_live_references();
+    int result=pause_live_preview();
     if(!result)result=stock(camera,format);
     atomic_fetch_sub(&preview_pauses,1);
     return result;
