@@ -1,4 +1,6 @@
 import struct
+import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -34,6 +36,25 @@ class PhotoBracketTest(unittest.TestCase):
     def set_shutter(self, value):
         self.shutter = value
         return 0
+
+    def test_large_handoff_authorizes_recovery_only_during_the_format_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pid = Path(directory) / "live.pid"
+            pid.write_text("1234\n")
+            ticket = pid.with_name("drain-recover.1234")
+            large = photo_bracket.with_picture_geometry(self.original, 4, 1)
+
+            def interrupted(*_args):
+                self.assertEqual(ticket.stat().st_mode & 0o777, 0o600)
+                self.assertGreater(struct.unpack("<Q", ticket.read_bytes())[0], time.monotonic_ns())
+                raise RuntimeError("取景切换中止")
+
+            with (patch.object(photo_bracket, "PHOTO_PREVIEW_PID", pid),
+                  patch.object(photo_bracket.os, "readlink", return_value="/usr/bin/dji_camera3"),
+                  patch.object(photo_bracket, "settle", side_effect=interrupted)):
+                with self.assertRaisesRegex(RuntimeError, "取景切换中止"):
+                    photo_bracket.select_large_after_middle(self.camera, large)
+            self.assertFalse(ticket.exists())
 
     def simulate(self, pressure=False):
         shots = []
@@ -93,6 +114,98 @@ class PhotoBracketTest(unittest.TestCase):
         self.assertEqual(order, ["M", "L"])
         self.assertEqual(self.size, self.original)
 
+    def test_rebuilds_middle_preview_under_pressure_before_native_burst(self):
+        self.camera.burst_parameters.return_value = (0, 1)
+        first_check = True
+
+        def health(floor):
+            nonlocal first_check
+            if floor == photo_bracket.BURST_MEMORY and first_check:
+                first_check = False
+                raise RuntimeError("low memory")
+
+        def capture_middle(*_args):
+            self.assertEqual(photo_bracket.picture_geometry(self.size), (3, 1))
+            requests = self.camera.set_picture_format.call_args_list
+            self.assertEqual([photo_bracket.picture_geometry(request.args[0]) for request in requests],
+                             [(3, 0), (3, 1)])
+
+        with (patch.object(photo_bracket, "health", side_effect=health),
+              patch.object(photo_bracket, "PHOTO_PREVIEW_PID", Mock(**{"read_text.return_value": "1234"})),
+              patch.object(photo_bracket, "wait_for_photo_preview"),
+              patch.object(photo_bracket, "ShotFiles"),
+              patch.object(photo_bracket, "native_middle_burst_ready", return_value=True),
+              patch.object(photo_bracket, "capture", return_value=([], None)),
+              patch.object(photo_bracket, "capture_middle_burst", side_effect=capture_middle) as burst):
+            photo_bracket.run_bracket(self.camera, Mock())
+        burst.assert_called_once()
+        self.assertEqual(self.size, self.original)
+
+    def test_rebuild_requires_fresh_frames_before_switching_back(self):
+        with (patch.object(photo_bracket, "health"),
+              patch.object(photo_bracket, "PHOTO_PREVIEW_PID", Mock(**{"read_text.return_value": "1234"})),
+              patch.object(photo_bracket, "wait_for_photo_preview",
+                           side_effect=[None, RuntimeError("no fresh frames")]) as preview,
+              patch.object(photo_bracket.time, "sleep")):
+            with self.assertRaisesRegex(RuntimeError, "no fresh frames"):
+                photo_bracket.rebuild_photo_preview(self.camera, self.original, 2)
+        self.camera.set_picture_format.assert_called_once()
+        self.assertEqual([call.args[0] for call in preview.call_args_list], [1234, 1234])
+
+    def test_burst_waits_for_a_fresh_preview_from_its_camera_process(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ready = Path(directory) / "camera.pid"
+            preview = Path(directory) / "computational-preview"
+            ready.write_text("1234")
+            attempts = []
+
+            def answer(_interval):
+                nonce, = struct.unpack_from("<Q", preview.read_bytes())
+                producer, stamp = ((1233, time.monotonic_ns()), (1234, nonce - 1),
+                                   (1234, time.monotonic_ns()))[len(attempts)]
+                attempts.append(producer)
+                preview.write_bytes(struct.pack("<QQQ", nonce, producer, stamp))
+
+            with (patch.object(photo_bracket, "BURST_READY", ready),
+                  patch.object(photo_bracket, "BURST_PREVIEW", preview),
+                  patch.object(photo_bracket.time, "sleep", side_effect=answer)):
+                photo_bracket.wait_for_burst_preview()
+            self.assertEqual(attempts, [1233, 1234, 1234])
+            self.assertFalse(preview.exists())
+
+    def test_burst_does_not_submit_shutter_without_preview_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            shot = Path(directory) / "shot"
+            receipt = Path(directory) / "receipt"
+            with (patch.object(photo_bracket, "health"),
+                  patch.object(photo_bracket, "settle"),
+                  patch.object(photo_bracket, "BURST_SHOT", shot),
+                  patch.object(photo_bracket, "BURST_RECEIPT", receipt),
+                  patch.object(photo_bracket, "wait_for_burst_preview",
+                               side_effect=RuntimeError("照片取景尚未连续出帧"))):
+                with self.assertRaisesRegex(RuntimeError, "尚未连续出帧"):
+                    photo_bracket.capture_middle_burst(self.camera, Mock(), Mock(), (0, 1))
+            self.camera.start_burst.assert_not_called()
+            self.assertFalse(shot.exists())
+
+    def test_burst_control_and_picture_format_keep_distinct_settling(self):
+        current = (0, 1)
+        def set_burst(parameters):
+            nonlocal current
+            current = parameters
+            return 0
+        self.camera.burst_parameters.side_effect = lambda: current
+        self.camera.set_burst_parameters.side_effect = set_burst
+        with patch.object(photo_bracket.time, "sleep") as pause:
+            self.assertTrue(photo_bracket.settle(
+                self.camera, self.camera.burst_parameters, self.camera.set_burst_parameters,
+                photo_bracket.MIDDLE_BURST, confirmations=1))
+            pause.assert_not_called()
+            self.assertTrue(photo_bracket.settle(
+                self.camera, self.camera.picture_format, self.camera.set_picture_format,
+                photo_bracket.with_picture_geometry(self.original, 4, 1)))
+            pause.assert_called_once()
+
     def test_releases_a_previous_large_graph_before_checking_start_memory(self):
         self.original = struct.pack("<III", 0, 0, 4) + bytes(20)
         self.size = self.original
@@ -102,6 +215,8 @@ class PhotoBracketTest(unittest.TestCase):
                 self.assertEqual(floor, photo_bracket.ACTIVE_MEMORY)
 
         with (patch.object(photo_bracket, "health", side_effect=check_health) as guarded,
+              patch.object(photo_bracket, "PHOTO_PREVIEW_PID", Mock(**{"read_text.return_value": "1234"})),
+              patch.object(photo_bracket, "wait_for_photo_preview"),
               patch.object(photo_bracket, "native_middle_burst_ready", return_value=False),
               patch.object(photo_bracket, "ShotFiles"),
               patch.object(photo_bracket.time, "sleep"),

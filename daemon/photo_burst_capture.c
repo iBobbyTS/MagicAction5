@@ -1,6 +1,7 @@
 /* AC204: independent metadata at each synchronous factory timed-burst dispatch. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <link.h>
 #include <pthread.h>
@@ -14,6 +15,7 @@
 #include <unistd.h>
 
 #include "photo_burst_capture.h"
+#include "live_photo_codec.h"
 #include "photo_burst_metadata.inc"
 
 static const char source[] = "/usr/lib/gstreamer-1.0/libgstdjiqmmfsrc.so";
@@ -28,6 +30,51 @@ static capture_fn original;
 static struct metadata_ops ops;
 static _Thread_local int scoped;
 static _Thread_local unsigned next_frame;
+static _Thread_local int lower_bracket;
+
+void ml_photo_burst_note_preview(void *sample)
+{
+    int saved_errno = errno;
+    int fd = open(ML_PHOTO_BURST_PREVIEW, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        errno = saved_errno;
+        return;
+    }
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static uint64_t challenge, previous_pts, previous_time;
+    static unsigned consecutive;
+    uint64_t nonce, pts, source;
+    struct timespec clock;
+    struct stat info;
+    if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_uid ||
+        (info.st_mode & 0777) != 0600 || info.st_size != (off_t)sizeof(nonce) ||
+        pread(fd, &nonce, sizeof(nonce), 0) != (ssize_t)sizeof(nonce) ||
+        ml_live_codec_sample_timing(sample, &pts, &source) ||
+        clock_gettime(CLOCK_MONOTONIC, &clock) ||
+        pthread_mutex_trylock(&lock))
+        goto done;
+
+    uint64_t now = (uint64_t)clock.tv_sec * UINT64_C(1000000000) + clock.tv_nsec;
+    if (challenge != nonce || pts <= previous_pts || now <= previous_time ||
+        now - previous_time > UINT64_C(130000000)) {
+        challenge = nonce;
+        consecutive = 0;
+    }
+    previous_pts = pts;
+    previous_time = now;
+    ml_photo_burst_watch_meter(nonce);
+    if (++consecutive >= 3) {
+        /* The writer and reader share this one request inode. Both values in
+         * the reply are scoped to that request and the current camera PID. */
+        uint64_t answer[] = {nonce, (uint64_t)getpid(), now};
+        (void)pwrite(fd, answer, sizeof(answer), 0);
+        consecutive = 0;
+    }
+    pthread_mutex_unlock(&lock);
+done:
+    close(fd);
+    errno = saved_errno;
+}
 
 static int armed(void)
 {
@@ -47,6 +94,8 @@ void ml_photo_burst_begin(const void *params)
     if ((flags & 3) == 3 && command[0x14] == 3) {
         scoped = 1;
         next_frame = 0;
+        lower_bracket = 0;
+        ml_photo_burst_latch_meter();
         int fd = open(log_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (fd >= 0) {
             dprintf(fd, "stock_count=3 interval_ms=%u\n", interval);
@@ -76,17 +125,24 @@ static __attribute__((noinline)) int capture_with_metadata(void *context, void *
     if (offset != 0xc530 && offset != 0xc778)
         return original(context, jpeg, bayer, main, proxy, mode, count, metadata);
 
+    if (!next_frame)
+        lower_bracket = ml_photo_burst_lacks_highlight_exposure(metadata->pdata[0]);
     struct aeb_request cloned;
-    struct exposure_plan plan = {.ev_min = -6, .ev_max = 6};
+    struct exposure_plan plan = lower_bracket
+        ? (struct exposure_plan){.compensation = -6, .ev_min = -12, .ev_max = 0}
+        : (struct exposure_plan){.ev_min = -6, .ev_max = 6};
     if (build_aeb(&ops, metadata->pdata[0], plan, &cloned))
         return original(context, jpeg, bayer, main, proxy, mode, count, metadata);
 
-    struct metadata_array batch = {.pdata = cloned.items + next_frame, .len = count};
+    /* Start at the metered exposure when the bracket can only go darker. */
+    void *darker_order[] = {cloned.items[2], cloned.items[1], cloned.items[0]};
+    void **ordered = lower_bracket ? darker_order : cloned.items;
+    struct metadata_array batch = {.pdata = ordered + next_frame, .len = count};
     int result = original(context, jpeg, bayer, main, proxy, mode, count, &batch);
     int fd = open(log_path, O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW);
     if (fd >= 0) {
-        dprintf(fd, "call=%#lx first=%u count=%u result=%d\n", (unsigned long)offset,
-                next_frame, count, result);
+        dprintf(fd, "call=%#lx first=%u count=%u result=%d lower_bracket=%d\n",
+                (unsigned long)offset, next_frame, count, result, lower_bracket);
         close(fd);
     }
     next_frame += count;

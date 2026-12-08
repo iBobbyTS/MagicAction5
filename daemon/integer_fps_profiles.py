@@ -21,7 +21,9 @@ TIMECODE_SETTINGS = Path("/data/camera/dji_tc_recovery.bin")
 BURST_TRIAL = RUNTIME / "computational-burst-trial"
 BURST_PREFERENCE = Path("/data/magiclapse/native-burst.enabled")
 BURST_PROFILE = RUNTIME / "computational-burst-profile"
-BURST_THREE = "e803000003"
+MIDDLE_BURST = (200, 3)
+BURST_THREE = struct.pack("<IB", *MIDDLE_BURST).hex()
+PREVIOUS_BURST_THREE = "e803000003"
 BURST_FIVE = "e803000005"
 GST_DIGEST = "d449fe3993368b9d533681bc3ed42f0beba492dbb4e86fc040e804a4c8fc7769"
 SETTINGS_DIGEST = "6e460f80e71bc64b1406a76b8350e8efa8b21bc5ad131921e68980b7b07b4c53"
@@ -157,12 +159,12 @@ def configure_middle_burst(settings, enabled):
                     if BURST_FIVE not in keys:
                         continue
                     matched += 1
-                    keys = [key for key in keys if key != BURST_THREE]
+                    keys = [key for key in keys if key not in (BURST_THREE, PREVIOUS_BURST_THREE)]
                     if enabled:
                         keys.append(BURST_THREE)
                     node["node_key"] = ",".join(keys) + ";" + attributes
                 current, sep, attributes = burst.get("cur_node", "").partition(";")
-                if not enabled and current == BURST_THREE:
+                if current == PREVIOUS_BURST_THREE or (not enabled and current == BURST_THREE):
                     burst["cur_node"] = "0000000001" + sep + attributes
     if enabled and matched != 3:
         raise ValueError("unexpected AC204 middle-size burst settings")

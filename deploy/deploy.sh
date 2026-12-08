@@ -33,13 +33,34 @@ gui_config() {
 
 update_live_photo() {
     local source=../daemon/libmagiclapse_live_photo.so live=/data/magiclapse/libmagiclapse_live_photo.so
-    local checksum
+    local sensor_source=../daemon/libmagiclapse_integer_sensor.so sensor=/data/magiclapse/libmagiclapse_integer_sensor.so
+    local checksum sensor_checksum replace_sensor=0
     checksum=$(shasum -a 256 "$source" | cut -d' ' -f1)
-    if adb -s "$SER" shell "sha256sum '$live' 2>/dev/null | grep -q '^$checksum '"; then
+    sensor_checksum=$(shasum -a 256 "$sensor_source" | cut -d' ' -f1)
+    # The preview drain guard runs at both ends of the existing QMMF call.
+    if adb -s "$SER" shell "p=\$(systemctl show -P MainPID qmmf-server.service) &&
+        test \"\$p\" -gt 1 && test ! -L '$sensor' && grep -Fq ' $sensor' /proc/\$p/maps" &&
+        ! adb -s "$SER" shell "sha256sum '$sensor' | grep -q '^$sensor_checksum '"; then
+        replace_sensor=1
+    fi
+    if [ "$replace_sensor" = 0 ] &&
+        adb -s "$SER" shell "sha256sum '$live' 2>/dev/null | grep -q '^$checksum '"; then
         return 0
     fi
     install_payload "$source" "$live.candidate" 755
-    adb -s "$SER" shell -T 'sh -s' < live-photo-update.sh
+    if [ "$replace_sensor" = 1 ]; then
+        install_payload "$sensor_source" "$sensor.candidate" 755
+    fi
+    adb -s "$SER" shell -T "sh -s -- $replace_sensor" < live-photo-update.sh
+}
+
+install_live_photo_processing() {
+    install_payload ../daemon/live_photo_pair.py /data/magiclapse/live_photo_pair.py
+    install_payload ../daemon/live_photo_service.py /data/magiclapse/live_photo_service.py
+    install_payload ../daemon/live_photo_timeline.py /data/magiclapse/live_photo_timeline.py
+    install_payload ../daemon/live_photo_repair.py /data/magiclapse/live_photo_repair.py
+    install_payload ../daemon/libmagiclapse_live_motion.so /data/magiclapse/libmagiclapse_live_motion.so 755
+    install_payload ../daemon/magiclapse-live-mux /data/magiclapse/magiclapse-live-mux 755
 }
 
 clear_standby_debug_bit() {
@@ -146,7 +167,12 @@ echo "== 1/5 build GUI and recording color profiles"
 if [ "$MODE" = --live-photo-only ]; then
     adb -s "$SER" shell -T 'sh -s preflight' < dlog-runtime.sh
     adb -s "$SER" shell 'test ! -L /data/magiclapse && test -f /data/magiclapse/libmagiclapse_live_photo.so'
+    install_payload ../daemon/photo_bracket.py /data/magiclapse/photo_bracket.py
+    install_payload ../daemon/heif_service.py /data/magiclapse/heif_service.py
+    install_payload dlog-runtime.sh /data/magiclapse/dlog-runtime.sh
+    install_live_photo_processing
     update_live_photo
+    adb -s "$SER" shell 'systemctl try-restart magiclapse.service'
     exit 0
 fi
 if [ "$MODE" = --rear-gui-only ]; then
@@ -190,8 +216,7 @@ install_payload ../gui/libmagiclapse_gui.so /data/magiclapse/libmagiclapse_gui_f
 install_payload ../daemon/camera_control.py /data/magiclapse/camera_control.py
 install_payload ../daemon/control_socket.py /data/magiclapse/control_socket.py
 install_payload ../daemon/photo_bracket.py /data/magiclapse/photo_bracket.py
-install_payload ../daemon/live_photo_pair.py /data/magiclapse/live_photo_pair.py
-install_payload ../daemon/live_photo_service.py /data/magiclapse/live_photo_service.py
+install_live_photo_processing
 install_payload ../daemon/heif_grid.py /data/magiclapse/heif_grid.py
 install_payload ../daemon/heif_service.py /data/magiclapse/heif_service.py
 install_payload ../daemon/libmagiclapse_heif.so /data/magiclapse/libmagiclapse_heif.so 755
@@ -204,7 +229,6 @@ fi
 install_payload ../daemon/libmagiclapse_integer_sensor.so /data/magiclapse/libmagiclapse_integer_sensor.so 755
 install_payload ../daemon/libmagiclapse_integer_video.so /data/magiclapse/libmagiclapse_integer_video.so 755
 install_payload ../daemon/integer_fps_profiles.py /data/magiclapse/integer_fps_profiles.py
-install_payload ../daemon/magiclapse-live-mux /data/magiclapse/magiclapse-live-mux 755
 install_payload ../daemon/video_color.py /data/magiclapse/video_color.py
 install_payload ../daemon/magiclapse.py /data/magiclapse/magiclapse.py
 install_payload ../daemon/libmagiclapse_dlog.so /data/magiclapse/libmagiclapse_dlog.so 755

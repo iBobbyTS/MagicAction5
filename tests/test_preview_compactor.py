@@ -7,6 +7,7 @@ import fcntl
 import os
 from queue import Queue
 from pathlib import Path
+import select
 import sqlite3
 import struct
 import subprocess
@@ -165,11 +166,33 @@ class PairTest(unittest.TestCase):
                 self.assertEqual(self.j.read_bytes(), self.orig)
 
     def test_absent_then_locked_index_waits(self):
+        # The camera's SQLite writer is a different process from the compactor.
+        hold_lock = '''
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1], timeout=0) as db:
+    db.execute('BEGIN EXCLUSIVE')
+    print('locked', flush=True)
+    sys.stdin.read()
+'''
+        with subprocess.Popen([sys.executable, '-c', hold_lock, str(self.db)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as writer:
+            try:
+                self.assertTrue(select.select([writer.stdout], [], [], 5)[0], 'SQLite writer did not start')
+                self.assertEqual(writer.stdout.readline(), 'locked\n')
+                with self.assertRaises(pc.Pending):
+                    self.index.rows(self.j, self.d)
+            finally:
+                writer.stdin.close()
+                try:
+                    writer.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    writer.kill()
+                    writer.wait()
+                    raise
+            self.assertEqual(writer.returncode, 0)
         with closing(sqlite3.connect(self.db,timeout=0)) as writer, writer:
-            writer.execute('BEGIN EXCLUSIVE')
-            with self.assertRaises(pc.Pending):
-                self.index.rows(self.j,self.d)
-            writer.rollback()
             writer.execute('DELETE FROM gis_info_table WHERE image_index=2')
         with self.assertRaises(pc.Pending):
             self.index.rows(self.j,self.d)

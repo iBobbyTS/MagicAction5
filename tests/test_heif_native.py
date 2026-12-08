@@ -6,11 +6,29 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from daemon import heif_service as heif
+from daemon import heif_service as heif, photo_bracket
 from daemon.camera_control import picture_geometry
 
 
 class HeifMemoryReleaseTest(unittest.TestCase):
+    def setUp(self):
+        mount = patch.object(heif, "disk_mount_id", return_value=100)
+        self.mock_mount_id = mount.start()
+        self.addCleanup(mount.stop)
+
+    def media_mount(self, mount):
+        real_stat = Path.stat
+
+        def stat_with_mount(path, *args, **kwargs):
+            result = real_stat(path, *args, **kwargs)
+            if path == mount.parent:
+                fields = list(result)
+                fields[2] ^= 1  # st_dev of the filesystem below the mount
+                return os.stat_result(fields)
+            return result
+
+        return patch.object(Path, "stat", new=stat_with_mount)
+
     def test_old_producer_pid_does_not_enable_heic_after_opt_out(self):
         with tempfile.TemporaryDirectory() as folder:
             native = Path(folder)
@@ -35,14 +53,16 @@ class HeifMemoryReleaseTest(unittest.TestCase):
 
         camera.set_picture_format.side_effect = set_format
         with (patch.object(heif, "Camera", return_value=camera),
-              patch.object(heif, "health") as health,
-              patch.object(heif, "memory_available", return_value=920000),
+              patch.object(photo_bracket, "health") as health,
+              patch.object(photo_bracket, "PHOTO_PREVIEW_PID", Mock(**{"read_text.return_value": "1234"})),
+              patch.object(photo_bracket, "wait_for_photo_preview") as preview,
               patch.object(heif.time, "sleep")):
             heif.release_native_photo_memory((4000, 2256), 2)
         requests = [call.args[0] for call in camera.set_picture_format.call_args_list]
         self.assertEqual([picture_geometry(value) for value in requests], [(3, 0), (3, 1)])
         self.assertEqual([call.args[0] for call in health.call_args_list],
-                         [heif.ACTIVE_MEMORY, heif.MEDIUM_MEMORY])
+                         [photo_bracket.ACTIVE_MEMORY, photo_bracket.MEDIUM_MEMORY])
+        self.assertEqual([call.args[0] for call in preview.call_args_list], [1234, 1234, 1234])
         self.assertEqual(camera.picture_format(), original)
         camera.close.assert_called_once()
 
@@ -60,13 +80,43 @@ class HeifMemoryReleaseTest(unittest.TestCase):
 
         camera.set_picture_format.side_effect = set_format
         with (patch.object(heif, "Camera", return_value=camera),
-              patch.object(heif, "health") as health,
-              patch.object(heif, "memory_available", return_value=950000),
+              patch.object(photo_bracket, "health") as health,
+              patch.object(photo_bracket, "PHOTO_PREVIEW_PID", Mock(**{"read_text.return_value": "1234"})),
+              patch.object(photo_bracket, "wait_for_photo_preview"),
               patch.object(heif.time, "sleep")):
             heif.release_native_photo_memory((7296, 5472), 2)
         self.assertEqual([call.args[0] for call in health.call_args_list],
-                         [heif.ACTIVE_MEMORY, heif.MEDIUM_MEMORY])
+                         [photo_bracket.ACTIVE_MEMORY, photo_bracket.MEDIUM_MEMORY])
         self.assertEqual(camera.picture_format(), original)
+
+    def test_disk_capture_recovers_below_shutter_floor_after_encoding(self):
+        mode = (3648, 2736, 2, 2)
+        with tempfile.TemporaryDirectory() as folder:
+            volume = Path(folder) / "media"
+            volume.mkdir()
+            enabled = Path(folder) / "enabled"
+            enabled.touch()
+            shutter = Path(folder) / "shutter"
+            with (patch.object(heif, "ENABLED", enabled), patch.object(heif, "STAMP", shutter),
+                  patch.object(heif, "DISK_FRAME", volume / ".scratch" / "frame.nv12"),
+                  patch.object(heif, "native_capture_mode", return_value=mode) as selection,
+                  patch.object(heif, "memory_available", return_value=853316) as available,
+                  patch.object(heif, "release_native_photo_memory") as release):
+                # A detached disk cannot accept a reservation.
+                heif.recover_disk_capture_memory(mode, Mock())
+                release.assert_not_called()
+                with self.media_mount(volume):
+                    heif.recover_disk_capture_memory(mode, Mock())
+                    release.assert_called_once_with((3648, 2736), 2)
+                    available.return_value = heif.DISK_CAPTURE_MEMORY
+                    heif.recover_disk_capture_memory(mode, Mock())
+                    available.return_value = 853316
+                    selection.return_value = (4000, 2256, 2, 2)
+                    heif.recover_disk_capture_memory(mode, Mock())
+                    selection.return_value = mode
+                    shutter.touch()
+                    heif.recover_disk_capture_memory(mode, Mock())
+                    release.assert_called_once()
 
     def test_disk_ticket_is_private_and_describes_the_reserved_file(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -77,6 +127,7 @@ class HeifMemoryReleaseTest(unittest.TestCase):
             frame = root / "media" / "frame.nv12"
             with (patch.object(heif, "SLOT", slot), patch.object(heif, "DISK_FRAME", frame),
                   patch.object(heif, "ENABLED", armed), patch.object(heif, "STAMP", root / "shutter"),
+                  self.media_mount(root),
                   patch.object(heif.os, "posix_fallocate", side_effect=lambda fd, _start, size:
                                os.ftruncate(fd, size), create=True)):
                 heif.reserve_disk_frame(8193)
@@ -84,6 +135,122 @@ class HeifMemoryReleaseTest(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(slot.stat().st_mode), 0o600)
             self.assertEqual(length, 8193)
             self.assertEqual(info.st_size, 12288)
+
+    def test_disk_reservation_recovers_orphan_after_storage_returns(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            armed = root / "enabled"
+            slot = root / "slot.nv12"
+            frame = root / "media" / "frame.nv12"
+            frame.parent.mkdir()
+            armed.touch()
+            frame.write_bytes(bytes(8192))
+            # An interrupted mount can remove the ticket while the backing
+            # inode is still open. The new ticket must refer to a new inode.
+            with (frame.open("rb") as interrupted, patch.object(heif, "SLOT", slot),
+                  patch.object(heif, "DISK_FRAME", frame), patch.object(heif, "ENABLED", armed),
+                  patch.object(heif, "STAMP", root / "shutter"),
+                  patch.object(heif, "REQUEST", root / "request"),
+                  patch.object(heif, "READY", root / "ready"),
+                  self.media_mount(root),
+                  patch.object(heif.os, "posix_fallocate", side_effect=lambda fd, _start, size:
+                               os.ftruncate(fd, size), create=True)):
+                heif.reserve_disk_frame(8193)
+                info, length = heif.disk_frame_stat(slot.read_bytes())
+                self.assertNotEqual(info.st_ino, os.fstat(interrupted.fileno()).st_ino)
+                self.assertEqual(length, 8193)
+
+    def test_stale_disk_ticket_is_replaced_before_the_next_shutter(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            slot = root / "slot.nv12"
+            shutter = root / "shutter"
+            enabled = root / "enabled"
+            enabled.touch()
+            frame = root / "media" / "frame.nv12"
+            frame.parent.mkdir()
+            frame.touch()
+            with frame.open("rb") as detached_frame:
+                old = os.fstat(detached_frame.fileno())
+                slot.write_bytes(heif.DISK_TICKET.pack(heif.DISK_MAGIC, old.st_dev, old.st_ino,
+                                                       heif.DISK_CAPACITY, 100))
+                replacement = frame.with_suffix(".replacement")
+                replacement.touch()
+                os.replace(replacement, frame)
+                with (patch.object(heif, "SLOT", slot), patch.object(heif, "DISK_FRAME", frame),
+                      patch.object(heif, "STAMP", shutter), patch.object(heif, "ENABLED", enabled),
+                      patch.object(heif, "REQUEST", root / "request"),
+                      patch.object(heif, "READY", root / "ready"),
+                      patch.object(heif, "REJECT", root / "reject"), self.media_mount(root),
+                      patch.object(heif, "memory_available", return_value=910000),
+                      patch.object(heif.os, "posix_fallocate", side_effect=lambda fd, _start, size:
+                                   os.ftruncate(fd, size), create=True)):
+                    heif.reserve_native_frame(3648, 2736, 2)
+                    current, length = heif.disk_frame_stat(slot.read_bytes())
+                self.assertNotEqual(current.st_ino, old.st_ino)
+                self.assertEqual(length, heif.DISK_CAPACITY)
+            self.assertFalse(shutter.exists())
+
+    def test_same_disk_and_inode_are_stale_on_a_new_mount(self):
+        with tempfile.TemporaryDirectory() as folder:
+            frame = Path(folder) / "frame.nv12"
+            frame.touch()
+            info = frame.stat()
+            ticket = heif.DISK_TICKET.pack(heif.DISK_MAGIC, info.st_dev, info.st_ino,
+                                           heif.DISK_CAPACITY, 100)
+            with patch.object(heif, "DISK_FRAME", frame):
+                self.assertTrue(os.path.samestat(heif.disk_frame_stat(ticket)[0], info))
+                self.mock_mount_id.return_value = 101
+                with self.assertRaisesRegex(ValueError, "暂存已改变"):
+                    heif.disk_frame_stat(ticket)
+
+    def test_stale_ticket_recovery_does_not_take_an_active_shutter(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            slot = root / "slot.nv12"
+            shutter = root / "shutter"
+            slot.write_bytes(b"stale")
+            shutter.touch()
+            with (patch.object(heif, "SLOT", slot), patch.object(heif, "STAMP", shutter),
+                  patch.object(heif, "clear_native_heif_shot") as clear):
+                self.assertFalse(heif.retire_stale_disk_slot())
+            clear.assert_not_called()
+            self.assertTrue(shutter.exists())
+            self.assertEqual(slot.read_bytes(), b"stale")
+
+    def test_detached_internal_media_does_not_reserve_on_root_filesystem(self):
+        with tempfile.TemporaryDirectory() as folder:
+            frame = Path(folder) / "media" / "frame.nv12"
+            with patch.object(heif, "DISK_FRAME", frame):
+                heif.reserve_disk_frame(8193)
+            self.assertFalse(frame.parent.exists())
+
+    def test_ticket_is_released_if_media_becomes_read_only_during_cleanup(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            frame = root / "frame.nv12"
+            frame.touch()
+            info = frame.stat()
+            slot = root / "slot.nv12"
+            slot.write_bytes(heif.DISK_TICKET.pack(heif.DISK_MAGIC, info.st_dev, info.st_ino,
+                                                   heif.DISK_CAPACITY, 100))
+            shutter = root / "shutter"
+            shutter.touch()
+            real_unlink = os.unlink
+
+            def unplugged_unlink(path, **kwargs):
+                if path == frame.name and "dir_fd" in kwargs:
+                    raise PermissionError("USB owns the media volume")
+                return real_unlink(path, **kwargs)
+
+            with (patch.object(heif, "SLOT", slot), patch.object(heif, "STAMP", shutter),
+                  patch.object(heif, "DISK_FRAME", frame), patch.object(heif, "REQUEST", root / "request"),
+                  patch.object(heif, "READY", root / "ready"), patch.object(heif, "REJECT", root / "reject"),
+                  patch.object(heif.os, "unlink", side_effect=unplugged_unlink)):
+                self.assertTrue(heif.clear_native_heif_shot())
+            self.assertTrue(frame.exists())
+            self.assertFalse(shutter.exists())
+            self.assertFalse(slot.exists())
 
     def test_disk_frame_reuses_the_preallocated_file_without_copy(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -93,7 +260,7 @@ class HeifMemoryReleaseTest(unittest.TestCase):
             frame.write_bytes(pixels + bytes(8192 - len(pixels)))
             info = frame.stat()
             ready = root / "ready.nv12"
-            ready.write_bytes(heif.DISK_TICKET.pack(b"MLDISK01", info.st_dev, info.st_ino, len(pixels)))
+            ready.write_bytes(heif.DISK_TICKET.pack(heif.DISK_MAGIC, info.st_dev, info.st_ino, len(pixels), 100))
             with (patch.object(heif, "READY", ready), patch.object(heif, "DISK_FRAME", frame),
                   patch.object(heif, "clear_native_heif_shot", return_value=True) as clear):
                 work, staged = heif.stage_native_frame(root / "capture.JPG", (8, 4), 2)
@@ -120,10 +287,10 @@ class HeifMemoryReleaseTest(unittest.TestCase):
             info = frame.stat()
             ready = root / "ready.nv12"
             with patch.object(heif, "READY", ready), patch.object(heif, "DISK_FRAME", frame):
-                ready.write_bytes(heif.DISK_TICKET.pack(b"MLDISK01", info.st_dev, info.st_ino,
-                                                        4000 * 2256 * 3 // 2))
+                ready.write_bytes(heif.DISK_TICKET.pack(heif.DISK_MAGIC, info.st_dev, info.st_ino,
+                                                        4000 * 2256 * 3 // 2, 100))
                 self.assertEqual(heif.disk_capture_dimensions(), (4000, 2256))
-                ready.write_bytes(heif.DISK_TICKET.pack(b"MLDISK01", info.st_dev, info.st_ino, 48))
+                ready.write_bytes(heif.DISK_TICKET.pack(heif.DISK_MAGIC, info.st_dev, info.st_ino, 48, 100))
                 with self.assertRaisesRegex(ValueError, "尺寸不受支持"):
                     heif.disk_capture_dimensions()
 

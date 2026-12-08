@@ -161,6 +161,52 @@ class VideoColorTest(unittest.TestCase):
 
 
 class CaptureToggleTest(unittest.TestCase):
+    def test_manual_interval_start_respects_selected_live_photo(self):
+        camera = Mock()
+        commands = [("start", None), EndOfInput]
+        with (
+            patch.object(ml, "Camera", return_value=camera),
+            patch.object(ml, "open", mock_open(read_data='{"live_photo": 1}'), create=True),
+            patch.object(ml, "receive_command", side_effect=commands),
+            patch.object(ml, "write_status") as report,
+            patch.object(ml, "log"),
+            patch.object(ml.threading, "Thread"),
+            patch.object(ml.select, "select"),
+            self.assertRaises(EndOfInput),
+        ):
+            ml.run(Mock())
+        camera.connect.assert_not_called()
+        self.assertEqual(report.call_args_list[1].args[3], "间隔拍摄需要退出当前拍照功能")
+
+    def test_interval_leaves_graph_untouched_until_photo_buffers_drain(self):
+        camera = Mock()
+        camera.profile.return_value = 5
+        camera.picture_storage_format.return_value = 2
+        camera.picture_format.return_value = bytes.fromhex("000000000000000003000000") + bytes(20)
+
+        with patch.object(ml, "native_heif_busy", return_value=True), patch.object(
+            ml, "wait_live_photo_drained"
+        ) as wait:
+            self.assertFalse(ml.prepare_interval(camera)[0])
+            wait.assert_not_called()
+        with patch.object(ml, "native_heif_busy", return_value=False), patch.object(
+            ml, "wait_live_photo_drained", side_effect=RuntimeError("Live Photo 编码器尚未释放")
+        ):
+            self.assertFalse(ml.prepare_interval(camera)[0])
+        camera.set_picture_storage_format.assert_not_called()
+        camera.set_picture_format.assert_not_called()
+
+        def check_before_rebuild():
+            camera.set_picture_storage_format.assert_not_called()
+            camera.set_picture_format.assert_not_called()
+
+        with patch.object(ml, "native_heif_busy", return_value=False), patch.object(
+            ml, "wait_live_photo_drained", side_effect=check_before_rebuild
+        ), patch.object(ml.time, "sleep"):
+            self.assertTrue(ml.prepare_interval(camera)[0])
+        camera.set_picture_storage_format.assert_called_once_with(2)
+        camera.set_picture_format.assert_called_once()
+
     def test_shutter_start_rejects_video_or_unknown_mode(self):
         for command in ("startdelay", "startphoto"):
             for profile in (1, None):

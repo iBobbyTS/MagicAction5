@@ -5,32 +5,43 @@ import re
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 
 if __package__:
+    from .camera_control import Camera, picture_geometry
     from .live_photo_pair import pair_live_photo
-    from .photo_bracket import media_folders
+    from .live_photo_timeline import read_spool, shutter_gaps
+    from .photo_bracket import THERMAL, media_folders, wait_for_photo_memory
+    from .preview_compactor import jpeg_header
 else:
+    from camera_control import Camera, picture_geometry
     from live_photo_pair import pair_live_photo
-    from photo_bracket import media_folders
+    from live_photo_timeline import read_spool, shutter_gaps
+    from photo_bracket import THERMAL, media_folders, wait_for_photo_memory
+    from preview_compactor import jpeg_header
 
 RUNTIME = Path("/run/magiclapse-photo")
 ENABLE = RUNTIME / "live.enabled"
 LOADED = RUNTIME / "live.pid"
 WARM = RUNTIME / "live.warm"
+FAILED = RUNTIME / "live.failed"
 ACTIVE = RUNTIME / "live.encoder"
 READY = RUNTIME / "live.frames"
-MUX = Path("/data/magiclapse/magiclapse-live-mux")
-HEADER = struct.Struct("<8sQQQQQ")
-LIMIT = 6 * 1024 * 1024
+RENDER = RUNTIME / "live.render"
+ROOT = Path("/data/magiclapse")
+MUX = ROOT / "magiclapse-live-mux"
+REPAIR = ROOT / "live_photo_repair.py"
+MOTION = ROOT / "libmagiclapse_live_motion.so"
+REPAIR_MEMORY = 850_000
 STOCK_NAME = re.compile(r"DJI_[0-9]{14}_[0-9]+(?:_[A-Z0-9]+)*\.JPG")
 
 def live_photo_ready():
     try:
         pid = int(LOADED.read_text())
         return (pid > 1 and os.readlink(f"/proc/{pid}/exe") == "/usr/bin/dji_camera3"
-                and MUX.is_file())
+                and all(part.is_file() for part in (MUX, REPAIR, MOTION)))
     except (OSError, ValueError):
         return False
 
@@ -44,14 +55,47 @@ def enable_live_photo(enable):
     else:
         ENABLE.unlink(missing_ok=True)
         WARM.unlink(missing_ok=True)
+        FAILED.unlink(missing_ok=True)
 
 
-def wait_live_photo_drained():
+def wait_live_photo_drained(*, rendering=True):
     deadline = time.monotonic() + 3
-    while ACTIVE.exists():
+    while ACTIVE.exists() or (rendering and RENDER.exists()):
         if time.monotonic() >= deadline:
             raise RuntimeError("Live Photo 编码器尚未释放")
         time.sleep(0.05)
+
+
+def prepare_live_photo(log, *, still=None):
+    # Older full deployments import STOCK_NAME from this module. Load the
+    # shared preview release only when needed, after both modules are ready.
+    if __package__:
+        from .heif_service import DIMENSIONS, memory_available, release_native_photo_memory
+    else:
+        from heif_service import DIMENSIONS, memory_available, release_native_photo_memory
+    available = memory_available()
+    if available >= REPAIR_MEMORY or int(THERMAL.read_text()) >= 62_000:
+        return
+    if still is None:
+        wait_live_photo_drained()
+        camera = Camera()
+        try:
+            if not camera.connect() or not camera.photo_idle():
+                return
+            dimensions = DIMENSIONS.get(picture_geometry(camera.picture_format()))
+            storage = camera.picture_storage_format()
+        finally:
+            camera.close()
+    else:
+        fd = os.open(still, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as photo:
+            _, dimensions, _, _ = jpeg_header(photo.read(1024 * 1024))
+        storage = 2 if still.with_suffix(".DNG").is_file() else 1
+    if dimensions and storage in (1, 2):
+        release_native_photo_memory(dimensions, storage)
+        if log is not None:
+            label = "准备缓冲" if still is None else "取景缓冲"
+            log(f"Live Photo {label} {available} → {memory_available()} KiB")
 
 
 def selected_still(wall_ns):
@@ -78,20 +122,29 @@ def selected_still(wall_ns):
     return matches[0]
 
 
-def _spool_header(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as source:
-        info = os.fstat(source.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or not HEADER.size < info.st_size <= LIMIT:
-            raise ValueError("Live Photo 缓冲文件无效")
-        marker, decode, start, end, still, wall = HEADER.unpack(source.read(HEADER.size))
-    if marker != b"MLLIVE1\x00" or not 0 <= still < end - start == 3_000_000_000 or not decode <= start:
-        raise ValueError("Live Photo 时间窗口无效")
-    return still, start-decode, wall
+def repair_track(spool, scratch, movie, still, log):
+    fd = os.open(RENDER, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    os.close(fd)
+    try:
+        wait_live_photo_drained(rendering=False)
+        if not ENABLE.is_file():
+            raise RuntimeError("Live Photo 已关闭")
+        prepare_live_photo(log, still=still)
+        wait_for_photo_memory(REPAIR_MEMORY, 3)
+        if not ENABLE.is_file():
+            raise RuntimeError("Live Photo 已关闭")
+        return subprocess.run(
+            [sys.executable, "-I", "-B", str(REPAIR), str(spool), str(scratch / "frames.hevc"),
+             str(movie), str(MOTION)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, check=True, timeout=10,
+        ).stdout.strip()
+    finally:
+        RENDER.unlink(missing_ok=True)
 
 
-def publish_live_photo(spool=READY):
-    still, visible_start, wall = _spool_header(spool)
+def publish_live_photo(spool=READY, log=None):
+    still, visible_start, wall, frames = read_spool(spool)
+    gaps = shutter_gaps(frames, visible_start + still)
     until = time.monotonic() + 4
     while True:
         try:
@@ -112,11 +165,16 @@ def publish_live_photo(spool=READY):
     with tempfile.TemporaryDirectory(prefix=".ml-", dir=container) as temporary:
         scratch = Path(temporary)
         movie = scratch / "source.mov"
-        completed = subprocess.run([str(MUX), str(spool), str(movie)], check=True,
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                   text=True, timeout=15)
-        if [int(value) for value in completed.stdout.split()] != [still, visible_start, wall]:
-            raise ValueError("Live Photo 封装时间戳不一致")
+        if gaps:
+            summary = repair_track(spool, scratch, movie, source, log)
+            if log is not None:
+                log(f"Live Photo 补帧 {summary}")
+        else:
+            completed = subprocess.run([str(MUX), str(spool), str(movie)], check=True,
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                       text=True, timeout=15)
+            if [int(value) for value in completed.stdout.split()] != [still, visible_start, wall]:
+                raise ValueError("Live Photo 封装时间戳不一致")
         pair = scratch / "pair"
         pair.mkdir()
         pair_live_photo(source, movie, still, pair / (label + ".JPG"), pair / (label + ".MOV"),
@@ -133,7 +191,7 @@ def watch_live_photos(log):
         if READY.exists():
             try:
                 if ENABLE.is_file():
-                    paired = publish_live_photo()
+                    paired = publish_live_photo(log=log)
                     log(f"live photo {paired.name}")
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, struct.error) as error:
                 log(f"live photo stopped: {error}")

@@ -11,13 +11,13 @@ import tempfile
 import time
 
 if __package__:
-    from .camera_control import Camera, picture_geometry, with_picture_geometry
+    from .camera_control import Camera, picture_geometry
     from .live_photo_service import STOCK_NAME
-    from .photo_bracket import ACTIVE_MEMORY, MEDIUM_MEMORY, ShotFiles, health, settle
+    from .photo_bracket import ShotFiles, rebuild_photo_preview
 else:
-    from camera_control import Camera, picture_geometry, with_picture_geometry
+    from camera_control import Camera, picture_geometry
     from live_photo_service import STOCK_NAME
-    from photo_bracket import ACTIVE_MEMORY, MEDIUM_MEMORY, ShotFiles, health, settle
+    from photo_bracket import ShotFiles, rebuild_photo_preview
 
 WORKER = Path("/data/magiclapse/heif_grid.py")
 PACKER = Path("/data/magiclapse/libmagiclapse_heif.so")
@@ -30,7 +30,8 @@ READY = NATIVE / "ready.nv12"
 STAMP = NATIVE / "shutter"
 REJECT = NATIVE / "reject"
 DISK_FRAME = Path("/mnt/media_rw/emulated/.ml-native-snapshot/frame.nv12")
-DISK_TICKET = struct.Struct("<8sQQQ")
+DISK_TICKET = struct.Struct("<8sQQQQ")
+DISK_MAGIC = b"MLDISK02"
 DIMENSIONS = {(3, 0): (3648, 2736), (3, 1): (4000, 2256),
               (4, 0): (7296, 5472), (4, 1): (8000, 4512)}
 DISK_DIMENSIONS = {width * height * 3 // 2: (width, height) for width, height in DIMENSIONS.values()}
@@ -38,6 +39,7 @@ DISK_CAPACITY = max(DISK_DIMENSIONS)
 PACK_BYTES = 8 * 1024 * 1024
 PACK_BLOCK = 256 * 1024
 ENCODE_MEMORY = 800_000
+DISK_CAPTURE_MEMORY = 875_000
 _flock = ctypes.CDLL(None, use_errno=True).flock
 _flock.argtypes = [ctypes.c_int, ctypes.c_int]
 _flock.restype = ctypes.c_int
@@ -62,23 +64,44 @@ def native_heif_busy():
     return STAMP.exists()
 
 
-def disk_frame_stat(ticket):
+def disk_mount_id(fd):
+    with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as handle:
+        for line in handle:
+            if line.startswith("mnt_id:"):
+                return int(line.split()[1])
+    raise ValueError("HEIC 无法确认照片存储挂载")
+
+
+def disk_frame_stat(ticket, *, directory=None, fd=None):
     if len(ticket) != DISK_TICKET.size:
         raise ValueError("HEIC 磁盘暂存票据无效")
-    magic, device, inode, size = DISK_TICKET.unpack(ticket)
-    info = DISK_FRAME.lstat()
-    if (magic != b"MLDISK01" or not stat.S_ISREG(info.st_mode) or
-            (info.st_dev, info.st_ino) != (device, inode)):
-        raise ValueError("HEIC 磁盘暂存已改变")
-    return info, size
+    magic, device, inode, size, mount = DISK_TICKET.unpack(ticket)
+    if magic != DISK_MAGIC or not mount:
+        raise ValueError("HEIC 磁盘暂存票据无效")
+    owned = fd is None
+    if owned:
+        name = DISK_FRAME if directory is None else DISK_FRAME.name
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=directory)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (device, inode) or
+                disk_mount_id(fd) != mount):
+            raise ValueError("HEIC 磁盘暂存已改变")
+        return info, size
+    finally:
+        if owned:
+            os.close(fd)
 
 
 def clear_native_heif_shot(keep_ticket=False):
-    if not STAMP.exists() and not SLOT.exists():
-        return True
-    try:
-        fd = os.open(SLOT, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except FileNotFoundError:
+    for path in (SLOT, REQUEST, READY):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            break
+        except FileNotFoundError:
+            continue
+    else:
+        REJECT.unlink(missing_ok=True)
         if not keep_ticket:
             STAMP.unlink(missing_ok=True)
         return True
@@ -87,9 +110,15 @@ def clear_native_heif_shot(keep_ticket=False):
             return False
         if os.fstat(fd).st_size == DISK_TICKET.size:
             try:
-                disk_frame_stat(os.read(fd, DISK_TICKET.size))
-                DISK_FRAME.unlink()
-            except (FileNotFoundError, ValueError):
+                media = os.open(DISK_FRAME.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    disk_frame_stat(os.read(fd, DISK_TICKET.size), directory=media)
+                    os.unlink(DISK_FRAME.name, dir_fd=media)
+                finally:
+                    os.close(media)
+            except (OSError, ValueError):
+                # A detached or read-only mount may still have the scratch
+                # file. Drop the /run ticket so the next mount can reclaim it.
                 pass
         for path in (REQUEST, READY, SLOT, REJECT):
             path.unlink(missing_ok=True)
@@ -144,7 +173,13 @@ def arm_native_heif(size, storage):
 
 
 def native_capture_mode():
-    width, height, packed, storage = (int(x) for x in ENABLED.read_text().split())
+    fd = os.open(ENABLED, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "r", encoding="ascii") as source:
+        info = os.fstat(source.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
+                stat.S_IMODE(info.st_mode) != 0o600 or not 0 < info.st_size <= 64):
+            raise ValueError("HEIC 照片设置无效")
+        width, height, packed, storage = (int(x) for x in source.read(65).split())
     if (width, height) not in DIMENSIONS.values() or packed not in (0, 1, 2) or storage not in (1, 2):
         raise ValueError("HEIC 照片大小无效")
     return width, height, packed, storage
@@ -169,24 +204,7 @@ def release_native_photo_memory(dimensions, storage):
         geometry = picture_geometry(original)
         if DIMENSIONS.get(geometry) != dimensions or camera.picture_storage_format() != storage:
             raise RuntimeError("照片格式已变更")
-        size, aspect = geometry
-        # Rebuild the preview without allocating an L graph to finish an M photo.
-        health(ACTIVE_MEMORY)
-        alternate = (with_picture_geometry(original, 3, 1 - aspect) if size == 3 else
-                     with_picture_geometry(original, 3, aspect))
-        try:
-            settle(camera, camera.picture_format, camera.set_picture_format, alternate)
-        finally:
-            if camera.photo_idle() and camera.picture_format() == alternate:
-                deadline = time.monotonic() + 3
-                while memory_available() < MEDIUM_MEMORY and time.monotonic() < deadline:
-                    time.sleep(0.1)
-                health(MEDIUM_MEMORY)
-                settle(camera, camera.picture_format, camera.set_picture_format, original)
-        if not camera.photo_idle() or camera.picture_format() != original:
-            raise RuntimeError("相机没有恢复原拍摄尺寸")
-        if camera.picture_storage_format() != storage:
-            raise RuntimeError("照片格式已变更")
+        rebuild_photo_preview(camera, original, storage)
     finally:
         camera.close()
 
@@ -206,14 +224,32 @@ def wait_for_native_encoder(dimensions, storage, log):
         time.sleep(0.15)
 
 
+def recover_disk_capture_memory(mode, log):
+    width, height, packed, storage = mode
+    if packed != 2 or STAMP.exists() or not ENABLED.exists() or native_capture_mode() != mode:
+        return
+    available = memory_available()
+    if available >= DISK_CAPTURE_MEMORY:
+        return
+    volume = DISK_FRAME.parent.parent
+    if volume.stat().st_dev == volume.parent.stat().st_dev:
+        return
+    # The encoder can succeed below the next shutter's memory requirement.
+    # Reclaim the idle still graph once after this photo so the disk slot rearms.
+    release_native_photo_memory((width, height), storage)
+    log(f"HEIC native: 恢复下次拍摄内存 {available} → {memory_available()} KiB")
+
+
 def reserve_native_frame(width, height, packed):
-    if SLOT.exists() or STAMP.exists():
+    if STAMP.exists():
+        return
+    if SLOT.exists() and (packed != 2 or not retire_stale_disk_slot()):
         return
     available = memory_available()
     length = PACK_BYTES if packed == 1 else width * height * 3 // 2
     if packed == 2:
         # The disk reservation does not allocate a second frame in RAM.
-        if available >= 875000:
+        if available >= DISK_CAPTURE_MEMORY:
             reserve_disk_frame(DISK_CAPACITY)
         return
     if available < max(900000, 875000 + (length + 1023) // 1024):
@@ -233,29 +269,85 @@ def reserve_native_frame(width, height, packed):
         SLOT.with_suffix(".tmp").unlink(missing_ok=True)
 
 
+def retire_stale_disk_slot():
+    try:
+        fd = os.open(SLOT, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as ticket:
+            info, capacity = disk_frame_stat(ticket.read(DISK_TICKET.size + 1))
+            if capacity == DISK_CAPACITY and info.st_size == ((capacity + 4095) & ~4095):
+                return False
+    except (FileNotFoundError, ValueError):
+        pass
+    # The producer also acquires STAMP before linking SLOT into a request.
+    # Recovery may proceed only if no shutter has already acquired it.
+    try:
+        guard = os.open(STAMP, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except FileExistsError:
+        return False
+    try:
+        return clear_native_heif_shot(keep_ticket=True)
+    finally:
+        STAMP.unlink(missing_ok=True)
+        os.close(guard)
+
+
 def reserve_disk_frame(length):
     folder = DISK_FRAME.parent
-    folder.mkdir(mode=0o700, exist_ok=True)
-    if folder.is_symlink() or not folder.is_dir():
-        raise ValueError("HEIC 磁盘暂存目录无效")
-    fd = os.open(DISK_FRAME, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    temporary = SLOT.with_suffix(".tmp")
-    published = False
+    volume = folder.parent
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    root = os.open(volume, directory_flags)
     try:
-        os.posix_fallocate(fd, 0, (length + 4095) & ~4095)
-        os.fsync(fd)
-        info = os.fstat(fd)
-        marker = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(marker, "wb") as stream:
-            stream.write(DISK_TICKET.pack(b"MLDISK01", info.st_dev, info.st_ino, length))
-        if ENABLED.exists() and not STAMP.exists():
-            os.link(temporary, SLOT)
-            published = True
+        if os.fstat(root).st_dev == volume.parent.stat().st_dev:
+            return  # The internal media is detached while USB owns it.
+        try:
+            os.mkdir(folder.name, mode=0o700, dir_fd=root)
+        except FileExistsError:
+            pass
+        media = os.open(folder.name, directory_flags, dir_fd=root)
     finally:
-        os.close(fd)
-        temporary.unlink(missing_ok=True)
-        if not published:
-            DISK_FRAME.unlink(missing_ok=True)
+        os.close(root)
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        name = DISK_FRAME.name
+        try:
+            fd = os.open(name, flags, 0o600, dir_fd=media)
+        except FileExistsError:
+            # USB mass storage can remove the /run ticket before the old mount
+            # returns. Without a ticket no capture can acquire this reservation.
+            if any(path.exists() for path in (SLOT, STAMP, REQUEST, READY)):
+                return
+            orphan = os.stat(name, dir_fd=media, follow_symlinks=False)
+            if (not stat.S_ISREG(orphan.st_mode) or orphan.st_uid != os.geteuid()
+                    or orphan.st_size > ((DISK_CAPACITY + 4095) & ~4095)):
+                raise ValueError("HEIC 磁盘暂存文件无效")
+            # Give any late write on the detached mount its old inode.
+            os.unlink(name, dir_fd=media)
+            fd = os.open(name, flags, 0o600, dir_fd=media)
+        published = False
+        try:
+            os.posix_fallocate(fd, 0, (length + 4095) & ~4095)
+            os.fsync(fd)
+            info = os.fstat(fd)
+            ticket = DISK_TICKET.pack(DISK_MAGIC, info.st_dev, info.st_ino, length, disk_mount_id(fd))
+            disk_frame_stat(ticket)
+            marker, temporary = tempfile.mkstemp(dir=SLOT.parent)
+            try:
+                with os.fdopen(marker, "wb") as stream:
+                    stream.write(ticket)
+                if ENABLED.exists() and not STAMP.exists():
+                    os.link(temporary, SLOT)
+                    published = True
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+        finally:
+            os.close(fd)
+            if not published:
+                try:
+                    os.unlink(name, dir_fd=media)
+                except FileNotFoundError:
+                    pass
+    finally:
+        os.close(media)
 
 
 def encode_native_still(frame, source, dimensions):
@@ -345,14 +437,13 @@ def stage_native_frame(source, dimensions, packed):
             if not stat.S_ISREG(info.st_mode) or info.st_size != reservations[packed]:
                 raise ValueError("HEIC 缓冲无效")
             if packed == 2:
-                info, size = disk_frame_stat(native.read(DISK_TICKET.size))
-                if (size != expected or info.st_size < ((size + 4095) & ~4095)
-                        or info.st_size > ((DISK_CAPACITY + 4095) & ~4095)):
-                    raise ValueError("HEIC 磁盘暂存大小无效")
+                ticket = native.read(DISK_TICKET.size)
                 disk = os.open(DISK_FRAME, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
                 try:
-                    if not os.path.samestat(info, os.fstat(disk)):
-                        raise ValueError("HEIC 磁盘暂存已改变")
+                    info, size = disk_frame_stat(ticket, fd=disk)
+                    if (size != expected or info.st_size < ((size + 4095) & ~4095)
+                            or info.st_size > ((DISK_CAPACITY + 4095) & ~4095)):
+                        raise ValueError("HEIC 磁盘暂存大小无效")
                     os.ftruncate(disk, size)
                     DISK_FRAME.rename(frame)
                 finally:
@@ -386,8 +477,10 @@ def disk_capture_dimensions():
 
 
 def watch_native_heif(log):
+    last_error = None
     while True:
         if not ENABLED.exists():
+            last_error = None
             time.sleep(0.15)
             continue
         files = None
@@ -420,9 +513,11 @@ def watch_native_heif(log):
                             # RAM can be reused by the encoder, or by the camera.
                             wait_for_native_encoder(captured_dimensions, storage, log)
                             destination = encode_native_still(frame, shots[0], captured_dimensions)
-                        clear_native_heif_shot()
+                        released = clear_native_heif_shot()
                         recent.clear()
                         log(f"HEIC native {destination.name} (暂存={packed})")
+                        if released:
+                            recover_disk_capture_memory(mode, log)
                     elif (REJECT.exists() and shots) or len(shots) > 1 or now - started > 20_000_000_000:
                         captured, requested = READY.exists(), REQUEST.exists()
                         reason = REJECT.read_text().strip() if REJECT.exists() else ""
@@ -431,9 +526,13 @@ def watch_native_heif(log):
                             log(f"HEIC native: 保留原厂照片 (提交={int(requested)}, 未压缩帧={int(captured)}, JPEG={len(shots)}, 原因={reason or '收尾超时'})")
                 elif ENABLED.exists():
                     reserve_native_frame(*mode[:3])
+                last_error = None
                 time.sleep(0.08)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-            log(f"HEIC native: {exc}")
+            error = str(exc)
+            if error != last_error:
+                log(f"HEIC native: {error}")
+                last_error = error
             clear_native_heif_shot()
             time.sleep(0.25)
         finally:

@@ -955,6 +955,8 @@ static void test_native_photo_format_cycle(int front) {
     assert(!front || peer>=0);
     atomic_store(&ml_status.native_heif_ready,1);
     atomic_store(&ml_status.param_config_ready,1);
+    atomic_store(&ml_status.photo_format_target,-1);
+    atomic_store(&ml_status.photo_format_request,-1);
     for(int selection=0;selection<5;selection++) {
         stock_format=stock[selection];
         stub_format_update(card.view);
@@ -965,6 +967,23 @@ static void test_native_photo_format_cycle(int front) {
         atomic_store(&ml_status.photo_format_request,-1);
         tap_format(card);
         assert(atomic_load(&ml_status.photo_format_request)==(selection+1)%5);
+        if(selection==1) {
+            /* The RAW carrier arrives before the successful selection and
+               before the shared lease can be installed on the rear display. */
+            assert(!strcmp(format_text(card),"RAW"));
+            stock_format=3;
+            raw_format_update(card.view);
+            assert(!strcmp(format_text(card),"RAW"));
+            atomic_store(&ml_status.photo_format_target,2);
+            atomic_store(&ml_status.photo_format_request,-1);
+            raw_format_update(card.view);
+            assert(!strcmp(format_text(card),"RAW"));
+            void *unrelated=pointer_at(fixture_pannel,PARAM_NATIVE_BTNS);
+            raw_format_update(unrelated);
+            assert(!strcmp(pointer_at(unrelated,DTBTN_VALUE+ADV_TEXT_FORMAT_STRING),"JPEG+RAW"));
+            atomic_store(&ml_status.photo_format_target,-1);
+        }
+        atomic_store(&ml_status.photo_format_request,-1);
         if(selection==2) {
             disarm_raw_format();
             assert(forget_raw_preference());
@@ -1157,6 +1176,21 @@ int main(int argc,char **argv) {
     else if(!strcmp(argv[1],"dlog-fast-confirm"))test_dlog_fast_confirm();
     else if(!strcmp(argv[1],"shared-raw"))test_shared_raw();
     else if(!strcmp(argv[1],"front-badge"))test_front_badge();
+    else if(!strcmp(argv[1],"live-start-status")) {
+        param_pannel=&param_pannel;
+        param_live_card.value=&label_color;
+        param_shown=param_display_state();
+        atomic_store(&ml_status.live_enabled,1);
+        refresh_param_toggle(NULL);
+        assert(!strcmp(label,"准备中"));
+        atomic_store(&ml_status.live_failed,1);
+        refresh_param_toggle(NULL);
+        assert(!strcmp(label,"失败"));
+        atomic_store(&ml_status.live_failed,0);
+        atomic_store(&ml_status.live_warm,1);
+        refresh_param_toggle(NULL);
+        assert(!strcmp(label,"开"));
+    }
     else if(!strcmp(argv[1],"running-tap")) {
         atomic_store(&ml_status.enable_cfg,1);
         atomic_store(&ml_status.shoot_running,1);

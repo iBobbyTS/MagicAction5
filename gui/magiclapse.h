@@ -58,8 +58,8 @@ typedef struct {
     _Atomic long shoot_next_us;
     _Atomic int bracket_hooked, bracket_enabled, bracket_running, bracket_frames, bracket_result;
     _Atomic int bracket_enable_request;
-    _Atomic int live_ready, live_enabled, live_warm, live_enable_request;
-    _Atomic int native_heif_ready, native_heif, native_heif_busy, photo_format_request;
+    _Atomic int live_ready, live_enabled, live_warm, live_failed, live_enable_request;
+    _Atomic int native_heif_ready, native_heif, native_heif_busy, photo_format_request, photo_format_target;
     _Atomic int fps_ready, integer_fps, fps_mode_request;
 } MlStatus;
 
@@ -68,6 +68,7 @@ extern char ml_ui_debug[65536];
 extern _Atomic int ml_ui_debug_ready;
 
 int ml_ui_prepare(int front_display);
+int ml_prepare_fps_labels(int front);
 void ml_request_enable(int enabled);
 void ml_request_video_color(int selection);
 void ml_wake_command_worker(void);

@@ -5,17 +5,21 @@ from pathlib import Path
 import select
 import stat
 import struct
+import tempfile
 import time
 
 if __package__:
     from .camera_control import picture_geometry, with_picture_geometry
+    from .integer_fps_profiles import MIDDLE_BURST
     from .preview_compactor import CLOSE, CREATE, DCF_DIR, ISDIR, MEDIA, MOVED_TO, OPT_IN, RAW_GATE, Watch, open_raw_gate
 else:
     from camera_control import picture_geometry, with_picture_geometry
+    from integer_fps_profiles import MIDDLE_BURST
     from preview_compactor import CLOSE, CREATE, DCF_DIR, ISDIR, MEDIA, MOVED_TO, OPT_IN, RAW_GATE, Watch, open_raw_gate
 
 EXPOSURE_STEP = 3
 START_MEMORY = 780_000
+BURST_MEMORY = 875_000
 MEDIUM_MEMORY = 735_000
 ACTIVE_MEMORY = 625_000
 THERMAL = Path("/sys/class/thermal/thermal_zone60/temp")
@@ -27,6 +31,11 @@ BURST_ENABLED = BURST_DIR / "computational-burst-profile"
 BURST_READY = BURST_DIR / "computational-burst.pid"
 BURST_SHOT = BURST_DIR / "computational-burst-shot"
 BURST_RECEIPT = BURST_DIR / "computational-burst.receipt"
+BURST_PREVIEW = Path("/run/magiclapse-photo/computational-preview")
+PHOTO_PREVIEW_PID = BURST_PREVIEW.with_name("live.pid")
+PREVIEW_REQUEST = struct.Struct("<Q")
+PREVIEW_REPLY = struct.Struct("<QQQ")  # nonce, camera PID, most recent frame on CLOCK_MONOTONIC
+PREVIEW_MAX_AGE = 150_000_000
 
 
 def health(floor):
@@ -81,7 +90,7 @@ def photo_settings(camera, mode):
     raise RuntimeError("包围曝光需要相机的自动或手动曝光模式")
 
 
-def settle(camera, getter, setter, value):
+def settle(camera, getter, setter, value, *, confirmations=2):
     if not camera.photo_idle():
         raise RuntimeError("照片模式已退出或相机正在拍摄")
     if getter() == value:
@@ -94,12 +103,66 @@ def settle(camera, getter, setter, value):
     while time.monotonic() < deadline:
         if camera.photo_idle() and getter() == value:
             consecutive += 1
-            if consecutive == 2:
+            if consecutive == confirmations:
                 return True
         else:
             consecutive = 0
         time.sleep(0.08)
     raise RuntimeError("相机未确认照片设置")
+
+
+def rebuild_photo_preview(camera, original, storage):
+    if (not camera.photo_idle() or camera.picture_format() != original or
+            camera.picture_storage_format() != storage):
+        raise RuntimeError("照片格式已变更")
+    size, aspect = picture_geometry(original)
+    alternate = with_picture_geometry(original, 3, 1 - aspect if size == 3 else aspect)
+    health(ACTIVE_MEMORY)
+    pid = int(PHOTO_PREVIEW_PID.read_text())
+    wait_for_photo_preview(pid)
+    try:
+        settle(camera, camera.picture_format, camera.set_picture_format, alternate)
+    finally:
+        if (camera.photo_idle() and camera.picture_format() == alternate and
+                camera.picture_storage_format() == storage):
+            wait_for_photo_memory(MEDIUM_MEMORY, 3)
+            # A format readback can succeed before the replacement graph has
+            # retired any frames. Let that graph produce a fresh preview before
+            # requesting another transition, and keep the request tied to its PID.
+            wait_for_photo_preview(pid)
+            settle(camera, camera.picture_format, camera.set_picture_format, original)
+            wait_for_photo_preview(pid)
+    if not camera.photo_idle() or camera.picture_format() != original:
+        raise RuntimeError("相机没有恢复原拍摄尺寸")
+    if camera.picture_storage_format() != storage:
+        raise RuntimeError("照片格式已变更")
+
+
+def select_large_after_middle(camera, large):
+    """Permit one viewfinder restart during the handoff after all M files close."""
+    recovery = None
+    try:
+        pid = int(PHOTO_PREVIEW_PID.read_text())
+        if pid > 1 and os.readlink(f"/proc/{pid}/exe") == "/usr/bin/dji_camera3":
+            path = PHOTO_PREVIEW_PID.with_name(f"drain-recover.{pid}")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            recovery = path
+            try:
+                ticket = struct.pack("<Q", time.monotonic_ns() + 6_000_000_000)
+                if os.write(fd, ticket) != len(ticket):
+                    raise OSError("Short preview recovery ticket")
+            finally:
+                os.close(fd)
+    except (OSError, ValueError):
+        if recovery is not None:
+            recovery.unlink(missing_ok=True)
+            recovery = None
+
+    try:
+        settle(camera, camera.picture_format, camera.set_picture_format, large)
+    finally:
+        if recovery is not None:
+            recovery.unlink(missing_ok=True)
 
 
 def select_computational_raw(camera):
@@ -235,14 +298,59 @@ def native_middle_burst_ready():
         return False
 
 
+def wait_for_photo_preview(pid, timeout=1.2):
+    if pid <= 1:
+        raise RuntimeError("相机取景进程尚未就绪")
+    started = time.monotonic_ns()
+    fd, temporary = tempfile.mkstemp(dir=BURST_PREVIEW.parent, prefix=".computational-preview.")
+    staged = Path(temporary)
+    try:
+        request = PREVIEW_REQUEST.pack(started)
+        if os.write(fd, request) != len(request):
+            raise OSError("无法写入取景帧确认请求")
+        os.replace(staged, BURST_PREVIEW)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            data = os.pread(fd, PREVIEW_REPLY.size, 0)
+            if len(data) == PREVIEW_REPLY.size:
+                nonce, producer, sample = PREVIEW_REPLY.unpack(data)
+                if nonce == started and producer == pid and sample >= started:
+                    if 0 <= time.monotonic_ns() - sample <= PREVIEW_MAX_AGE:
+                        return
+            time.sleep(0.025)
+        raise RuntimeError("照片取景尚未连续出帧")
+    finally:
+        staged.unlink(missing_ok=True)
+        try:
+            request_file = os.fstat(fd)
+            visible_file = BURST_PREVIEW.lstat()
+            if os.path.samestat(request_file, visible_file):
+                BURST_PREVIEW.unlink(missing_ok=True)
+        except FileNotFoundError:
+            pass
+        finally:
+            os.close(fd)
+
+
+def wait_for_burst_preview(timeout=1.2):
+    try:
+        wait_for_photo_preview(int(BURST_READY.read_text()), timeout)
+    except RuntimeError as error:
+        raise RuntimeError(f"{error}，暂未触发连拍") from error
+
+
 def capture_middle_burst(camera, files, progress, original_burst):
     """Let the stock timed burst own all three frames and the storage index."""
-    health(875000)
-    settle(camera, camera.burst_parameters, camera.set_burst_parameters, (1000, 3))
+    health(BURST_MEMORY)
+    # Burst parameters are a synchronous Binder control. The mode and graph
+    # controls still use two reads across a preview interval.
+    settle(camera, camera.burst_parameters, camera.set_burst_parameters, MIDDLE_BURST, confirmations=1)
     BURST_RECEIPT.unlink(missing_ok=True)
     active = False
     armed = False
     try:
+        wait_for_burst_preview()
+        health(BURST_MEMORY)
         fd = os.open(BURST_SHOT, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         os.close(fd)
         armed = True
@@ -282,7 +390,7 @@ def capture_middle_burst(camera, files, progress, original_burst):
             while not camera.photo_idle() and time.monotonic() < deadline and camera.profile() == 5:
                 time.sleep(0.1)
         if camera.photo_idle():
-            settle(camera, camera.burst_parameters, camera.set_burst_parameters, original_burst)
+            settle(camera, camera.burst_parameters, camera.set_burst_parameters, original_burst, confirmations=1)
 
 
 def run_bracket(camera, progress):
@@ -325,10 +433,14 @@ def run_bracket(camera, progress):
         settle(camera, camera.picture_format, camera.set_picture_format, middle)
         if native is not None:
             try:
-                wait_for_photo_memory(875000, 8)
+                health(BURST_MEMORY)
             except RuntimeError:
-                # The sequential photo path needs less headroom than the factory burst.
-                native = None
+                rebuild_photo_preview(camera, middle, storage)
+                try:
+                    wait_for_photo_memory(BURST_MEMORY, 2)
+                except RuntimeError:
+                    # The sequential photo path needs less headroom than the factory burst.
+                    native = None
         if native is not None:
             capture_middle_burst(camera, files, progress, native)
         else:
@@ -339,7 +451,7 @@ def run_bracket(camera, progress):
         # Finish the M burst and drain its writes before rebuilding the graph for L.
         health(ACTIVE_MEMORY)
         large = with_picture_geometry(original, 4, aspect)
-        settle(camera, camera.picture_format, camera.set_picture_format, large)
+        select_large_after_middle(camera, large)
         wait_for_photo_memory(START_MEMORY, 6)
         shoot(4, baseline)
     finally:

@@ -1,6 +1,7 @@
 /* AC204: copy one owned NV12 frame after the stock JPEG input fence is ready. */
 #define _GNU_SOURCE
 #include "heif_native_capture.h"
+#include "heif_disk_ticket.h"
 #include "heif_disk_spool.h"
 
 #include <dlfcn.h>
@@ -192,7 +193,7 @@ static const char *copy_image(int out, uintptr_t buffer, const uint32_t fields[1
 {
     size_t width = fields[0], height = fields[1], stride = fields[8], rows = fields[9];
     int packed = output_size == PACK_BYTES;
-    int disk = output_size == 32;
+    int disk = output_size == sizeof(struct ml_heif_disk_ticket);
     void *context = packed ? atomic_load(&pack_context) : NULL;
     if (!((width == 3648 && height == 2736) || (width == 4000 && height == 2256) ||
           (width == 7296 && (height == 4104 || height == 5472)) ||
@@ -229,16 +230,15 @@ static const char *copy_image(int out, uintptr_t buffer, const uint32_t fields[1
     unsigned char *output = MAP_FAILED;
     uint64_t payload = width * height * 3 / 2;
     if (disk) {
-        uint64_t ticket[4];
-        if (pread(out, ticket, sizeof(ticket), 0) != sizeof(ticket) ||
-            memcmp(ticket, "MLDISK01", 8) || ticket[3] < payload ||
-            ticket[3] > UINT64_C(7296) * 5472 * 3 / 2)
+        struct ml_heif_disk_ticket ticket;
+        if (pread(out, &ticket, sizeof(ticket), 0) != sizeof(ticket) ||
+            memcmp(ticket.magic, ML_HEIF_DISK_MAGIC, sizeof(ticket.magic)) ||
+            ticket.capacity < payload || ticket.capacity > ML_HEIF_DISK_CAPACITY)
             return "disk ticket";
         output_fd = open(ML_HEIF_NATIVE_DISK_FRAME, O_WRONLY | O_DIRECT | O_NOFOLLOW | O_CLOEXEC);
         if (output_fd < 0)
             return "disk open";
-        if (fstat(output_fd, &st) || !S_ISREG(st.st_mode) || (uint64_t)st.st_dev != ticket[1] ||
-            (uint64_t)st.st_ino != ticket[2] || st.st_size != (off_t)((ticket[3] + 4095) & ~UINT64_C(4095))) {
+        if (!ml_heif_disk_reservation(output_fd, &ticket)) {
             close(output_fd);
             return "disk reservation";
         }
@@ -286,7 +286,8 @@ static const char *copy_image(int out, uintptr_t buffer, const uint32_t fields[1
     if (disk) {
         close(output_fd);
         /* Publish the actual payload in the ticket before linking it to READY. */
-        if (!reason && pwrite(out, &payload, sizeof(payload), 24) != (ssize_t)sizeof(payload))
+        if (!reason && pwrite(out, &payload, sizeof(payload), offsetof(struct ml_heif_disk_ticket, capacity)) !=
+                       (ssize_t)sizeof(payload))
             reason = "disk receipt";
     } else
         munmap(output, output_size);

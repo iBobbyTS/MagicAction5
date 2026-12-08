@@ -568,9 +568,11 @@ void refresh_param_toggle(int32_t *changed) {
     }
     if(param_live_card.value) {
         int value=!atomic_load(&ml_status.live_enabled)?0:
+            atomic_load(&ml_status.live_failed)?3:
             atomic_load(&ml_status.live_warm)?2:1;
         if(value!=param_live_shown) {
-            param_ew.text_string(param_live_card.value,string(value==2?"开":value==1?"准备中":"关"));
+            static const char *labels[]={"关","准备中","开","失败"};
+            param_ew.text_string(param_live_card.value,string(labels[value]));
             param_live_shown=value;
             if(changed)*changed=1;
         }

@@ -318,11 +318,11 @@ static void *report_worker(void *unused) {
                 atomic_compare_exchange_strong(&ml_status.live_enable_request,&live,-1);
         }
         int photo_format=atomic_load(&ml_status.photo_format_request);
+        int photo_format_sent=0;
         if(photo_format>=0 && atomic_load(&ml_status.param_config_ready)) {
             char command[24];
             snprintf(command,sizeof(command),"photo-format %d",photo_format);
-            if(send_daemon(command,1))
-                atomic_compare_exchange_strong(&ml_status.photo_format_request,&photo_format,-1);
+            photo_format_sent=send_daemon(command,1);
         }
         int fps=atomic_load(&ml_status.fps_mode_request);
         if(fps>=0 && atomic_load(&ml_status.param_config_ready)) {
@@ -381,20 +381,24 @@ static void *report_worker(void *unused) {
                 atomic_store(&ml_status.bracket_running,b_running);
                 atomic_store(&ml_status.bracket_frames,b_frames);
                 atomic_store(&ml_status.bracket_result,b_result);
-                int live_ready=0,live_enabled=0,live_warm=0;
+                int live_ready=0,live_enabled=0,live_warm=0,live_failed=0;
                 parse_status(dbuf,"live_ready",&live_ready);
                 parse_status(dbuf,"live_photo",&live_enabled);
                 parse_status(dbuf,"live_warm",&live_warm);
+                parse_status(dbuf,"live_failed",&live_failed);
                 atomic_store(&ml_status.live_ready,live_ready);
                 atomic_store(&ml_status.live_enabled,live_enabled);
                 atomic_store(&ml_status.live_warm,live_warm);
-                int native_heif_ready=0,native_heif=0,native_heif_busy=0;
+                atomic_store(&ml_status.live_failed,live_failed);
+                int native_heif_ready=0,native_heif=0,native_heif_busy=0,photo_format_target=-1;
                 parse_status(dbuf,"native_heif_ready",&native_heif_ready);
                 parse_status(dbuf,"native_heif",&native_heif);
                 parse_status(dbuf,"native_heif_busy",&native_heif_busy);
+                parse_status(dbuf,"photo_format_target",&photo_format_target);
                 atomic_store(&ml_status.native_heif_ready,native_heif_ready);
                 atomic_store(&ml_status.native_heif,native_heif);
                 atomic_store(&ml_status.native_heif_busy,native_heif_busy);
+                atomic_store(&ml_status.photo_format_target,photo_format_target);
                 int fps_ready=0,integer_fps=0;
                 parse_status(dbuf,"fps_ready",&fps_ready);
                 parse_status(dbuf,"integer_fps",&integer_fps);
@@ -418,14 +422,18 @@ static void *report_worker(void *unused) {
                 atomic_store(&ml_status.live_ready,0);
                 atomic_store(&ml_status.live_enabled,0);
                 atomic_store(&ml_status.live_warm,0);
+                atomic_store(&ml_status.live_failed,0);
                 atomic_store(&ml_status.native_heif_ready,0);
                 atomic_store(&ml_status.native_heif,0);
                 atomic_store(&ml_status.native_heif_busy,0);
+                atomic_store(&ml_status.photo_format_target,-1);
                 atomic_store(&ml_status.fps_ready,0);
                 if(front_display)atomic_store(&ml_status.param_config_ready,0);
             }
             if(!req)atomic_store(&ml_status.shoot_busy,0);
         }
+        if(photo_format_sent)
+            atomic_compare_exchange_strong(&ml_status.photo_format_request,&photo_format,-1);
         struct pollfd wake={command_wake_fd,POLLIN,0};
         if(poll(&wake,1,500)>0 && (wake.revents&POLLIN)) {
             uint64_t count;
@@ -486,8 +494,11 @@ static void attach_extension(void) {
     atomic_store(&ml_status.bracket_enable_request,-1);
     atomic_store(&ml_status.live_enable_request,-1);
     atomic_store(&ml_status.photo_format_request,-1);
+    atomic_store(&ml_status.photo_format_target,-1);
     atomic_store(&ml_status.fps_mode_request,-1);
     if(ml_ui_prepare(front_display)) {atomic_store(&ml_status.error,2);menu_mode=0;return;}
+    if(!ml_prepare_fps_labels(front_display))
+        fprintf(stderr,"magiclapse-gui: video rate label map unavailable\n");
     ml_prepare_log_preview(front_display);
     command_wake_fd=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
     pthread_t worker;

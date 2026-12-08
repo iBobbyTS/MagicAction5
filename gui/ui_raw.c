@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -26,7 +27,7 @@ static struct {
 enum {
     PHOTO_FORMAT_OPTION=0xf68,
     FORMAT_TOUCH=0x1038, FORMAT_BLOCKED=0x1110, FORMAT_DISABLED=0x1153,
-    FORMAT_BEHAVIOR=0x1218, PHOTO_FORMAT_CMD=703,
+    FORMAT_BEHAVIOR=0x1218, FORMAT_UPDATE_VMT=0xf0, PHOTO_FORMAT_CMD=703,
     FORMAT_JPEG=2, FORMAT_JPEG_RAW=3
 };
 static const char *raw_gate_dir="/run/magiclapse-gui/raw-format";
@@ -34,6 +35,43 @@ static const char *raw_preference_path="/data/magiclapse/raw.selected";
 static int raw_gate_fd=-1,raw_rear_lease=-1,format_shows_raw,raw_rear_was_native;
 static void *format_button,*format_panel;
 static void *overlay_text;
+static const int photo_format_overlays[]={4,2,1,5,3};
+
+static int pending_photo_format(void) {
+    int shared=atomic_load(&ml_status.photo_format_target);
+    return shared>=0?shared:atomic_load(&ml_status.photo_format_request);
+}
+
+static void paint_raw_format(int selected,int32_t *changed);
+
+static void raw_format_update(void *button) {
+    parameter_ew.update(button);
+    if(button!=format_button)return;
+    /* The stock observer invalidates the card on a carrier change. Repaint
+       before returning to the renderer even if our next scan is not due. */
+    int overlay=format_shows_raw;
+    int pending=pending_photo_format();
+    if(atomic_load(&ml_status.native_heif_ready) && pending>=0 && pending<5)
+        overlay=photo_format_overlays[pending];
+    if(overlay)paint_raw_format(overlay,NULL);
+}
+
+static void prepare_raw_format_update(void) {
+    /* The front and rear executable fingerprints have already been verified.
+       The two Embedded Wizard class tables use the same UpdateViewState slot. */
+    long page_size=sysconf(_SC_PAGESIZE);
+    if(!ew.dtbtn_class || page_size<=0)return;
+    void (**slot)(void *)=(void (**)(void *))((char *)ew.dtbtn_class+FORMAT_UPDATE_VMT);
+    if(*slot!=parameter_ew.update)return;
+    uintptr_t address=(uintptr_t)slot;
+    void *page=(void *)(address-address%(uintptr_t)page_size);
+    if(mprotect(page,(size_t)page_size,PROT_READ|PROT_WRITE))return;
+    *slot=raw_format_update;
+    if(mprotect(page,(size_t)page_size,PROT_READ)) {
+        *slot=parameter_ew.update;
+        (void)mprotect(page,(size_t)page_size,PROT_READ);
+    }
+}
 
 void prepare_raw_format(void) {
 #define FORMAT_SYMBOL(field,name) do {void *p=dlsym(RTLD_DEFAULT,name); if(!p)return; memcpy(&format_ew.field,&p,sizeof(p));} while(0)
@@ -46,6 +84,7 @@ void prepare_raw_format(void) {
     FORMAT_SYMBOL(pressed,"ImageSettingDynamicTextBtn_OnSetPressed");
 #undef FORMAT_SYMBOL
     format_ew.ready=parameter_ew.ready;
+    if(format_ew.ready)prepare_raw_format_update();
 }
 static void *photo_format_option(void) {
     if(!format_ew.ready)return NULL;
@@ -164,8 +203,8 @@ static void paint_raw_format(int selected,int32_t *changed) {
         void *view=(char *)format_button+DTBTN_VALUE;
         void *before=pointer_at(view,ADV_TEXT_FORMAT_STRING);
         if(selected==format_shows_raw && overlay_text && before==overlay_text)return;
-        void *text=selected==1?format_ew.variant_string(format_ew.raw_label)
-                              :string(selected==2?"HEIC":"HEIC+RAW");
+        static const char *labels[]={NULL,NULL,"HEIC","HEIC+RAW","JPEG","JPEG+RAW"};
+        void *text=selected==1?format_ew.variant_string(format_ew.raw_label):string(labels[selected]);
         if(!text)return;
         parameter_ew.label(view,text);
         format_shows_raw=selected;
@@ -215,8 +254,11 @@ static void raw_format_release(void *self,void *sender) {
             else if(heif==2 && format==FORMAT_JPEG_RAW) current=4;
             else if(format==FORMAT_JPEG && state==0) current=0;
             else current=(state==1 || raw_preference_saved())?2:3;
-            if(!atomic_load(&ml_status.native_heif_busy))
-                ml_request_photo_format((current+1)%5);
+            if(!atomic_load(&ml_status.native_heif_busy) && pending_photo_format()<0) {
+                int next=(current+1)%5;
+                ml_request_photo_format(next);
+                paint_raw_format(photo_format_overlays[next],NULL);
+            }
             close(guard);
             close(dir);
             format_ew.pressed(self,0);
@@ -324,6 +366,8 @@ void inspect_raw_format(void *p,int visible,int32_t *changed) {
     if(atomic_load(&ml_status.native_heif_ready) && supported) {
         if(heif==1 && format_ew.get_int(option)==FORMAT_JPEG)overlay=2;
         if(heif==2 && raw_native)overlay=3;
+        int pending=pending_photo_format();
+        if(pending>=0 && pending<5)overlay=photo_format_overlays[pending];
     }
     paint_raw_format(overlay,changed);
 }
