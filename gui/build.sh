@@ -31,6 +31,6 @@ echo "built: $(cd ../daemon && pwd)/libmagiclapse_heif.so"
 "$ZIG" cc -target aarch64-linux-gnu.2.35 -O2 -fPIC -fvisibility=hidden -shared \
     -o ../daemon/libmagiclapse_integer_sensor.so ../daemon/integer_fps_sensor.c ../daemon/heif_native_capture.c \
     ../daemon/heif_direct_qmmf.c ../daemon/heif_direct_dma.c \
-    ../daemon/heif_disk_spool.c ../daemon/heif_burst.c ../daemon/photo_preview_drain.c -ldl -pthread
+    ../daemon/heif_disk_spool.c ../daemon/heif_burst.c ../daemon/heif_raw_blocks.c ../daemon/photo_preview_drain.c -ldl -pthread
 "$ZIG" cc -target aarch64-linux-gnu.2.35 -O2 -fPIC -fvisibility=hidden -fno-omit-frame-pointer -shared \
     -o ../daemon/libmagiclapse_integer_video.so ../daemon/integer_fps_video.c ../daemon/integer_fps_save.c -ldl

@@ -443,6 +443,12 @@ def spill_burst_frames(source, scratch, _packer, width, height, count, *, raw=Fa
 
 
 def spill_compact_nv21(source, scratch, _packer, width, height, count, *, raw=False):
+    if raw and width > 4000:
+        size = width * height * 3 // 2
+        blocks = (size + NV21_BLOCK - 1) // NV21_BLOCK
+        maximum = blocks * (NV21_PACKED_LIMIT + TILE_SIZE.size)
+        spill_large_frames(source, scratch, maximum, count, nv21=True)
+        return
     library = C.CDLL(ROOT + "libzstd.so.1")
     compress = fn("ZSTD_compress", [P, Z, P, Z, I], Z, library)
     failed = fn("ZSTD_isError", [Z], U, library)
@@ -475,13 +481,32 @@ def spill_compact_nv21(source, scratch, _packer, width, height, count, *, raw=Fa
     drain_burst_frames(source, count, consume)
 
 
-def spill_bayer_blocks(source, scratch, _packer, width, height, count, *, raw=False):
-    pattern = re.compile(r"raw-([0-9]{1,20})\.rawz")
-    deadline = time.monotonic() + 18
-    finished = set()
+def copy_and_release_burst(path, destination, maximum):
     punch = fn("fallocate", [I, I, C.c_int64, C.c_int64], I, libc)
     page = os.sysconf("SC_PAGE_SIZE")
     chunk = 1024 * 1024
+    fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as stream, destination.open("xb") as target:
+        size = os.fstat(fd).st_size
+        if not 0 < size <= maximum:
+            raise ValueError("invalid compact burst size")
+        for offset in range(0, size, chunk):
+            length = min(chunk, size - offset)
+            data = stream.read(length)
+            if len(data) != length or target.write(data) != length:
+                raise OSError("incomplete compact burst")
+            released = length // page * page
+            if released and punch(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset, released):
+                raise OSError("could not release spilled burst pages")
+
+
+def spill_bayer_blocks(source, scratch, _packer, width, height, count, *, raw=False):
+    if raw and width > 4000:
+        spill_large_frames(source, scratch, width * height * 2 + 1024**2, count)
+        return
+    pattern = re.compile(r"raw-([0-9]{1,20})\.rawz")
+    deadline = time.monotonic() + 18
+    finished = set()
     while len(finished) < count:
         if (source / "abort").exists() or time.monotonic() >= deadline:
             raise RuntimeError("Bayer spill interrupted")
@@ -490,23 +515,71 @@ def spill_bayer_blocks(source, scratch, _packer, width, height, count, *, raw=Fa
             stamp = pattern.fullmatch(path.name)[1]
             if not int(stamp) or stamp in finished:
                 raise ValueError("duplicate Bayer spill frame")
-            fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-            with os.fdopen(fd, "rb") as stream, (scratch / f"{stamp}.rawz").open("xb") as target:
-                size = os.fstat(fd).st_size
-                if not 0 < size <= width * height * 2 + 1024**2:
-                    raise ValueError("invalid Bayer spill size")
-                for offset in range(0, size, chunk):
-                    length = min(chunk, size - offset)
-                    data = stream.read(length)
-                    if len(data) != length or target.write(data) != length:
-                        raise OSError("incomplete Bayer spill")
-                    released = length // page * page
-                    if released and punch(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset, released):
-                        raise OSError("could not release spilled Bayer pages")
+            copy_and_release_burst(path, scratch / f"{stamp}.rawz", width * height * 2 + 1024**2)
             path.unlink()
             finished.add(stamp)
         if not pending:
             time.sleep(.012)
+
+
+def spill_large_frames(source, scratch, maximum, count, *, nv21=False):
+    if nv21:
+        pattern = re.compile(r"([0-9]{2}-[0-9]{1,20})\.(?:tmp|nv21)")
+        suffix = ".nv21"
+    else:
+        pattern = re.compile(r"raw-([0-9]{1,20})\.(?:tmp|rawz)")
+        suffix = ".rawz"
+    deadline = time.monotonic() + 18
+    punch = fn("fallocate", [I, I, C.c_int64, C.c_int64], I, libc)
+    page = os.sysconf("SC_PAGE_SIZE")
+    chunk = 1024 * 1024
+    finished = set()
+
+    def check():
+        if (source / "abort").exists() or time.monotonic() >= deadline:
+            raise RuntimeError("large burst spill interrupted")
+
+    while len(finished) < count:
+        check()
+        candidates = sorted(path for path in source.iterdir() if pattern.fullmatch(path.name))
+        if not candidates:
+            time.sleep(.006)
+            continue
+        path = candidates[0]
+        name = pattern.fullmatch(path.name)[1]
+        if not int(name.rsplit("-", 1)[-1]) or name in finished:
+            raise ValueError("duplicate compact spill frame")
+        ready = path.with_suffix(suffix)
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        except FileNotFoundError:
+            continue  # The producer just renamed the same inode.
+        with os.fdopen(fd, "rb") as input_file, (scratch / (name + suffix)).open("xb") as output:
+            offset = 0
+            while True:
+                check()
+                try:
+                    complete = os.path.samestat(os.fstat(fd), ready.stat(follow_symlinks=False))
+                except FileNotFoundError:
+                    complete = False
+                size = os.fstat(fd).st_size
+                if size > maximum or (complete and not size):
+                    raise ValueError("invalid compact spill size")
+                length = min(size - offset, chunk)
+                if length == 0 and complete:
+                    break
+                if length < chunk and not complete:
+                    time.sleep(.006)
+                    continue
+                data = input_file.read(length)
+                if len(data) != length or output.write(data) != length:
+                    raise OSError("incomplete compact spill")
+                released = length // page * page
+                if released and punch(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset, released):
+                    raise OSError("could not release spilled compact pages")
+                offset += length
+        ready.unlink()
+        finished.add(name)
 
 
 def pack_burst_tiles(scratch, destination, packer, width, height, count, *, raw=False):

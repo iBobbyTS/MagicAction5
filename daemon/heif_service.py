@@ -24,14 +24,14 @@ if __package__:
     from .live_photo_service import (HEIC_ENCODING, HEIC_READY, LOADED, STOCK_NAME, VISIBLE_NS,
                                      pause_for_heic, spool_header, stage_live_photo)
     from .live_photo_pair import write_paired_movie
-    from .photo_bracket import ShotFiles, media_folders
+    from .photo_bracket import ShotFiles, health, media_folders
 else:
     import heif_dng
     from camera_control import Camera, picture_geometry
     from live_photo_service import (HEIC_ENCODING, HEIC_READY, LOADED, STOCK_NAME, VISIBLE_NS,
                                     pause_for_heic, spool_header, stage_live_photo)
     from live_photo_pair import write_paired_movie
-    from photo_bracket import ShotFiles, media_folders
+    from photo_bracket import ShotFiles, health, media_folders
 
 WORKER = Path("/data/magiclapse/heif_grid.py")
 PACKER = Path("/data/magiclapse/libmagiclapse_heif.so")
@@ -60,7 +60,8 @@ BURST = NATIVE / "burst"
 BURST_HEADROOM = NATIVE / "burst.headroom"
 BURST_PLAN = struct.Struct("<QIIIIII")
 BURST_DRAINED = NATIVE / "burst-drained"
-BURST_MEMORY_REQUEST = struct.Struct("<III")
+BURST_COUNT = struct.Struct("<QII")
+BURST_MEMORY_REQUEST = struct.Struct("<IIII")
 BURST_TILE_NAME = re.compile(r"([0-9]{2})-([0-9]{1,20})\.tiles")
 RAW_FRAME = struct.Struct("<QIIQQQ")
 RAW_GAIN = struct.Struct("<Q663f")
@@ -416,7 +417,7 @@ def direct_app_geometry():
     return None
 
 
-def refresh_native_heif_preview(camera):
+def refresh_native_heif_preview(camera, *, recycle=False):
     picture = camera.picture_format()
     dimensions = DIMENSIONS.get(picture_geometry(picture))
     try:
@@ -424,7 +425,7 @@ def refresh_native_heif_preview(camera):
         wanted = dimensions if packed == 2 and (storage == 1 or DIRECT_RAW_PROFILE.is_file()) else None
     except FileNotFoundError:
         wanted = None
-    if direct_app_geometry() == wanted:
+    if direct_app_geometry() == wanted and not recycle:
         return
 
     fd = os.open(REBUILD_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
@@ -434,7 +435,8 @@ def refresh_native_heif_preview(camera):
             if ctypes.get_errno() not in (errno.EAGAIN, errno.EWOULDBLOCK) or time.monotonic() >= deadline:
                 raise RuntimeError("相机仍在释放照片缓冲")
             time.sleep(0.06)
-        if not dimensions or not camera.photo_idle() or STAMP.exists():
+        if (not dimensions or not camera.photo_idle() or STAMP.exists() or
+                camera.picture_format() != picture):
             raise RuntimeError("照片取景尚未空闲")
         storage = camera.picture_storage_format()
         if storage not in (1, 2):
@@ -1215,7 +1217,12 @@ def save_direct_burst(mode, started, log):
 def spill_burst_raw_pair(args, spec, work, wall):
     commands = {"--spill-bayer-blocks": burst_raw_directory(wall),
                 "--spill-compact-nv21": burst_nv21_directory(wall)}
-    with (work / "capture-spill.log").open("wb") as trace:
+    with (work / "capture-spill.log").open("w+b") as trace:
+        def failure(message):
+            size = os.fstat(trace.fileno()).st_size
+            output = os.pread(trace.fileno(), 2048, max(size - 2048, 0)).decode(errors="replace").splitlines()
+            return RuntimeError(f"{message}: {output[-1]}" if output else message)
+
         workers = []
         try:
             for action, destination in commands.items():
@@ -1225,10 +1232,10 @@ def spill_burst_raw_pair(args, spec, work, wall):
             while not all((BURST / name).exists() for name in ("submitted", "capture.done", "raw.done")):
                 if ((BURST / "abort").exists() or time.monotonic() >= deadline or
                         any(worker.poll() not in (None, 0) for worker in workers)):
-                    raise RuntimeError("HEIC+RAW 连拍未收齐曝光数据")
+                    raise failure("HEIC+RAW 连拍未收齐曝光数据")
                 time.sleep(.025)
             if (BURST / "abort").exists() or any(worker.wait(timeout=7) for worker in workers):
-                raise RuntimeError("HEIC+RAW 连拍暂存失败")
+                raise failure("HEIC+RAW 连拍暂存失败")
         finally:
             for worker in workers:
                 if worker.poll() is None:
@@ -1315,10 +1322,9 @@ def publish_direct_burst(args, spec, scratch, frames, log, *, raw, dimensions):
 
 def finish_direct_burst():
     submitted = BURST / "submitted"
-    capture_done = BURST / "capture.done"
+    capture_drained = BURST / "capture.drained"
     raw_done = BURST / "raw.done"
     abort = BURST / "abort"
-    drained = submitted.exists() and capture_done.exists() and not abort.exists() and not REJECT.exists()
     try:
         fd = os.open(abort, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
     except FileExistsError:
@@ -1330,17 +1336,34 @@ def finish_direct_burst():
     raw = None
     wall = None
     try:
-        wall, _, _, _, _, storage, _ = BURST_PLAN.unpack(direct_receipt(BURST / "plan", BURST_PLAN.size))
+        wall, _, _, count, _, storage, _ = BURST_PLAN.unpack(direct_receipt(BURST / "plan", BURST_PLAN.size))
         if storage == 2:
             raw = burst_raw_directory(wall)
     except (FileNotFoundError, struct.error):
         pass
+    def receipt_count(path):
+        try:
+            shot, frames, reserved = BURST_COUNT.unpack(direct_receipt(path, BURST_COUNT.size))
+        except (FileNotFoundError, ValueError, struct.error):
+            return None
+        if shot == wall and not reserved and frames <= count:
+            return frames
+        return None
+
+    drained = False
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
-        if (BURST / "submitted").exists() and (raw is None or not raw.exists() or (BURST / "raw.done").exists()):
-            break
+        if submitted.exists() and (raw is None or not raw.exists() or raw_done.exists()):
+            accepted = receipt_count(submitted) if wall is not None else None
+            if not accepted:
+                break
+            drained = receipt_count(capture_drained) == accepted and (raw is None or raw_done.exists())
+            if drained:
+                break
         time.sleep(.05)
-    if drained and wall is not None and (raw is None or raw_done.exists()):
+    # An aborted group can submit fewer frames than requested. Finalize it
+    # only after QMMF confirms each accepted frame and the Bayer worker exits.
+    if drained:
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(dir=NATIVE, prefix=".burst-drained.", delete=False) as receipt:
@@ -1357,6 +1380,31 @@ def finish_direct_burst():
     clear_native_heif_shot()
 
 
+def recycle_large_burst_pool(dimensions, storage):
+    # The QMMF still streams already returned their buffers. The original
+    # snapshot graph can retain several 96 MiB allocations after a long burst.
+    retained = 0
+    for buffer in Path("/sys/kernel/dmabuf/buffers").iterdir():
+        try:
+            if (buffer / "exporter_name").read_text().strip() == "qcom,dji_cam":
+                size = int((buffer / "size").read_text())
+                if size >= 96 * 1024**2:
+                    retained += size
+        except FileNotFoundError:
+            continue
+    if retained < 2 * 96 * 1024**2:
+        return
+    health(DISK_CAPTURE_MEMORY)
+    camera = Camera()
+    try:
+        if (camera.connect() and camera.photo_idle() and
+                DIMENSIONS.get(picture_geometry(camera.picture_format())) == dimensions and
+                camera.picture_storage_format() == storage):
+            refresh_native_heif_preview(camera, recycle=True)
+    finally:
+        camera.close()
+
+
 def recover_burst_headroom(mode, log):
     try:
         request = direct_receipt(BURST_HEADROOM, BURST_MEMORY_REQUEST.size)
@@ -1365,12 +1413,15 @@ def recover_burst_headroom(mode, log):
     try:
         if len(request) != BURST_MEMORY_REQUEST.size:
             return
-        width, height, minimum = BURST_MEMORY_REQUEST.unpack(request)
+        width, height, minimum, count = BURST_MEMORY_REQUEST.unpack(request)
         maximum = 1_470_000 if mode[3] == 2 and width > 4000 else 1_250_000
         if not (mode[:3] == (width, height, 2) and mode[3] in (1, 2) and 950_000 < minimum <= maximum
+                and 2 <= count <= 30
                 and not STAMP.exists() and memory_available() < minimum):
             return
         try:
+            if width > 4000 and mode[3] == 2 and count >= 6:
+                recycle_large_burst_pool((width, height), mode[3])
             release_native_photo_memory((width, height), mode[3], minimum)
         except (RuntimeError, OSError) as error:
             log(f"HEIC 连拍准备内存: {error}")

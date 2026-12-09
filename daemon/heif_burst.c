@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "heif_burst.h"
 #include "heif_direct_layout.h"
+#include "heif_raw_blocks.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -40,10 +41,17 @@ static bool plan_valid(const struct ml_heif_burst_plan *plan)
            ml_heif_direct_layout(plan->width, plan->height);
 }
 
+static bool compact_large_raw(const struct ml_heif_burst_plan *plan)
+{
+    return plan->width > 4000 && ml_heif_burst_compact_nv21(plan);
+}
+
 static unsigned queue_slots(const struct ml_heif_burst_plan *plan)
 {
     if (plan->width <= 4000 && plan->count == 30)
         return 20;
+    if (compact_large_raw(plan))
+        return 2;
     if (plan->width > 4000 && plan->count >= 6)
         return 4;
     return plan->count;
@@ -52,6 +60,8 @@ static unsigned queue_slots(const struct ml_heif_burst_plan *plan)
 static uint64_t frame_bytes(const struct ml_heif_burst_plan *plan)
 {
     uint64_t bytes = (uint64_t)plan->width * plan->height * 3 / 2;
+    if (compact_large_raw(plan))
+        bytes += ((bytes + 1048575) / 1048576) * 8196;
     return (bytes + 4095) & ~UINT64_C(4095);
 }
 
@@ -62,7 +72,7 @@ static uint64_t queue_bytes(const struct ml_heif_burst_plan *plan)
 
 static pthread_mutex_t stage_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static bool queue_has_space(const struct ml_heif_burst_plan *plan)
+static uint64_t queue_space(const struct ml_heif_burst_plan *plan)
 {
     // Only the encoder removes staged files. Serializing writers also counts
     // their full reservation before more bytes can enter tmpfs.
@@ -85,13 +95,25 @@ static bool queue_has_space(const struct ml_heif_burst_plan *plan)
         }
     }
     closedir(directory);
-    return used + frame_bytes(plan) <= queue_bytes(plan);
+    uint64_t capacity = queue_bytes(plan);
+    return used < capacity ? capacity - used : 0;
 }
 
 static unsigned headroom_kib(const struct ml_heif_burst_plan *plan)
 {
+    if (compact_large_raw(plan)) {
+        uint64_t bytes = (uint64_t)plan->width * plan->height * 3 / 2;
+        uint64_t previous_queue = 4 * ((bytes + 4095) & ~UINT64_C(4095));
+        // The shorter queue removes two uncompressed frame slots. Count the
+        // largest packed slots and the encoder's bounded working buffers.
+        unsigned saved = (previous_queue - queue_bytes(plan)) / 1024;
+        unsigned available = (plan->count == 9 ? 1470000u : 1400000u) - saved + 8192;
+        if (plan->count == 9 && plan->width == 7296 && available < 1420000u)
+            return 1420000u;  // L 4:3 also needs room for the heavier Bayer backlog.
+        return available;
+    }
     if (ml_heif_burst_compact_nv21(plan))
-        return plan->width > 4000 ? (plan->count == 9 ? 1470000u : 1400000u) : 1250000u;
+        return 1250000u;
     return (plan->width > 4000 ? 1015000u : 950000u) + (queue_bytes(plan) + 1023) / 1024;
 }
 
@@ -122,7 +144,7 @@ bool ml_heif_burst_wait_for_memory(const struct ml_heif_burst_plan *plan)
         return true;
     if (!plan_valid(plan) || headroom_kib(plan) > (ml_heif_burst_compact_nv21(plan) ? 1470000u : 1250000u) || !access(ML_HEIF_NATIVE_STAMP, F_OK))
         return false;
-    uint32_t request[3] = {plan->width, plan->height, headroom_kib(plan)};
+    uint32_t request[4] = {plan->width, plan->height, headroom_kib(plan), plan->count};
     /* An idle daemon can reuse the ordinary photo reclaim. No shutter
      * reservation is claimed until it has made the full group fit. */
     const char temporary[] = ML_HEIF_BURST_HEADROOM ".tmp";
@@ -134,7 +156,9 @@ bool ml_heif_burst_wait_for_memory(const struct ml_heif_burst_plan *plan)
         unlink(temporary);
     }
     const struct timespec pause = {.tv_nsec = 40000000};
-    const unsigned attempts = ml_heif_burst_compact_nv21(plan) ? 100 : (queue_slots(plan) < plan->count ? 60 : 32);
+    const unsigned attempts = compact_large_raw(plan) ? 150 :
+                              ml_heif_burst_compact_nv21(plan) ? 100 :
+                              queue_slots(plan) < plan->count ? 60 : 32;
     for (unsigned i = 0; i < attempts; ++i) {
         if (!access(ML_HEIF_NATIVE_STAMP, F_OK) || access(ML_HEIF_NATIVE_ENABLE, F_OK))
             return false;
@@ -163,6 +187,22 @@ void ml_heif_burst_mark(const char *path)
     int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd >= 0)
         close(fd);
+}
+
+void ml_heif_burst_receipt(const char *path, uint64_t wall, uint32_t count)
+{
+    struct { uint64_t wall; uint32_t count, reserved; } receipt = {wall, count, 0};
+    char temporary[96];
+    int len = snprintf(temporary, sizeof(temporary), "%s.tmp", path);
+    if (len < 0 || (size_t)len >= sizeof(temporary))
+        return;
+    int fd = open(temporary, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0)
+        return;
+    bool written = write(fd, &receipt, sizeof(receipt)) == sizeof(receipt);
+    if (!close(fd) && written && !rename(temporary, path))
+        return;
+    unlink(temporary);
 }
 
 static int copy_plane(int fd, const unsigned char *plane, unsigned width,
@@ -211,12 +251,18 @@ int ml_heif_burst_stage(int source, const struct ml_heif_direct_frame *frame,
         return -EAGAIN;
 
     pthread_mutex_lock(&stage_lock);
-    if (!queue_has_space(plan)) {
+    bool compact = compact_large_raw(plan);
+    uint64_t space = queue_space(plan);
+    if (space < (compact ? 4096 : frame_bytes(plan))) {
         pthread_mutex_unlock(&stage_lock);
         return -ENOSPC;
     }
     char temporary[96], ready[96];
-    snprintf(temporary, sizeof(temporary), ML_HEIF_BURST_DIR "/%02u.tmp", index);
+    if (compact)
+        snprintf(temporary, sizeof(temporary), ML_HEIF_BURST_DIR "/%02u-%llu.tmp", index,
+                 (unsigned long long)frame->timestamp_ns);
+    else
+        snprintf(temporary, sizeof(temporary), ML_HEIF_BURST_DIR "/%02u.tmp", index);
     snprintf(ready, sizeof(ready), ML_HEIF_BURST_DIR "/%02u-%llu.nv21", index,
              (unsigned long long)frame->timestamp_ns);
     int fd = open(temporary, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
@@ -230,9 +276,13 @@ int ml_heif_burst_stage(int source, const struct ml_heif_direct_frame *frame,
     if (pixels != MAP_FAILED) {
         struct dma_buf_sync sync = {.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
         if (!ioctl(source, DMA_BUF_IOCTL_SYNC, &sync)) {
-            status = copy_plane(fd, pixels, layout->width, stride, layout->height);
-            if (!status)
-                status = copy_plane(fd, pixels + chroma_offset, layout->width, stride, layout->height / 2);
+            if (compact) {
+                status = ml_heif_stage_compact_nv21(fd, pixels, layout, space, ml_heif_burst_memory_available);
+            } else {
+                status = copy_plane(fd, pixels, layout->width, stride, layout->height);
+                if (!status)
+                    status = copy_plane(fd, pixels + chroma_offset, layout->width, stride, layout->height / 2);
+            }
             sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
             if (ioctl(source, DMA_BUF_IOCTL_SYNC, &sync))
                 status = -EIO;

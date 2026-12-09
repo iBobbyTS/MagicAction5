@@ -32,6 +32,38 @@ class LensGainTest(unittest.TestCase):
 
 
 class HeifBurstTest(unittest.TestCase):
+    def test_failed_publication_releases_only_a_proven_native_drain(self):
+        for returned in (True, False):
+            with self.subTest(returned=returned), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                burst = root / "burst"
+                burst.mkdir()
+                raw = root / "raw"
+                raw.mkdir()
+                wall = 1_800_000_000_000_000_000
+                plan = burst / "plan"
+                plan.write_bytes(heif.BURST_PLAN.pack(wall, 7296, 5472, 9, 375, 2, 0))
+                plan.chmod(0o600)
+                for marker in ("capture.done", "abort", "raw.done"):
+                    (burst / marker).touch()
+                for marker, frames in (("submitted", 7), ("capture.drained", 7 if returned else 6)):
+                    path = burst / marker
+                    path.write_bytes(heif.BURST_COUNT.pack(wall, frames, 0))
+                    path.chmod(0o600)
+                receipt = root / "burst-drained"
+                with (patch.object(heif, "BURST", burst), patch.object(heif, "NATIVE", root),
+                      patch.object(heif, "BURST_DRAINED", receipt),
+                      patch.object(heif, "burst_raw_directory", return_value=raw),
+                      patch.object(heif, "burst_nv21_directory", return_value=root / "nv21"),
+                      patch.object(heif.time, "monotonic", side_effect=iter(range(30))),
+                      patch.object(heif.time, "sleep"),
+                      patch.object(heif, "clear_native_heif_shot")):
+                    heif.finish_direct_burst()
+                self.assertEqual(receipt.exists(), returned)
+                if returned:
+                    self.assertEqual(receipt.read_bytes(), struct.pack("<Q", wall))
+                self.assertFalse(burst.exists())
+
     def test_pairs_queued_frames_by_sensor_timestamp_and_shutter(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

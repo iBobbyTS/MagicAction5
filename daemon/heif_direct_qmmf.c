@@ -87,7 +87,7 @@ static struct {
     return_fn release;
     signal_fn signal;
     unsigned submitted, assigned, inflight, completed;
-    bool trim_due;
+    bool trim_due, return_failed;
 } burst_shot;
 
 const struct ml_heif_direct_layout *ml_heif_qmmf_allocation_layout(void)
@@ -411,10 +411,13 @@ static void receive_burst_picture(const void *closure, const unsigned *index, vo
     }
 
     pthread_mutex_lock(&shot_lock);
+    burst_shot.return_failed |= returned || signalled;
     --burst_shot.inflight;
     if (!burst_shot.inflight)
         atomic_store(&allocating, NULL);
     bool done = ++burst_shot.completed == plan.count;
+    if (!burst_shot.inflight && !burst_shot.return_failed)
+        ml_heif_burst_receipt(ML_HEIF_BURST_DMA_DRAINED, plan.wall_ns, burst_shot.completed);
     bool quiescing = done || (!burst_shot.inflight && !access(ML_HEIF_BURST_ABORT, F_OK));
     if (quiescing && !returned && !signalled && plan.width > 4000)
         burst_shot.trim_due = true;

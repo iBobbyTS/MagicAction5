@@ -322,8 +322,8 @@ int ml_heif_burst_dispatch_end(int result)
         if (!result)
             result = -EIO;
     }
+    ml_heif_burst_receipt(ML_HEIF_BURST_SUBMITTED, burst_dispatch.wall_ns, burst_requests);
     burst_dispatch.wall_ns = 0;
-    ml_heif_burst_mark(ML_HEIF_BURST_SUBMITTED);
     return result;
 }
 
@@ -1046,6 +1046,19 @@ static bool known_symbol(const void *symbol, const char *path, uintptr_t offset)
     return symbol && caller_is(path, symbol, offset, &base);
 }
 
+static void *photo_storage_device(void *still)
+{
+    void *(*current_device)(void *) = dlsym(RTLD_DEFAULT, "cs_storage_manager_get_current_storage_dev");
+    unsigned char *mode, *storage;
+    uint32_t index;
+    if (!still || !read_stock((unsigned char *)still + 0x10, &mode, sizeof(mode)) || !mode ||
+        !read_stock(mode + 0x88, &storage, sizeof(storage)) || !storage ||
+        !read_stock(storage + 0x90, &index, sizeof(index)) || index >= 4 ||
+        !known_symbol((const void *)current_device, CAMERA_COMMON, 0x66020))
+        return NULL;
+    return current_device(storage);
+}
+
 __attribute__((visibility("default"), noinline))
 int camdev_stream_ctrl(void *device, const void *params, void *result)
 {
@@ -1119,6 +1132,52 @@ static struct {
     int (*publish)(unsigned, const void *, unsigned);
 } pending;
 
+typedef void (*storage_shots_fn)(void *, int, uint32_t *);
+static struct {
+    pthread_mutex_t lock;
+    void *device;
+    int count;
+    int reserved;
+} burst_storage = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+__attribute__((visibility("default"), noinline))
+void storage_dev_calc_remain_shots(void *storage, int delta, uint32_t *remaining)
+{
+    storage_shots_fn stock = dlsym(RTLD_NEXT, "storage_dev_calc_remain_shots");
+    if (!stock || stock == storage_dev_calc_remain_shots)
+        return;
+    stock(storage, delta, remaining);
+    const void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
+    if (!known_symbol(caller, TOPMODE, 0x1e748))
+        return;
+    pthread_mutex_lock(&burst_storage.lock);
+    if (burst_storage.count && storage == burst_storage.device &&
+        delta >= -burst_storage.reserved && delta <= burst_storage.count - burst_storage.reserved)
+        burst_storage.reserved += delta;
+    pthread_mutex_unlock(&burst_storage.lock);
+}
+
+static void settle_burst_storage(void)
+{
+    pthread_mutex_lock(&burst_storage.lock);
+    void *device = burst_storage.device;
+    int reserved = burst_storage.reserved;
+    burst_storage.device = NULL;
+    burst_storage.count = 0;
+    burst_storage.reserved = 0;
+    pthread_mutex_unlock(&burst_storage.lock);
+    void *owners[3];
+    if (!reserved || !pending.still || !read_stock(pending.still, owners, sizeof(owners)) ||
+        owners[0] != pending.tree || owners[2] != pending.mode ||
+        device != photo_storage_device(pending.still))
+        return;
+    storage_shots_fn stock = dlsym(RTLD_NEXT, "storage_dev_calc_remain_shots");
+    if (!known_symbol((const void *)stock, STORAGE, 0x109b0))
+        return;
+    uint32_t remaining;
+    stock(device, -reserved, &remaining);
+}
+
 static bool complete_stock_burst(void)
 {
     uint64_t drained = 0;
@@ -1162,13 +1221,16 @@ static bool complete_stock_burst(void)
 static int64_t finish_direct_capture(void *unused, unsigned removed)
 {
     (void)unused;
+    bool active = ml_heif_direct_shutter_active();
+    if (!removed && pending.burst_wall && !active)
+        settle_burst_storage();
     if (removed || !pending.still || !atomic_load(&native_direct_ready) ||
         direct_source != pending.source || pending.generation != atomic_load(&graph_generation))
         goto stop;
     uint64_t now = clock_ns(CLOCK_BOOTTIME);
-    if (ml_heif_direct_shutter_active() && now && now < pending.deadline)
+    if (active && now && (now < pending.deadline || pending.burst_wall))
         return 50000;
-    if (pending.burst_wall && !ml_heif_direct_shutter_active() && complete_stock_burst())
+    if (pending.burst_wall && !active && complete_stock_burst())
         goto stop;
 
     /* Both the event and publication run on the original still looper.
@@ -1198,19 +1260,15 @@ stop: {
 
 static bool select_photo_path(void *still, uint64_t wall, char path[DCF_NAME_BYTES])
 {
-    void *(*current_device)(void *) = dlsym(RTLD_DEFAULT, "cs_storage_manager_get_current_storage_dev");
     void *(*name_manager)(void *) = dlsym(RTLD_DEFAULT, "storage_dev_get_filename_manager");
     int (*ready)(void *) = dlsym(RTLD_DEFAULT, "is_storage_dev_normal_work");
     int (*generate)(void *, const struct dcf_request *, struct dcf_name *) =
         dlsym(RTLD_DEFAULT, "cam_file_name_manager_gen_name");
-    if (!known_symbol((const void *)current_device, CAMERA_COMMON, 0x66020) ||
-        !known_symbol((const void *)name_manager, STORAGE, 0x3eca0) ||
+    if (!known_symbol((const void *)name_manager, STORAGE, 0x3eca0) ||
         !known_symbol((const void *)ready, STORAGE, 0x2b780) ||
         !known_symbol((const void *)generate, NAMES, 0x29a0))
         return false;
-    const void *mode = pointer_at(still, 0x10);
-    void *storage = mode ? pointer_at(mode, 0x88) : NULL;
-    void *device = storage && number_at(storage, 0x90) < 4 ? current_device(storage) : NULL;
+    void *device = photo_storage_device(still);
     void *names = device && ready(device) ? name_manager(device) : NULL;
     if (!names || !known_symbol(pointer_at(names, 0), DCF, 0x11300))
         return false;
@@ -1364,7 +1422,8 @@ int cs_comm_still_topmode_start_capture(void *still, unsigned use, unsigned coun
     pending.event = event;
     pending.publish = publish;
     pending.deadline = boot + (raw && burst.wall_ns ? UINT64_C(42000000000) : UINT64_C(22000000000));
-    void *completion = pending.tree && pending.mode ?
+    void *storage = burst.wall_ns ? photo_storage_device(still) : NULL;
+    void *completion = pending.tree && pending.mode && (!burst.wall_ns || storage) ?
                        timer(50000, finish_direct_capture, NULL) : NULL;
     if (!completion) {
         pending.still = NULL;
@@ -1378,7 +1437,15 @@ int cs_comm_still_topmode_start_capture(void *still, unsigned use, unsigned coun
             cancel_shutter(wall);
             return -EAGAIN;
         }
-        int result = raw && !start_bayer(&burst, layout) ? -EAGAIN : stock(still, use, count);
+        int result = -EAGAIN;
+        if (!raw || start_bayer(&burst, layout)) {
+            // The stock counter is charged by a later topmode event.
+            pthread_mutex_lock(&burst_storage.lock);
+            burst_storage.device = storage;
+            burst_storage.count = burst.count;
+            pthread_mutex_unlock(&burst_storage.lock);
+            result = stock(still, use, count);
+        }
         if (result) {
             ml_heif_burst_mark(ML_HEIF_BURST_ABORT);
             ml_heif_burst_mark(ML_HEIF_BURST_DONE);

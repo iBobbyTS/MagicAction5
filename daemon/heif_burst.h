@@ -11,6 +11,7 @@
 #define ML_HEIF_BURST_SUBMITTED ML_HEIF_BURST_DIR "/submitted"
 #define ML_HEIF_BURST_ABORT ML_HEIF_BURST_DIR "/abort"
 #define ML_HEIF_BURST_DONE ML_HEIF_BURST_DIR "/capture.done"
+#define ML_HEIF_BURST_DMA_DRAINED ML_HEIF_BURST_DIR "/capture.drained"
 #define ML_HEIF_BURST_HEADROOM ML_HEIF_NATIVE_DIR "burst.headroom"
 #define ML_HEIF_BURST_MAX 30
 #define ML_HEIF_BURST_RAW_DONE ML_HEIF_BURST_DIR "/raw.done"
@@ -33,6 +34,7 @@ bool ml_heif_burst_fits(const struct ml_heif_burst_plan *plan);
 bool ml_heif_burst_wait_for_memory(const struct ml_heif_burst_plan *plan);
 bool ml_heif_burst_plan_read(struct ml_heif_burst_plan *plan);
 void ml_heif_burst_mark(const char *path);
+void ml_heif_burst_receipt(const char *path, uint64_t wall, uint32_t count);
 int ml_heif_direct_burst_admit(void *camera, bool live_suspended);
 int ml_heif_burst_dispatch_begin(const void *params);
 int ml_heif_burst_dispatch_end(int result);

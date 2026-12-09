@@ -34,6 +34,64 @@ static int open_zstd(struct zstd *codec)
     return -ENOSYS;
 }
 
+int ml_heif_stage_compact_nv21(int fd, const unsigned char *pixels,
+                               const struct ml_heif_direct_layout *layout, size_t limit,
+                               unsigned (*available)(void))
+{
+    if (layout->stride != layout->width)
+        return -EINVAL;
+    struct zstd codec;
+    int result = open_zstd(&codec);
+    if (result)
+        return result;
+    const size_t luma = (size_t)layout->width * layout->height;
+    const size_t extent = luma + luma / 2;
+    const unsigned char *chroma = pixels + (size_t)layout->stride * layout->y_rows;
+    unsigned char *work = malloc(RAW_BLOCK + PACKED_CAPACITY);
+    if (!work) {
+        dlclose(codec.library);
+        return -ENOMEM;
+    }
+    unsigned char *packed = work + RAW_BLOCK;
+    for (size_t offset = 0; offset < extent; offset += RAW_BLOCK) {
+        if (available() < 800000 + (RAW_BLOCK + PACKED_CAPACITY) / 1024) {
+            result = -ENOMEM;
+            break;
+        }
+        size_t length = extent - offset < RAW_BLOCK ? extent - offset : RAW_BLOCK;
+        const unsigned char *source;
+        if (offset >= luma) {
+            source = chroma + offset - luma;
+        } else if (length <= luma - offset) {
+            source = pixels + offset;
+        } else {
+            size_t tail = luma - offset;
+            memcpy(work, pixels + offset, tail);
+            memcpy(work + tail, chroma, length - tail);
+            source = work;
+        }
+        size_t compressed = codec.compress(packed, PACKED_CAPACITY, source, length, -3);
+        if (!compressed || codec.is_error(compressed)) {
+            result = -EIO;
+            break;
+        }
+        uint32_t count = (uint32_t)compressed;
+        if (sizeof(count) + compressed > limit) {
+            result = -ENOSPC;
+            break;
+        }
+        if (write(fd, &count, sizeof(count)) != sizeof(count) ||
+            write(fd, packed, compressed) != (ssize_t)compressed) {
+            result = -EIO;
+            break;
+        }
+        limit -= sizeof(count) + compressed;
+    }
+    free(work);
+    dlclose(codec.library);
+    return result;
+}
+
 static void predict(const uint16_t *pixels, uint8_t *packed, size_t count)
 {
     for (size_t i = 0; i < count; ++i) {
