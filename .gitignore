@@ -21,3 +21,4 @@ artalk.json
 
 # 本地导出与交接产物
 outputs/
+.codegraph
