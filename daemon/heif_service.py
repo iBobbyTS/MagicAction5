@@ -67,6 +67,7 @@ PACK_BYTES = 8 * 1024 * 1024
 PACK_BLOCK = 256 * 1024
 ENCODE_MEMORY = 800_000
 DISK_CAPTURE_MEMORY = 875_000
+CAPTURE_TIMEOUT = 20
 # A large stock still can use about 315 MiB before HEIC encoding starts.
 LARGE_RECOVERY_MEMORY = 975_000
 # L 16:9 HEIC+RAW left 904,736 KiB at peak from a 1,217,536 KiB
@@ -145,8 +146,8 @@ def clear_native_heif_shot(keep_ticket=False):
         except FileNotFoundError:
             continue
     else:
-        REJECT.unlink(missing_ok=True)
         if not keep_ticket:
+            REJECT.unlink(missing_ok=True)
             clear_direct_receipts()
             HEIC_READY.unlink(missing_ok=True)
             STAMP.unlink(missing_ok=True)
@@ -166,9 +167,10 @@ def clear_native_heif_shot(keep_ticket=False):
                 # A detached or read-only mount may still have the scratch
                 # file. Drop the /run ticket so the next mount can reclaim it.
                 pass
-        for path in (REQUEST, READY, SLOT, REJECT):
+        for path in (REQUEST, READY, SLOT):
             path.unlink(missing_ok=True)
         if not keep_ticket:
+            REJECT.unlink(missing_ok=True)
             clear_direct_receipts()
             HEIC_READY.unlink(missing_ok=True)
             STAMP.unlink(missing_ok=True)
@@ -614,6 +616,7 @@ def finish_native_heif_shot(mode, dimensions, log, *, pause_live=False):
     # ready. Neither another shutter nor a HEIC format switch may take it yet.
     if not clear_native_heif_shot(keep_ticket=True):
         return False
+    REJECT.unlink(missing_ok=True)
     try:
         if not (direct_shutter_active() and mode[3] == 2 and dimensions[0] > 4000):
             recover_disk_capture_memory(mode, dimensions, log, pause_live=pause_live)
@@ -669,7 +672,10 @@ def retire_stale_disk_slot():
     except FileExistsError:
         return False
     try:
-        return clear_native_heif_shot(keep_ticket=True)
+        if not clear_native_heif_shot(keep_ticket=True):
+            return False
+        REJECT.unlink(missing_ok=True)
+        return True
     finally:
         STAMP.unlink(missing_ok=True)
         os.close(guard)
@@ -749,7 +755,8 @@ def publish_staged_still(stage, folder, name):
 
 
 def publish_native_still(frame, output, dimensions, metadata, *,
-                         pixel_format="NV12", source_jpeg=False, identifier=None, paired_still=None):
+                         pixel_format="NV12", source_jpeg=False, identifier=None, paired_still=None,
+                         finish_raw=None):
     """Publish a YUV still using capture-result TIFF or EXIF from a factory JPEG."""
     if pixel_format not in ("NV12", "NV21"):
         raise ValueError("HEIC 的 YUV 像素格式不受支持")
@@ -769,15 +776,21 @@ def publish_native_still(frame, output, dimensions, metadata, *,
         descriptor = "exif-fd" if source_jpeg else "tiff-fd"
         with tempfile.TemporaryDirectory(prefix=".ml-heic-", dir=output.parent) as directory:
             stage = Path(directory) / "still.HEIC"
-            if memory_available() < ENCODE_MEMORY:
-                raise RuntimeError("相机尚未归还 HEIC 编码所需内存")
             arguments = [sys.executable, "-I", "-B", str(WORKER), f"{pixel_format.lower()}-fd:{raw}",
                          str(stage), str(PACKER), str(width), str(height), f"{descriptor}:{reference}"]
             if identifier is not None:
                 arguments.append(identifier)
-            result = subprocess.run(arguments,
-                                    pass_fds=(raw, reference), timeout=20, stdin=subprocess.DEVNULL,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                if memory_available() < ENCODE_MEMORY:
+                    raise RuntimeError("相机尚未归还 HEIC 编码所需内存")
+                result = subprocess.run(arguments,
+                                        pass_fds=(raw, reference), timeout=20, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            finally:
+                # Bayer is written by the camera app while the encoder runs.
+                # Preserve its DNG even if the encoder exits with an error.
+                if finish_raw is not None:
+                    finish_raw()
             if result.returncode:
                 lines = result.stderr.splitlines()
                 raise RuntimeError(lines[-1] if lines else f"HEIC encoder exited {result.returncode}")
@@ -939,6 +952,17 @@ def direct_raw_result(record, dimensions):
     return None
 
 
+def wait_for_direct_raw(record, dimensions, deadline):
+    while direct_shutter_active() and not REJECT.exists():
+        result = direct_raw_result(record, dimensions)
+        if result is not None:
+            return result
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.04)
+    raise RuntimeError("相机未完成本次 HEIC 的 Bayer 写入")
+
+
 def publish_direct_dng(output, dimensions, record, exif_fields, raw_result):
     (device, inode, mount), gain = raw_result
     calibration = heif_dng.parse_calibration(direct_receipt(DIRECT_RAW_PROFILE, 4096))
@@ -968,15 +992,21 @@ def publish_direct_dng(output, dimensions, record, exif_fields, raw_result):
             os.close(folder)
 
 
-def publish_direct_heic(frame, output, dimensions, record, live_timing, *, raw_result=None):
+def publish_direct_heic(frame, output, dimensions, record, live_timing, *, raw_result=None, raw_deadline=None):
     fields = capture_exif_fields(record)
     exif = frame.parent / "capture.tiff"
     with exif.open("xb") as stream:
         stream.write(heif_dng.encode_tiff({}, fields))
     if raw_result is not None:
         publish_direct_dng(output.with_suffix(".DNG"), dimensions, record, fields, raw_result)
+
+    def finish_raw():
+        result = wait_for_direct_raw(record, dimensions, raw_deadline)
+        publish_direct_dng(output.with_suffix(".DNG"), dimensions, record, fields, result)
+
     if live_timing is None:
-        destination = publish_native_still(frame, output, dimensions, exif, pixel_format="NV21")
+        destination = publish_native_still(frame, output, dimensions, exif, pixel_format="NV21",
+                                           finish_raw=finish_raw if raw_deadline is not None else None)
     else:
         destination = publish_live_heic(frame, output, dimensions, exif, live_timing, pixel_format="NV21")
     return destination
@@ -1013,27 +1043,37 @@ def watch_native_heif(log):
                                 (storage == 1 or shots[0].with_suffix(".DNG") in closed))
                     direct = direct_shutter_active()
                     ready = READY.exists()
-                    direct_result = direct_photo(disk_capture_dimensions()) if direct and ready else None
+                    captured_dimensions = disk_capture_dimensions() if ready and packed == 2 else dimensions
+                    direct_result = direct_photo(captured_dimensions) if direct and ready else None
                     raw_result = None
+                    raw_deadline = None
                     if direct_result and storage == 2:
-                        raw_result = direct_raw_result(direct_result[1], disk_capture_dimensions())
+                        raw_result = direct_raw_result(direct_result[1], captured_dimensions)
                         if raw_result is None:
-                            direct_result = None
+                            remaining = CAPTURE_TIMEOUT - (now - started) / 1_000_000_000
+                            if (live_wall is None and remaining > 0 and not REJECT.exists() and
+                                    memory_available() >= LARGE_RECOVERY_MEMORY):
+                                raw_deadline = time.monotonic() + remaining
+                            else:
+                                direct_result = None
                     if ready and (direct_result or (not direct and complete)):
                         live_timing = wait_for_live_spool(live_wall) if live_wall is not None else None
                         if live_wall is not None and live_timing is None:
                             log("HEIC Live Photo: 动态缓冲未完成，保存 HEIC 静帧")
-                        captured_dimensions = disk_capture_dimensions() if packed == 2 else dimensions
                         with pause_for_heic() if live_wall is not None else nullcontext():
                             try:
                                 output = direct_result[0] if direct_result else shots[0]
                                 directory, frame = stage_native_frame(output, captured_dimensions, packed)
                                 with directory:
+                                    if raw_deadline is not None and memory_available() < LARGE_RECOVERY_MEMORY:
+                                        raw_result = wait_for_direct_raw(direct_result[1], captured_dimensions, raw_deadline)
+                                        raw_deadline = None
                                     wait_for_native_encoder(captured_dimensions, storage, log)
                                     if direct_result:
                                         destination = publish_direct_heic(frame, output, captured_dimensions,
                                                                           direct_result[1], live_timing,
-                                                                          raw_result=raw_result)
+                                                                          raw_result=raw_result,
+                                                                          raw_deadline=raw_deadline)
                                     elif live_timing is None:
                                         destination = encode_native_still(frame, shots[0], captured_dimensions)
                                     else:
@@ -1045,7 +1085,7 @@ def watch_native_heif(log):
                             finally:
                                 finish_native_heif_shot(mode, captured_dimensions, log)
                             recent.clear()
-                    elif (REJECT.exists() and (direct or complete)) or len(shots) > 1 or now - started > 20_000_000_000:
+                    elif (REJECT.exists() and (direct or complete)) or len(shots) > 1 or now - started > CAPTURE_TIMEOUT * 1_000_000_000:
                         captured, requested = READY.exists(), REQUEST.exists()
                         reason = REJECT.read_text().strip() if REJECT.exists() else ""
                         if complete and not direct:

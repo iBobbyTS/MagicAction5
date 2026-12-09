@@ -142,6 +142,42 @@ class HeifJpegCleanupTest(unittest.TestCase):
             self.assertEqual(output.read_bytes(), b"concurrent photo")
             self.assertEqual(jpeg.read_bytes(), b"original")
 
+    def test_parallel_still_keeps_heic_private_until_raw_is_written(self):
+        for failed in ("", "encode", "raw"):
+            with self.subTest(failed=failed), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                frame = root / "capture.nv12"
+                frame.write_bytes(bytes(24))
+                metadata = root / "capture.tiff"
+                metadata.write_bytes(b"TIFF")
+                output = root / "capture.HEIC"
+                raw = output.with_suffix(".DNG")
+                events = []
+
+                def encode(args, **options):
+                    self.assertFalse(raw.exists())
+                    events.append("encode")
+                    Path(args[5]).write_bytes(b"\0\0\0\x0cftypheic")
+                    return Mock(returncode=int(failed == "encode"), stderr="encode failed", stdout="exif-verified\n")
+
+                def finish_raw():
+                    self.assertFalse(output.exists())
+                    events.append("raw")
+                    if failed == "raw":
+                        raise RuntimeError("raw failed")
+                    raw.write_bytes(b"DNG")
+
+                with (patch.object(heif, "memory_available", return_value=heif.ENCODE_MEMORY),
+                      patch.object(heif.subprocess, "run", side_effect=encode)):
+                    if failed:
+                        with self.assertRaisesRegex(RuntimeError, failed + " failed"):
+                            heif.publish_native_still(frame, output, (4, 4), metadata, finish_raw=finish_raw)
+                    else:
+                        heif.publish_native_still(frame, output, (4, 4), metadata, finish_raw=finish_raw)
+                self.assertEqual(events, ["encode", "raw"])
+                self.assertEqual(output.exists(), not failed)
+                self.assertEqual(raw.exists(), failed != "raw")
+
     def test_direct_live_heic_and_movie_share_one_identifier(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
