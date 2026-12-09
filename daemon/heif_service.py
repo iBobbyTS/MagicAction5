@@ -59,6 +59,7 @@ DIRECT_RAW_PROFILE = NATIVE / "direct-raw-profile.json"
 BURST = NATIVE / "burst"
 BURST_HEADROOM = NATIVE / "burst.headroom"
 BURST_PLAN = struct.Struct("<QIIIIII")
+BURST_DRAINED = NATIVE / "burst-drained"
 BURST_MEMORY_REQUEST = struct.Struct("<III")
 BURST_TILE_NAME = re.compile(r"([0-9]{2})-([0-9]{1,20})\.tiles")
 RAW_FRAME = struct.Struct("<QIIQQQ")
@@ -968,17 +969,31 @@ def live_shutter():
     return started, wall
 
 
-def wait_for_live_spool(wall):
-    deadline = time.monotonic() + 4
+def wait_for_live_spool(wall, log=None):
+    # The clip is three seconds of actual frames. Stock still capture can
+    # interrupt the preview by up to 2.5 seconds before it resumes.
+    deadline = time.monotonic() + 6
     while time.monotonic() < deadline:
         try:
             timing = spool_header(HEIC_READY)
         except FileNotFoundError:
-            time.sleep(0.05)
-            continue
-        if timing[2] == wall:
-            return timing
-        HEIC_READY.unlink(missing_ok=True)
+            pass
+        else:
+            if timing[2] == wall:
+                return timing
+            HEIC_READY.unlink(missing_ok=True)
+        failure = HEIC_READY.with_name("live.heic.failure")
+        try:
+            record = direct_receipt(failure, 96)
+        except FileNotFoundError:
+            pass
+        else:
+            stamp, _, reason = record.partition(b" ")
+            if stamp == str(wall).encode():
+                if log:
+                    log(f"HEIC Live Photo: 动态片段中止 ({reason.decode('ascii', 'replace').strip()})")
+                return None
+        time.sleep(0.05)
     return None
 
 
@@ -1163,7 +1178,7 @@ def save_direct_burst(mode, started, log):
         spec.append("raw")
     with tempfile.TemporaryDirectory(prefix=".ml-burst-", dir=DISK_FRAME.parent) as work:
         scratch = Path(work)
-        compact = storage == 2 and ((width > 4000 and count >= 6) or (width == 3648 and count == 30))
+        compact = storage == 2 and ((width > 4000 and count >= 6) or (width <= 4000 and count == 30))
         if compact:
             # Both streams stage compactly before hardware encoding starts.
             spill_burst_raw_pair(args, spec, Path(work), wall)
@@ -1299,7 +1314,11 @@ def publish_direct_burst(args, spec, scratch, frames, log, *, raw, dimensions):
 
 
 def finish_direct_burst():
+    submitted = BURST / "submitted"
+    capture_done = BURST / "capture.done"
+    raw_done = BURST / "raw.done"
     abort = BURST / "abort"
+    drained = submitted.exists() and capture_done.exists() and not abort.exists() and not REJECT.exists()
     try:
         fd = os.open(abort, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
     except FileExistsError:
@@ -1309,6 +1328,7 @@ def finish_direct_burst():
     # Keep the admission receipt until the stock scheduler has left the
     # group. Otherwise a late dispatcher could fall through to stock JPEG.
     raw = None
+    wall = None
     try:
         wall, _, _, _, _, storage, _ = BURST_PLAN.unpack(direct_receipt(BURST / "plan", BURST_PLAN.size))
         if storage == 2:
@@ -1320,6 +1340,16 @@ def finish_direct_burst():
         if (BURST / "submitted").exists() and (raw is None or not raw.exists() or (BURST / "raw.done").exists()):
             break
         time.sleep(.05)
+    if drained and wall is not None and (raw is None or raw_done.exists()):
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=NATIVE, prefix=".burst-drained.", delete=False) as receipt:
+                temporary = Path(receipt.name)
+                receipt.write(struct.pack("<Q", wall))
+            temporary.replace(BURST_DRAINED)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
     if raw is not None and (BURST / "raw.done").exists():
         shutil.rmtree(raw, ignore_errors=True)
         shutil.rmtree(burst_nv21_directory(wall), ignore_errors=True)
@@ -1402,7 +1432,7 @@ def watch_native_heif(log):
                                 direct_result = None
                     if ready and (direct_result or (not direct and complete)):
                         hdr_mode = hdr_output_mode()
-                        live_timing = wait_for_live_spool(live_wall) if live_wall is not None else None
+                        live_timing = wait_for_live_spool(live_wall, log) if live_wall is not None else None
                         if live_wall is not None and live_timing is None:
                             log("HEIC Live Photo: 动态缓冲未完成，保存 HEIC 静帧")
                         with pause_for_heic() if live_wall is not None else nullcontext():

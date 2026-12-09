@@ -13,6 +13,7 @@
 #define ML_LIVE_PART ML_LIVE_RECORD_DIR "/live.frames.tmp"
 #define ML_LIVE_READY ML_LIVE_RECORD_DIR "/live.frames"
 #define ML_LIVE_HEIC_READY ML_LIVE_RECORD_DIR "/live.heic.frames"
+#define ML_LIVE_HEIC_FAILURE ML_LIVE_RECORD_DIR "/live.heic.failure"
 #define ML_LIVE_HEIC_ENCODING ML_LIVE_RECORD_DIR "/live.heic.encoding"
 #define ML_LIVE_SPOOL_LIMIT (6U * 1024U * 1024U)
 

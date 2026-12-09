@@ -43,7 +43,7 @@ static bool plan_valid(const struct ml_heif_burst_plan *plan)
 static unsigned queue_slots(const struct ml_heif_burst_plan *plan)
 {
     if (plan->width <= 4000 && plan->count == 30)
-        return plan->storage == 2 && plan->width == 4000 ? 12 : 20;
+        return 20;
     if (plan->width > 4000 && plan->count >= 6)
         return 4;
     return plan->count;

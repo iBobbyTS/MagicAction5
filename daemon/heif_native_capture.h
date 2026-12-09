@@ -24,6 +24,7 @@
 #define ML_HEIF_DIRECT_METADATA ML_HEIF_NATIVE_DIR "direct-metadata.jsonl"
 #define ML_HEIF_DIRECT_APP ML_HEIF_NATIVE_DIR "direct-app"
 #define ML_HEIF_DIRECT_REFRESH ML_HEIF_NATIVE_DIR "direct-refresh"
+#define ML_HEIF_BURST_DRAINED ML_HEIF_NATIVE_DIR "burst-drained"
 #define ML_HEIF_DIRECT_RAW_FRAME ML_HEIF_NATIVE_DIR "direct-raw.frame"
 #define ML_HEIF_DIRECT_GAIN ML_HEIF_NATIVE_DIR "direct-gain.bin"
 #define ML_HEIF_DIRECT_RAW_PROFILE ML_HEIF_NATIVE_DIR "direct-raw-profile.json"

@@ -29,6 +29,8 @@
 #define CAMERA_COMMON "/usr/lib/libdcam_cs_cbb.so"
 #define TOPMODE_COMMON "/usr/lib/libdcam_topmode_comm.so"
 #define CAMDEV "/usr/lib/libdcam_camdev.so"
+#define GST_ENGINE "/usr/lib/libdcam_frwk_gst_eng.so"
+#define DCAM_BASE "/usr/lib/libdcam_base.so"
 #define STORAGE "/usr/lib/libdcam_storage_dev.so"
 #define NAMES "/usr/lib/libdcam_fnm.so"
 #define DCF "/usr/lib/libdcam_fnm_ent2.so"
@@ -177,6 +179,34 @@ static uint64_t clock_ns(clockid_t clock)
     return clock_gettime(clock, &tick) ? 0 : (uint64_t)tick.tv_sec * 1000000000 + tick.tv_nsec;
 }
 
+static bool read_stock(const void *address, void *value, size_t size)
+{
+    struct iovec out = {value, size}, in = {(void *)address, size};
+    return process_vm_readv(getpid(), &out, 1, &in, 1, 0) == (ssize_t)size;
+}
+
+/* Same group and is_capturing method used by the native stream manager. */
+static unsigned char *stock_capture_group(void)
+{
+    unsigned char *device = atomic_load(&photo_device), *engine, *group;
+    void *capturing;
+    uintptr_t base;
+    if (!device || !read_stock(device + 0x3f88, &engine, sizeof(engine)) || !engine ||
+        !read_stock(engine + 0x3b0, &group, sizeof(group)) || !group ||
+        !read_stock(group + 0x68, &capturing, sizeof(capturing)) ||
+        !caller_is(GST_ENGINE, capturing, 0x6620, &base))
+        return NULL;
+    return group;
+}
+
+static bool stock_capture_idle(const unsigned char *group)
+{
+    unsigned char busy;
+    void *finish_timer;
+    return group && read_stock(group + 0x414, &busy, sizeof(busy)) && !(busy & 1) &&
+           read_stock(group + 0x448, &finish_timer, sizeof(finish_timer)) && !finish_timer;
+}
+
 static bool direct_selection(bool *raw)
 {
     char text[64] = {0};
@@ -214,6 +244,8 @@ int ml_heif_direct_burst_admit(void *camera, bool live_suspended)
     /* Wait for the daemon to switch the internal still graph back from RAW. */
     if (!access(ML_HEIF_NATIVE_DIR "hdr-output", F_OK))
         return -EAGAIN;
+    if (!stock_capture_idle(stock_capture_group()))
+        return -EBUSY;
     bool raw;
     uint64_t now = clock_ns(CLOCK_MONOTONIC);
     if (!now || settings.count < 2 || settings.count > ML_HEIF_BURST_MAX ||
@@ -1081,9 +1113,51 @@ static struct {
     void *source;
     unsigned generation;
     uint64_t deadline;
+    uint64_t burst_wall;
+    unsigned char *group;
     int (*event)(void *, unsigned, const void *, unsigned);
     int (*publish)(unsigned, const void *, unsigned);
 } pending;
+
+static bool complete_stock_burst(void)
+{
+    uint64_t drained = 0;
+    int fd = open(ML_HEIF_BURST_DRAINED, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return false;
+    ssize_t length = read(fd, &drained, sizeof(drained));
+    close(fd);
+    if (length != sizeof(drained) || drained != pending.burst_wall)
+        return false;
+
+    unsigned char *group = stock_capture_group();
+    if (!group || group != pending.group)
+        return false;
+    if (stock_capture_idle(group))
+        return false;
+    void *looper, *finish_timer;
+    uint32_t operation;
+    unsigned char busy;
+    int (*send)(void *, unsigned long, unsigned long, void *) =
+        dlsym(RTLD_DEFAULT, "looper_message_send_and_wait");
+    if (!known_symbol((const void *)send, DCAM_BASE, 0x57470) ||
+        !read_stock(group + 0x250, &looper, sizeof(looper)) || !looper ||
+        !read_stock(group + 0x40c, &operation, sizeof(operation)) || operation == 0x16 ||
+        !read_stock(group + 0x414, &busy, sizeof(busy)) || busy != 1 ||
+        !read_stock(group + 0x448, &finish_timer, sizeof(finish_timer)) || finish_timer)
+        return false;
+
+    /* The native final JPEG callback clears its counter and flags, then
+     * schedules capture-finished on the stream group's own looper. Here
+     * the matching receipt accounts for the last NV21 and Bayer buffers. */
+    uint32_t zero = 0;
+    struct iovec local[] = {{&zero, 4}, {&zero, 1}, {&zero, 1}};
+    struct iovec remote[] = {{group + 0x43c, 4}, {group + 0x420, 1}, {group + 0x414, 1}};
+    if (process_vm_writev(getpid(), local, 3, remote, 3, 0) != 6)
+        return false;
+    unlink(ML_HEIF_BURST_DRAINED);
+    return send(looper, 0xc8c, 0, NULL) == 0;
+}
 
 static int64_t finish_direct_capture(void *unused, unsigned removed)
 {
@@ -1094,6 +1168,8 @@ static int64_t finish_direct_capture(void *unused, unsigned removed)
     uint64_t now = clock_ns(CLOCK_BOOTTIME);
     if (ml_heif_direct_shutter_active() && now && now < pending.deadline)
         return 50000;
+    if (pending.burst_wall && !ml_heif_direct_shutter_active() && complete_stock_burst())
+        goto stop;
 
     /* Both the event and publication run on the original still looper.
      * Recheck the two native owners before sending an event after a delay. */
@@ -1221,6 +1297,9 @@ int cs_comm_still_topmode_start_capture(void *still, unsigned use, unsigned coun
         return -EAGAIN;
     if (pending.still)
         return -EBUSY;
+    unsigned char *group = stock_capture_group();
+    if (!stock_capture_idle(group))
+        return -EBUSY;
 
     struct ml_heif_burst_plan burst = take_burst_intent();
     if (timed && !burst.wall_ns)
@@ -1280,6 +1359,8 @@ int cs_comm_still_topmode_start_capture(void *still, unsigned use, unsigned coun
     pending.mode = pointer_at(still, 0x10);
     pending.source = direct_source;
     pending.generation = atomic_load(&graph_generation);
+    pending.group = group;
+    pending.burst_wall = burst.wall_ns;
     pending.event = event;
     pending.publish = publish;
     pending.deadline = boot + (raw && burst.wall_ns ? UINT64_C(42000000000) : UINT64_C(22000000000));

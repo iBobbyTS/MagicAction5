@@ -77,6 +77,21 @@ class HeifJpegCleanupTest(unittest.TestCase):
                 self.assertEqual(heif.wait_for_live_spool(35), (12, 13, 35))
             self.assertFalse(video.exists())
 
+    def test_live_failure_only_ends_the_matching_shutter(self):
+        with tempfile.TemporaryDirectory() as folder:
+            video = Path(folder) / "live.heic.frames"
+            failure = video.with_name("live.heic.failure")
+            failure.write_bytes(b"34 encoder-discontinuity\n")
+            failure.chmod(0o600)
+            reports = []
+            with (patch.object(heif, "HEIC_READY", video),
+                  patch.object(heif, "spool_header", side_effect=[FileNotFoundError, (10, 11, 35)])):
+                self.assertEqual(heif.wait_for_live_spool(35, reports.append), (10, 11, 35))
+            self.assertEqual(reports, [])
+            with patch.object(heif, "HEIC_READY", video):
+                self.assertIsNone(heif.wait_for_live_spool(34, reports.append))
+            self.assertIn("encoder-discontinuity", reports[0])
+
     def test_live_pause_drains_video_before_encoding_and_clears_after_failure(self):
         with tempfile.TemporaryDirectory() as folder:
             marker = Path(folder) / "live.heic.encoding"
