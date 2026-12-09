@@ -9,7 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/vfs.h>
+#include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -47,18 +47,27 @@ int ml_heif_direct_raw_open(const struct ml_heif_direct_layout *layout)
     int nv21 = open(ML_HEIF_NATIVE_DISK_FRAME, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (nv21 < 0)
         return -errno;
+    struct statvfs volume;
     uint64_t mount = ml_heif_disk_mount(nv21);
+    int status = fstatvfs(nv21, &volume) ? -errno : 0;
     close(nv21);
     if (!mount)
         return -EAGAIN;
+    if (status)
+        return status;
+    size_t needed = HEADER + aligned((size_t)layout->width * layout->height * 2);
+    if (!volume.f_frsize || volume.f_bavail < (needed + volume.f_frsize - 1) / volume.f_frsize)
+        return -ENOSPC;
+
+    /* exFAT has no fallocate support. Let O_DIRECT grow the file while
+     * writing Bayer data so glibc does not zero-fill it before the shutter. */
     int fd = open(ML_HEIF_DIRECT_RAW, O_CREAT | O_EXCL | O_WRONLY | O_DIRECT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0)
         return -errno;
-    if (ml_heif_disk_mount(fd) != mount ||
-        posix_fallocate(fd, 0, HEADER + aligned((size_t)layout->width * layout->height * 2))) {
+    if (ml_heif_disk_mount(fd) != mount) {
         close(fd);
         unlink(ML_HEIF_DIRECT_RAW);
-        return -ENOSPC;
+        return -EAGAIN;
     }
     return fd;
 }
@@ -83,7 +92,7 @@ int ml_heif_direct_raw_write(int fd, const unsigned char *pixels, size_t size,
         return -EINVAL;
     struct stat disk, current;
     if (fstat(fd, &disk) || !S_ISREG(disk.st_mode) ||
-        disk.st_size != (off_t)(HEADER + aligned(extent)) || lstat(ML_HEIF_DIRECT_RAW, &current) ||
+        disk.st_size != 0 || lstat(ML_HEIF_DIRECT_RAW, &current) ||
         disk.st_ino != current.st_ino || disk.st_dev != current.st_dev)
         return -EAGAIN;
 
@@ -119,6 +128,8 @@ int ml_heif_direct_raw_write(int fd, const unsigned char *pixels, size_t size,
     free(slice);
     if (result || fdatasync(fd))
         return result ? result : -EIO;
+    if (fstat(fd, &disk) || disk.st_size != (off_t)(HEADER + aligned(extent)))
+        return -EIO;
 
     struct raw_frame frame = {stamp, width, height, disk.st_dev, disk.st_ino, ml_heif_disk_mount(fd)};
     if (!frame.mount || !ml_heif_direct_shutter_active())
