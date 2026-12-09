@@ -1,8 +1,11 @@
 /* Stock AC204 photo graph and ordinary single-shot dispatcher. */
 #define _GNU_SOURCE
+#include "heif_burst.h"
 #include "heif_native_capture.h"
 #include "heif_direct_layout.h"
 #include "heif_direct_raw.h"
+#include "heif_raw_blocks.h"
+#include "live_photo_capture.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -31,6 +34,7 @@
 #define DCF "/usr/lib/libdcam_fnm_ent2.so"
 #define DCF_NAME_BYTES 768
 #define META_LIBRARY "/usr/lib/libcamera_metadata.so.0"
+#define CAMERA_SERVER "/usr/lib/libdcam_camera_service_server.so"
 
 struct gst_api {
     void *(*parse_bin)(const char *, int, void **);
@@ -87,6 +91,13 @@ static bool capture_raw;
 static void *direct_source, *direct_jpeg, *direct_raw, *direct_yuv;
 static uintptr_t capture_owner;
 static int (*direct_capture)(void *, void *, void *, void *, void *, int, unsigned, void *);
+static void (*stop_capture_signal)(void *, const char *);
+static atomic_bool burst_signal_ready;
+static pthread_mutex_t burst_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct ml_heif_burst_plan burst_intent;
+static uint64_t burst_intent_until;
+static _Thread_local struct ml_heif_burst_plan burst_dispatch;
+static _Thread_local unsigned burst_requests;
 static const void *(*lock_metadata)(const void *);
 static int (*unlock_metadata)(const void *, const void *);
 
@@ -110,6 +121,16 @@ struct gst_map_info {
 };
 static int (*map_buffer)(void *, struct gst_map_info *, int);
 static void (*unmap_buffer)(void *, struct gst_map_info *);
+static void *(*retain_buffer)(void *);
+static void (*release_buffer)(void *);
+
+static struct {
+    pthread_mutex_t lock;
+    struct ml_heif_burst_plan plan;
+    const struct ml_heif_direct_layout *layout;
+    void *queue[3];
+    unsigned next, end, retained;
+} bayer = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
 
 static void *pointer_at(const void *data, size_t offset)
@@ -176,6 +197,123 @@ static bool direct_selection(bool *raw)
     if (raw)
         *raw = storage == 2;
     return true;
+}
+
+int ml_heif_direct_burst_admit(void *camera, bool live_suspended)
+{
+    if (access(ML_HEIF_NATIVE_ENABLE, F_OK))
+        return 0;
+    struct { uint32_t duration; uint8_t count; } settings = {0};
+    int (*get_burst)(void *, void *) = dlsym(RTLD_NEXT, "cam_event_handler_get_burst_param");
+    uintptr_t base;
+    if (!camera || !caller_is(CAMERA_SERVER, (const void *)get_burst, 0xdaf90, &base) ||
+        get_burst(camera, &settings))
+        return -EAGAIN;
+    if (settings.count == 1 && !settings.duration)
+        return 0;
+    bool raw;
+    uint64_t now = clock_ns(CLOCK_MONOTONIC);
+    if (!now || settings.count < 2 || settings.count > ML_HEIF_BURST_MAX ||
+        (settings.duration != 1000 && settings.duration != 3000) ||
+        !atomic_load(&native_direct_ready) || !atomic_load(&burst_signal_ready) ||
+        !direct_selection(&raw) || (raw && (!retain_buffer || !release_buffer)) ||
+        (!live_suspended && !access(ML_LIVE_ENABLE, F_OK)) ||
+        !access(ML_HEIF_NATIVE_STAMP, F_OK))
+        return -EAGAIN;
+
+    pthread_mutex_lock(&result_lock);
+    const struct ml_heif_direct_layout *layout = direct_layout;
+    pthread_mutex_unlock(&result_lock);
+    if (!layout)
+        return -EAGAIN;
+    struct ml_heif_burst_plan plan = {
+        .wall_ns = clock_ns(CLOCK_REALTIME), .width = layout->width, .height = layout->height,
+        .count = settings.count, .interval_ms = settings.duration / (settings.count - 1),
+        .storage = raw ? 2 : 1,
+    };
+    if (!ml_heif_burst_wait_for_memory(&plan))
+        return -EAGAIN;
+    plan.wall_ns = clock_ns(CLOCK_REALTIME);
+
+    pthread_mutex_lock(&burst_lock);
+    int result = -EBUSY;
+    now = clock_ns(CLOCK_MONOTONIC);
+    if (now >= burst_intent_until) {
+        burst_intent = plan;
+        burst_intent_until = now + UINT64_C(1500000000);
+        result = 0;
+    }
+    pthread_mutex_unlock(&burst_lock);
+    return result;
+}
+
+static struct ml_heif_burst_plan take_burst_intent(void)
+{
+    uint64_t now = clock_ns(CLOCK_MONOTONIC);
+    struct ml_heif_burst_plan plan = {0};
+    pthread_mutex_lock(&burst_lock);
+    if (now && now < burst_intent_until)
+        plan = burst_intent;
+    burst_intent_until = 0;
+    pthread_mutex_unlock(&burst_lock);
+    return plan;
+}
+
+int ml_heif_burst_dispatch_begin(const void *params)
+{
+    struct ml_heif_burst_plan plan = {0};
+    if (access(ML_HEIF_BURST_PLAN, F_OK))
+        return 0;
+    const unsigned char *command = params;
+    if (!ml_heif_burst_plan_read(&plan) || !access(ML_HEIF_BURST_ABORT, F_OK) ||
+        !params || command[0x14] != plan.count || number_at(params, 0x18) != plan.interval_ms ||
+        !ml_heif_direct_shutter_active() || !atomic_load(&burst_signal_ready)) {
+        ml_heif_burst_mark(ML_HEIF_BURST_ABORT);
+        ml_heif_burst_mark(ML_HEIF_BURST_DONE);
+        ml_heif_burst_mark(ML_HEIF_BURST_SUBMITTED);
+        return -EAGAIN;
+    }
+    burst_dispatch = plan;
+    burst_requests = 0;
+    return 1;
+}
+
+int ml_heif_burst_dispatch_end(int result)
+{
+    if (result || burst_requests != burst_dispatch.count) {
+        ml_heif_burst_mark(ML_HEIF_BURST_ABORT);
+        if (!burst_requests)
+            ml_heif_burst_mark(ML_HEIF_BURST_DONE);
+        if (!result)
+            result = -EIO;
+    }
+    burst_dispatch.wall_ns = 0;
+    ml_heif_burst_mark(ML_HEIF_BURST_SUBMITTED);
+    return result;
+}
+
+static int capture_burst_image(void *source, unsigned mode, unsigned count, void *metadata,
+                               unsigned flags, void *unused)
+{
+    (void)flags;
+    (void)unused;
+    if (!burst_dispatch.wall_ns)
+        return 0;
+    stop_capture_signal(source, "capture-image");
+    if (source != direct_source || mode != 1 || count != 1 ||
+        burst_requests >= burst_dispatch.count || !access(ML_HEIF_BURST_ABORT, F_OK)) {
+        ml_heif_burst_mark(ML_HEIF_BURST_ABORT);
+        return 0;
+    }
+    void *context = pointer_at(source, 0x130);
+    if (!context || number_at(context, 0x20) ||
+        !direct_capture(context, direct_jpeg, burst_dispatch.storage == 2 ? direct_raw : NULL,
+                        direct_yuv, NULL, mode, count, metadata)) {
+        ml_heif_burst_mark(ML_HEIF_BURST_ABORT);
+        return 0;
+    }
+    ++burst_requests;
+    return 1;
 }
 
 static float metadata_float(const void *packet, uint32_t tag)
@@ -259,7 +397,7 @@ static void capture_metadata(void *source, const void *metadata, void *unused)
                             "\"aperture\":%.9g,\"focal\":%.9g,\"predictive\":%.9g,"
                             "\"adrc\":%.9g,\"awb\":[%.9g,%.9g,%.9g],\"output\":\"%s\"}\n",
                         (unsigned long long)timestamp, (unsigned long long)shutter, sensitivity,
-                        (unsigned long long)wall, (unsigned long long)requested_wall,
+                            (unsigned long long)wall, (unsigned long long)requested_wall,
                         aperture, focal, predictive, adrc, r, g, b, shot_path);
             close(fd);
         }
@@ -268,16 +406,151 @@ done:
     pthread_mutex_unlock(&result_lock);
 }
 
+static void bayer_directory(char *path, size_t size, uint64_t wall)
+{
+    snprintf(path, size, ML_HEIF_BURST_RAW_DIR "%llu", (unsigned long long)wall);
+}
+
+static int stage_bayer(void *buffer, const struct ml_heif_direct_layout *layout, const char *directory, bool staged_in_ram)
+{
+    uint64_t stamp;
+    memcpy(&stamp, (const unsigned char *)buffer + 0x68, sizeof(stamp));
+    struct gst_map_info map = {0};
+    if (!stamp || buffer_memories(buffer) != 1 || !map_buffer(buffer, &map, 1))
+        return -EINVAL;
+    char temporary[160], ready[160];
+    const char *prefix = staged_in_ram ? "raw-" : "";
+    snprintf(temporary, sizeof(temporary), "%s/%s%llu.tmp", directory, prefix, (unsigned long long)stamp);
+    snprintf(ready, sizeof(ready), "%s/%s%llu.rawz", directory, prefix, (unsigned long long)stamp);
+    int result = ml_heif_burst_raw_stage(temporary, map.data, map.size, layout, ml_heif_burst_memory_available);
+    unmap_buffer(buffer, &map);
+    if (!result && (!access(ready, F_OK) || rename(temporary, ready))) {
+        unlink(temporary);
+        return -EIO;
+    }
+    return result;
+}
+
+static void *drain_bayer(void *unused)
+{
+    (void)unused;
+    const struct ml_heif_burst_plan plan = bayer.plan;
+    const struct ml_heif_direct_layout *layout = bayer.layout;
+    char directory[128];
+    bayer_directory(directory, sizeof(directory), plan.wall_ns);
+    uint64_t deadline = clock_ns(CLOCK_MONOTONIC) + UINT64_C(12000000000);
+    unsigned completed = 0;
+    bool in_ram = ml_heif_burst_compact_nv21(&plan);
+    bool aborting = false;
+    while (completed < plan.count) {
+        pthread_mutex_lock(&bayer.lock);
+        if (!ml_heif_direct_shutter_active() || !access(ML_HEIF_BURST_ABORT, F_OK) ||
+            clock_ns(CLOCK_MONOTONIC) >= deadline)
+            aborting = true;
+        void *buffer = bayer.next < bayer.end ? bayer.queue[bayer.next++ % 3] : NULL;
+        if (!buffer && aborting) {
+            bayer.plan.wall_ns = 0;
+            pthread_mutex_unlock(&bayer.lock);
+            goto done;
+        }
+        pthread_mutex_unlock(&bayer.lock);
+        if (!buffer) {
+            const struct timespec interval = {.tv_nsec = 2000000};
+            nanosleep(&interval, NULL);
+            continue;
+        }
+        uint64_t start = clock_ns(CLOCK_MONOTONIC);
+        int result = aborting ? -ECANCELED : stage_bayer(buffer, layout,
+                       in_ram ? ML_HEIF_BURST_DIR : directory, in_ram);
+        release_buffer(buffer);
+        if (!aborting && result) {
+            int fd = open(ML_HEIF_NATIVE_REJECT, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+            if (fd >= 0) {
+                dprintf(fd, "burst Bayer frame %u stage %d after %llu ms\n", completed + 1, result,
+                        (unsigned long long)((clock_ns(CLOCK_MONOTONIC) - start) / UINT64_C(1000000)));
+                close(fd);
+            }
+            ml_heif_burst_mark(ML_HEIF_BURST_ABORT);
+            aborting = true;
+        }
+        pthread_mutex_lock(&bayer.lock);
+        --bayer.retained;
+        pthread_mutex_unlock(&bayer.lock);
+        ++completed;
+    }
+    pthread_mutex_lock(&bayer.lock);
+    bayer.plan.wall_ns = 0;
+    pthread_mutex_unlock(&bayer.lock);
+done:
+    if (aborting)
+        ml_heif_burst_mark(ML_HEIF_BURST_ABORT);
+    ml_heif_burst_mark(ML_HEIF_BURST_RAW_DONE);
+    return NULL;
+}
+
+static bool start_bayer(const struct ml_heif_burst_plan *plan, const struct ml_heif_direct_layout *layout)
+{
+    pthread_mutex_lock(&bayer.lock);
+    if (bayer.plan.wall_ns) {
+        pthread_mutex_unlock(&bayer.lock);
+        return false;
+    }
+    char directory[128];
+    bayer_directory(directory, sizeof(directory), plan->wall_ns);
+    if (mkdir(directory, 0700)) {
+        pthread_mutex_unlock(&bayer.lock);
+        return false;
+    }
+    char nv21[128] = {0};
+    if (ml_heif_burst_compact_nv21(plan)) {
+        snprintf(nv21, sizeof(nv21), ML_HEIF_BURST_NV21_DIR "%llu", (unsigned long long)plan->wall_ns);
+        if (mkdir(nv21, 0700)) {
+            rmdir(directory);
+            pthread_mutex_unlock(&bayer.lock);
+            return false;
+        }
+    }
+    bayer.plan = *plan;
+    bayer.layout = layout;
+    bayer.next = bayer.end = bayer.retained = 0;
+    pthread_t worker;
+    int error = pthread_create(&worker, NULL, drain_bayer, NULL);
+    if (error) {
+        bayer.plan.wall_ns = 0;
+        rmdir(directory);
+        if (nv21[0])
+            rmdir(nv21);
+    } else {
+        pthread_detach(worker);
+    }
+    pthread_mutex_unlock(&bayer.lock);
+    return !error;
+}
+
 static int drop_direct_raw(void *pad, void *info, void *unused)
 {
     (void)pad;
     (void)unused;
     if (!ml_heif_direct_shutter_active())
         return 1;
+    void *buffer = probe_buffer(info);
+    pthread_mutex_lock(&bayer.lock);
+    if (bayer.plan.wall_ns) {
+        unsigned limit = bayer.plan.width > 4000 ? 2 : 3;
+        if (!buffer || bayer.retained >= limit || bayer.end >= bayer.plan.count ||
+            !access(ML_HEIF_BURST_ABORT, F_OK)) {
+            ml_heif_burst_mark(ML_HEIF_BURST_ABORT);
+        } else {
+            bayer.queue[bayer.end++ % 3] = retain_buffer(buffer);
+            ++bayer.retained;
+        }
+        pthread_mutex_unlock(&bayer.lock);
+        return 0;
+    }
+    pthread_mutex_unlock(&bayer.lock);
     int fd = atomic_exchange(&raw_output, -1);
     if (fd < 0)
         return 0;
-    void *buffer = probe_buffer(info);
     struct gst_map_info map = {0};
     int result = -EINVAL;
     if (buffer && buffer_memories(buffer) == 1 && map_buffer(buffer, &map, 1)) {
@@ -309,7 +582,7 @@ static void prepare_direct_capture(uintptr_t base, void *owner, void *source, vo
     lock_metadata = dlsym(metadata, "_ZNK7android8hardware6camera6common4V1_06helper14CameraMetadata10getAndLockEv");
     unlock_metadata = dlsym(metadata, "_ZNK7android8hardware6camera6common4V1_06helper14CameraMetadata6unlockEPK15camera_metadata");
     find_metadata = dlsym(metadata, "find_camera_metadata_ro_entry");
-    unsigned long (*connect)(void *, const char *, void (*)(void *, const void *, void *),
+    unsigned long (*connect)(void *, const char *, void (*)(void),
                              void *, void *, int) = dlsym(RTLD_DEFAULT, "g_signal_connect_data");
     unsigned long (*find_handler)(void *, unsigned, unsigned, unsigned, void *, void *, void *) =
         dlsym(RTLD_DEFAULT, "g_signal_handler_find");
@@ -322,6 +595,8 @@ static void prepare_direct_capture(uintptr_t base, void *owner, void *source, vo
     buffer_memories = dlsym(RTLD_DEFAULT, "gst_buffer_n_memory");
     map_buffer = dlsym(RTLD_DEFAULT, "gst_buffer_map");
     unmap_buffer = dlsym(RTLD_DEFAULT, "gst_buffer_unmap");
+    retain_buffer = dlsym(RTLD_DEFAULT, "gst_mini_object_ref");
+    release_buffer = dlsym(RTLD_DEFAULT, "gst_mini_object_unref");
     Dl_info loc;
     if (!capture || !lock_metadata || !unlock_metadata || !find_metadata || !connect || !find_handler ||
         !add_probe || !quark || !get_data || !set_data
@@ -352,8 +627,14 @@ static void prepare_direct_capture(uintptr_t base, void *owner, void *source, vo
     direct_yuv = yuv;
     direct_capture = capture;
     if (!find_handler(source, 1u << 3, 0, 0, NULL, (void *)capture_metadata, NULL) &&
-        !connect(source, "result-metadata", capture_metadata, NULL, NULL, 0))
+        !connect(source, "result-metadata", (void (*)(void))capture_metadata, NULL, NULL, 0))
         direct_capture = NULL;
+    stop_capture_signal = dlsym(RTLD_DEFAULT, "g_signal_stop_emission_by_name");
+    /* The pinned djiqmmfsrc capture-image action has a RUN_LAST stock
+     * handler. An ordinary handler can take just our scoped burst frames. */
+    atomic_store(&burst_signal_ready, direct_capture && stop_capture_signal &&
+        (find_handler(source, 1u << 3, 0, 0, NULL, (void *)capture_burst_image, NULL) ||
+         connect(source, "capture-image", (void (*)(void))capture_burst_image, NULL, NULL, 0)));
     pthread_mutex_unlock(&result_lock);
 done:
     if (metadata)
@@ -596,6 +877,7 @@ int gst_frwk_update_pipeline_state(void *pipeline, void *context, int state)
         return 0;
     if (state == 1 && owns_still_graph(pipeline)) {
         atomic_store(&native_direct_ready, false);
+        atomic_store(&burst_signal_ready, false);
         atomic_fetch_add(&graph_generation, 1);
         unlink(ML_HEIF_DIRECT_APP);
         int result = stock(pipeline, context, state);
@@ -607,6 +889,7 @@ int gst_frwk_update_pipeline_state(void *pipeline, void *context, int state)
     if (state != 2 || !caller_is(BASE, caller, CAPTURE_READY, &base))
         return stock(pipeline, context, state);
     atomic_store(&native_direct_ready, false);
+    atomic_store(&burst_signal_ready, false);
     atomic_fetch_add(&graph_generation, 1);
     unlink(ML_HEIF_DIRECT_APP);
     pthread_mutex_lock(&result_lock);
@@ -894,6 +1177,23 @@ static void cancel_shutter(uint64_t wall)
     }
 }
 
+static bool publish_burst_plan(const struct ml_heif_burst_plan *plan)
+{
+    if (mkdir(ML_HEIF_BURST_DIR, 0700))
+        return false;
+    const char temporary[] = ML_HEIF_BURST_DIR "/plan.tmp";
+    int fd = open(temporary, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+    bool ready = false;
+    if (fd >= 0) {
+        bool written = write(fd, plan, sizeof(*plan)) == sizeof(*plan);
+        ready = !close(fd) && written && !link(temporary, ML_HEIF_BURST_PLAN);
+        unlink(temporary);
+    }
+    if (!ready)
+        rmdir(ML_HEIF_BURST_DIR);
+    return ready;
+}
+
 __attribute__((visibility("default"), noinline))
 int cs_comm_still_topmode_start_capture(void *still, unsigned use, unsigned count)
 {
@@ -907,12 +1207,21 @@ int cs_comm_still_topmode_start_capture(void *still, unsigned use, unsigned coun
     bool direct = direct_selection(&raw);
     if (!atomic_load(&native_direct_ready))
         return stock(still, use, count);
-    if (!direct || !still || use || count || !caller_is(TOPMODE, caller, 0x61220, &base) ||
-        !known_symbol((const void *)stock, TOPMODE, 0xc910))
+    if (!direct || !still || !known_symbol((const void *)stock, TOPMODE, 0xc910))
+        return -EAGAIN;
+    bool ordinary = !use && !count && caller_is(TOPMODE, caller, 0x61220, &base);
+    bool timed = !use && count == 1 &&
+                 (caller_is(TOPMODE, caller, 0x61fcc, &base) ||
+                  caller_is(TOPMODE, caller, 0x625d0, &base) ||
+                  caller_is(TOPMODE, caller, 0x62e80, &base));
+    if (!ordinary && !timed)
         return -EAGAIN;
     if (pending.still)
         return -EBUSY;
 
+    struct ml_heif_burst_plan burst = take_burst_intent();
+    if (timed && !burst.wall_ns)
+        return -EAGAIN;
     const void *owner = pointer_at((void *)capture_owner, 0);
     const struct ml_heif_direct_layout *layout = direct_layout;
     if (!layout || !owner || pointer_at(owner, 0x38) != direct_source ||
@@ -934,6 +1243,9 @@ int cs_comm_still_topmode_start_capture(void *still, unsigned use, unsigned coun
         !known_symbol((const void *)event, "/usr/lib/libdcam_state_util.so", 0x2120) ||
         !known_symbol((const void *)publish, "/usr/lib/libdcam_topmode_comm.so", 0xbb50))
         return -EIO;
+    if (burst.wall_ns && ((burst.storage == 2) != raw || layout->width != burst.width || layout->height != burst.height ||
+                          !atomic_load(&burst_signal_ready) || !ml_heif_burst_fits(&burst)))
+        return -EAGAIN;
     int reserved = ml_heif_request_direct_shutter();
     if (reserved != 1)
         return reserved < 0 ? reserved : -EAGAIN;
@@ -943,7 +1255,7 @@ int cs_comm_still_topmode_start_capture(void *still, unsigned use, unsigned coun
         cancel_shutter(wall);
         return -EAGAIN;
     }
-    if (raw) {
+    if (raw && !burst.wall_ns) {
         int fd = ml_heif_direct_raw_open(layout);
         if (fd < 0) {
             cancel_shutter(wall);
@@ -954,9 +1266,10 @@ int cs_comm_still_topmode_start_capture(void *still, unsigned use, unsigned coun
     }
     pthread_mutex_lock(&result_lock);
     memcpy(shot_path, path, sizeof(shot_path));
-    requested_wall = wall;
+    requested_wall = burst.wall_ns ? burst.wall_ns : wall;
     capture_raw = raw;
-    observe_until = now + (layout->width > 4000 ? UINT64_C(8000000000) : UINT64_C(2500000000));
+    observe_until = now + (burst.wall_ns || layout->width > 4000 ?
+                           UINT64_C(8000000000) : UINT64_C(2500000000));
     pthread_mutex_unlock(&result_lock);
 
     pending.still = still;
@@ -966,13 +1279,28 @@ int cs_comm_still_topmode_start_capture(void *still, unsigned use, unsigned coun
     pending.generation = atomic_load(&graph_generation);
     pending.event = event;
     pending.publish = publish;
-    pending.deadline = boot + UINT64_C(22000000000);
+    pending.deadline = boot + (raw && burst.wall_ns ? UINT64_C(42000000000) : UINT64_C(22000000000));
     void *completion = pending.tree && pending.mode ?
                        timer(50000, finish_direct_capture, NULL) : NULL;
     if (!completion) {
         pending.still = NULL;
         cancel_shutter(wall);
         return -EIO;
+    }
+    if (burst.wall_ns) {
+        if (!publish_burst_plan(&burst)) {
+            remove_timer(completion);
+            pending.still = NULL;
+            cancel_shutter(wall);
+            return -EAGAIN;
+        }
+        int result = raw && !start_bayer(&burst, layout) ? -EAGAIN : stock(still, use, count);
+        if (result) {
+            ml_heif_burst_mark(ML_HEIF_BURST_ABORT);
+            ml_heif_burst_mark(ML_HEIF_BURST_DONE);
+            ml_heif_burst_mark(ML_HEIF_BURST_SUBMITTED);
+        }
+        return result;
     }
     if (!direct_capture(context, direct_jpeg, direct_raw, direct_yuv, NULL, 1, 1, NULL)) {
         remove_timer(completion);

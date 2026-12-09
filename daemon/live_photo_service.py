@@ -22,6 +22,7 @@ else:
 RUNTIME = Path("/run/magiclapse-photo")
 ENABLE = RUNTIME / "live.enabled"
 LOADED = RUNTIME / "live.pid"
+BURST = RUNTIME / "live.burst"
 WARM = RUNTIME / "live.warm"
 FAILED = RUNTIME / "live.failed"
 ACTIVE = RUNTIME / "live.encoder"
@@ -43,6 +44,14 @@ def live_photo_ready():
                 and MUX.is_file())
     except (OSError, ValueError):
         return False
+
+
+def live_photo_burst_selection():
+    try:
+        value = BURST.read_bytes()
+    except OSError:
+        return None
+    return {b"0": False, b"1": True}.get(value)
 
 
 def enable_live_photo(enable):

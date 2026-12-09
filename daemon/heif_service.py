@@ -55,6 +55,11 @@ DIRECT_RAW = DISK_FRAME.with_name("direct.raw16")
 DIRECT_RAW_FRAME = NATIVE / "direct-raw.frame"
 DIRECT_GAIN = NATIVE / "direct-gain.bin"
 DIRECT_RAW_PROFILE = NATIVE / "direct-raw-profile.json"
+BURST = NATIVE / "burst"
+BURST_HEADROOM = NATIVE / "burst.headroom"
+BURST_PLAN = struct.Struct("<QIIIIII")
+BURST_MEMORY_REQUEST = struct.Struct("<III")
+BURST_TILE_NAME = re.compile(r"([0-9]{2})-([0-9]{1,20})\.tiles")
 RAW_FRAME = struct.Struct("<QIIQQQ")
 RAW_GAIN = struct.Struct("<Q663f")
 DISK_TICKET = struct.Struct("<8sQQQQ")
@@ -229,16 +234,18 @@ def direct_photo(dimensions):
             raise ValueError("HEIC 直出曝光回执无效")
         if record.get("timestamp_ns") != timestamp:
             continue
-        name = record.get("output")
-        if not isinstance(name, str):
-            raise ValueError("HEIC 直出文件名无效")
-        output = Path(name)
-        if (not output.is_absolute() or output.parent not in media_folders()
-                or output.parent.name == "DCIM" or output.suffix != ".HEIC"
-                or not STOCK_NAME.fullmatch(output.with_suffix(".JPG").name)):
-            raise ValueError("HEIC 直出文件名无效")
-        return output, record
+        return direct_photo_path(record.get("output"), set(media_folders())), record
     return None
+
+
+def direct_photo_path(name, folders):
+    if not isinstance(name, str):
+        raise ValueError("HEIC 直出文件名无效")
+    output = Path(name)
+    if (not output.is_absolute() or output.parent not in folders or output.parent.name == "DCIM"
+            or output.suffix != ".HEIC" or not STOCK_NAME.fullmatch(output.with_suffix(".JPG").name)):
+        raise ValueError("HEIC 直出文件名无效")
+    return output
 
 
 def capture_exif_fields(record):
@@ -260,9 +267,16 @@ def capture_exif_fields(record):
     fields = {0x829a: rational(Fraction(exposure, 1_000_000_000)),
               0x8827: (3, 1, struct.pack("<H", iso))}
     before, after = record.get("requested_wall_ns"), record.get("received_wall_ns")
-    if (type(before) is int and type(after) is int and
-            0 < before <= after <= 0x7fffffffffffffff and before // 1_000_000_000 == after // 1_000_000_000):
-        capture = datetime.fromtimestamp(before // 1_000_000_000).astimezone()
+    frame_wall = record.get("frame_wall_ns")
+    if type(frame_wall) is int and 0 < frame_wall < 0x7fffffffffffffff:
+        fields[0x9291] = ascii_field(f"{frame_wall % 1_000_000_000:09}")
+    elif (type(before) is int and type(after) is int and
+          0 < before <= after <= 0x7fffffffffffffff and before // 1_000_000_000 == after // 1_000_000_000):
+        frame_wall = before
+    else:
+        frame_wall = None
+    if frame_wall is not None:
+        capture = datetime.fromtimestamp(frame_wall // 1_000_000_000).astimezone()
         fields[0x9003] = ascii_field(capture.strftime("%Y:%m:%d %H:%M:%S"))
         offset = capture.strftime("%z")
         fields[0x9011] = ascii_field(offset[:3] + ":" + offset[3:])
@@ -1012,6 +1026,268 @@ def publish_direct_heic(frame, output, dimensions, record, live_timing, *, raw_r
     return destination
 
 
+def direct_burst_frames(directory, wall, count, metadata, folders):
+    """Pair the queued images by sensor timestamp before assigning DCF suffixes."""
+    queued = {}
+    timestamps = set()
+    # Scratch files are on the internal exFAT mount, which reports the mount mode.
+    for path in directory.iterdir():
+        match = BURST_TILE_NAME.fullmatch(path.name)
+        if not match:
+            continue
+        index, timestamp = map(int, match.groups())
+        info = path.lstat()
+        if (not 1 <= index <= count or index in queued or not timestamp or timestamp in timestamps
+                or not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()):
+            raise ValueError("HEIC 连拍帧无效")
+        if not 0 < info.st_size <= 65 * 1024**2:
+            raise ValueError("HEIC 连拍压缩帧尺寸无效")
+        queued[index] = (timestamp, path)
+        timestamps.add(timestamp)
+    if len(queued) != count:
+        return None
+
+    records = {}
+    for line in metadata.split(b"\n")[:-1]:
+        record = json.loads(line)
+        if not isinstance(record, dict):
+            raise ValueError("HEIC 连拍曝光回执无效")
+        timestamp = record.get("timestamp_ns")
+        if type(timestamp) is int and timestamp in timestamps and record.get("requested_wall_ns") == wall:
+            records.setdefault(timestamp, record)
+    if len(records) != count:
+        return None
+
+    # The sensor has its own clock offset. Anchor the exposure series to the
+    # result callback with the least observed delivery delay and keep the
+    # true sensor spacing across a wall-clock second boundary.
+    ordered = sorted(queued.values())
+    offsets = []
+    for timestamp, _ in ordered:
+        received = records[timestamp].get("received_wall_ns")
+        if type(received) is not int or not wall <= received <= wall + 8_000_000_000:
+            raise ValueError("HEIC 连拍帧到达时间无效")
+        offsets.append(received - timestamp)
+    offset = min(offsets)
+    if ordered[0][0] + offset < wall - 100_000_000:
+        raise ValueError("HEIC 连拍传感器时间无效")
+    offset = max(offset, wall - ordered[0][0])
+
+    result = []
+    for index, (timestamp, path) in enumerate(ordered, 1):
+        record = records[timestamp]
+        output = direct_photo_path(record.get("output"), folders)
+        record["frame_wall_ns"] = timestamp + offset
+        output = output.with_name(f"{output.stem}_{index:03d}.HEIC")
+        result.append((path, output, record))
+    if len({record["output"] for _, _, record in result}) != 1:
+        raise ValueError("HEIC 连拍帧来自不同拍摄组")
+    return result
+
+
+def save_direct_burst(mode, started, log):
+    plan = direct_receipt(BURST / "plan", BURST_PLAN.size)
+    if len(plan) != BURST_PLAN.size or not direct_shutter_active():
+        raise ValueError("HEIC 连拍票据无效")
+    wall, width, height, count, interval, storage, reserved = BURST_PLAN.unpack(plan)
+    dimensions = width, height
+    # Linux timestamps a new inode with its coarse realtime clock. Its mtime
+    # can precede the higher-resolution request time by a scheduler tick.
+    if (mode != (width, height, 2, storage) or storage not in (1, 2) or reserved or not 2 <= count <= 30 or not 100 <= interval <= 1000
+            or not -50_000_000 <= started - wall <= 2_000_000_000):
+        raise ValueError(f"HEIC 连拍规格无效 ({mode}, {width}×{height}, {count}×{interval}ms, "
+                         f"票据偏移 {(started - wall) / 1e6:.2f}ms)")
+    args = [sys.executable, "-I", "-B", str(WORKER)]
+    spec = [str(PACKER), str(width), str(height), str(count)]
+    if storage == 2:
+        spec.append("raw")
+    with tempfile.TemporaryDirectory(prefix=".ml-burst-", dir=DISK_FRAME.parent) as work:
+        scratch = Path(work)
+        compact = storage == 2 and ((width > 4000 and count >= 6) or (width == 3648 and count == 30))
+        if compact:
+            # Both streams stage compactly before hardware encoding starts.
+            spill_burst_raw_pair(args, spec, Path(work), wall)
+            wait_for_native_encoder(dimensions, storage, log)
+            spill = burst_nv21_directory(wall)
+            run_burst_worker(args + ["--encode-spilled-tiles", str(spill), work, *spec], scratch)
+        elif width > 4000 and count == 9:
+            spill = scratch / "nv21"
+            spill.mkdir()
+            run_burst_worker(args + ["--spill-burst-frames", str(BURST), str(spill), *spec], scratch)
+            wait_for_native_encoder(dimensions, storage, log)
+            run_burst_worker(args + ["--encode-spilled-tiles", str(spill), work, *spec], scratch)
+        else:
+            run_burst_worker(args + ["--encode-burst-tiles", str(BURST), work, *spec], scratch)
+        deadline = time.monotonic() + (5 if storage == 2 else 1)
+        while time.monotonic() < deadline:
+            if (BURST / "submitted").exists() and (BURST / "capture.done").exists():
+                if (BURST / "abort").exists():
+                    break
+                try:
+                    metadata = direct_receipt(DIRECT_METADATA, 96 * 1024)
+                except FileNotFoundError:
+                    metadata = b""
+                frames = direct_burst_frames(scratch, wall, count, metadata, set(media_folders()))
+                if frames and (storage == 1 or (BURST / "raw.done").exists()):
+                    raw = burst_raw_directory(wall) if storage == 2 else None
+                    publish_direct_burst(args, spec, scratch, frames, log, raw=raw, dimensions=dimensions)
+                    return
+            time.sleep(.025)
+        reason = REJECT.read_text().strip() if REJECT.exists() else "未收齐相机帧或曝光回执"
+        raise RuntimeError(f"HEIC 连拍失败 ({reason})")
+
+
+def spill_burst_raw_pair(args, spec, work, wall):
+    commands = {"--spill-bayer-blocks": burst_raw_directory(wall),
+                "--spill-compact-nv21": burst_nv21_directory(wall)}
+    with (work / "capture-spill.log").open("wb") as trace:
+        workers = []
+        try:
+            for action, destination in commands.items():
+                workers.append(subprocess.Popen(args + [action, str(BURST), str(destination), *spec],
+                                                stdin=subprocess.DEVNULL, stdout=trace, stderr=trace))
+            deadline = time.monotonic() + 12
+            while not all((BURST / name).exists() for name in ("submitted", "capture.done", "raw.done")):
+                if ((BURST / "abort").exists() or time.monotonic() >= deadline or
+                        any(worker.poll() not in (None, 0) for worker in workers)):
+                    raise RuntimeError("HEIC+RAW 连拍未收齐曝光数据")
+                time.sleep(.025)
+            if (BURST / "abort").exists() or any(worker.wait(timeout=7) for worker in workers):
+                raise RuntimeError("HEIC+RAW 连拍暂存失败")
+        finally:
+            for worker in workers:
+                if worker.poll() is None:
+                    worker.kill()
+                    worker.wait(timeout=2)
+
+
+def run_burst_worker(arguments, scratch):
+    # Use a separate process for GStreamer and a file for firmware logs.
+    trace = scratch / "worker.log"
+    with trace.open("wb") as output:
+        result = subprocess.run(arguments, stdin=subprocess.DEVNULL, stdout=output, stderr=output, timeout=19)
+    if result.returncode:
+        with trace.open("rb") as output:
+            output.seek(max(0, trace.stat().st_size - 4096))
+            lines = output.read().decode(errors="replace").splitlines()
+        raise RuntimeError(lines[-1] if lines else f"HEIC burst worker exited {result.returncode}")
+
+
+def burst_nv21_directory(wall):
+    return DISK_FRAME.parent / f".nv21-burst-{wall}"
+
+
+def burst_raw_directory(wall):
+    return DISK_FRAME.parent / f".raw-burst-{wall}"
+
+
+def stage_burst_dngs(destination, frames, directory, dimensions):
+    raw_names = {f"{record['timestamp_ns']}.rawz" for _, _, record in frames}
+    if {path.name for path in directory.iterdir()} != raw_names:
+        raise ValueError("DNG 连拍的 Bayer 数量或传感器时间戳错误")
+    receipts = direct_receipt(DIRECT_GAIN, 768 * 1024)
+    gains = {}
+    for stamp, *grid in RAW_GAIN.iter_unpack(receipts):
+        gains.setdefault(stamp, grid)
+    calibration = heif_dng.parse_calibration(direct_receipt(DIRECT_RAW_PROFILE, 4096))
+    restore = ctypes.CDLL(str(PACKER)).ml_heif_restore_raw_blocks
+    restore.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_size_t]
+    restore.restype = ctypes.c_int
+    extent = math.prod(dimensions) * 2
+    for frame, _, record in frames:
+        stamp = record["timestamp_ns"]
+        if stamp not in gains:
+            raise ValueError("DNG 连拍缺少本帧镜头增益")
+        fd = os.open(directory / f"{stamp}.rawz", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source, (destination / frame.with_suffix(".DNG").name).open("xb") as output:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or not 0 < info.st_size <= extent + 1024**2):
+                raise ValueError("DNG 连拍的 Bayer 暂存无效")
+            if restore(fd, output.fileno(), extent):
+                raise ValueError("DNG 连拍的 Bayer 恢复失败")
+            heif_dng.write_header(output.fileno(), dimensions, record, capture_exif_fields(record),
+                                 calibration, gains[stamp])
+            if hasattr(os, "posix_fadvise"):
+                os.posix_fadvise(source.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                os.posix_fadvise(output.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+
+def publish_direct_burst(args, spec, scratch, frames, log, *, raw, dimensions):
+    parent = frames[0][1].parent
+    for frame, output, record in frames:
+        if (output.parent != parent or os.path.lexists(output) or
+                (raw is not None and os.path.lexists(output.with_suffix(".DNG")))):
+            raise ValueError("HEIC 连拍目标文件已存在或目录发生变化")
+        with frame.with_suffix(".tiff").open("xb") as exif:
+            exif.write(capture_result_tiff(record))
+    with tempfile.TemporaryDirectory(prefix=".ml-heic-", dir=parent) as destination:
+        run_burst_worker(args + ["--pack-burst-tiles", str(scratch), destination, *spec], scratch)
+        stage = Path(destination)
+        if raw is not None:
+            stage_burst_dngs(stage, frames, raw, dimensions)
+        folder = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            for frame, output, record in frames:
+                if raw is not None:
+                    publish_staged_still(stage / frame.with_suffix(".DNG").name, folder, output.with_suffix(".DNG").name)
+                publish_staged_still(stage / frame.with_suffix(".HEIC").name, folder, output.name)
+                log(f"HEIC 连拍 {output.name} sensor_ns={record['timestamp_ns']}")
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+
+
+def finish_direct_burst():
+    abort = BURST / "abort"
+    try:
+        fd = os.open(abort, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        os.close(fd)
+    # Keep the admission receipt until the stock scheduler has left the
+    # group. Otherwise a late dispatcher could fall through to stock JPEG.
+    raw = None
+    try:
+        wall, _, _, _, _, storage, _ = BURST_PLAN.unpack(direct_receipt(BURST / "plan", BURST_PLAN.size))
+        if storage == 2:
+            raw = burst_raw_directory(wall)
+    except (FileNotFoundError, struct.error):
+        pass
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        if (BURST / "submitted").exists() and (raw is None or not raw.exists() or (BURST / "raw.done").exists()):
+            break
+        time.sleep(.05)
+    if raw is not None and (BURST / "raw.done").exists():
+        shutil.rmtree(raw, ignore_errors=True)
+        shutil.rmtree(burst_nv21_directory(wall), ignore_errors=True)
+    shutil.rmtree(BURST)
+    clear_native_heif_shot()
+
+
+def recover_burst_headroom(mode, log):
+    try:
+        request = direct_receipt(BURST_HEADROOM, BURST_MEMORY_REQUEST.size)
+    except FileNotFoundError:
+        return
+    try:
+        if len(request) != BURST_MEMORY_REQUEST.size:
+            return
+        width, height, minimum = BURST_MEMORY_REQUEST.unpack(request)
+        maximum = 1_470_000 if mode[3] == 2 and width > 4000 else 1_250_000
+        if not (mode[:3] == (width, height, 2) and mode[3] in (1, 2) and 950_000 < minimum <= maximum
+                and not STAMP.exists() and memory_available() < minimum):
+            return
+        try:
+            release_native_photo_memory((width, height), mode[3], minimum)
+        except (RuntimeError, OSError) as error:
+            log(f"HEIC 连拍准备内存: {error}")
+    finally:
+        BURST_HEADROOM.unlink(missing_ok=True)
+
+
 def watch_native_heif(log):
     last_error = None
     while True:
@@ -1037,6 +1313,14 @@ def watch_native_heif(log):
                 recent = {path: stamp for path, stamp in recent.items() if now - stamp < 30_000_000_000}
                 if STAMP.exists():
                     started, live_wall = live_shutter()
+                    if (BURST / "plan").exists():
+                        burst_mode = native_capture_mode()
+                        try:
+                            save_direct_burst(burst_mode, started, log)
+                        finally:
+                            finish_direct_burst()
+                        recent.clear()
+                        continue
                     closed = {path for path, saved in recent.items() if started <= saved}
                     shots = [path for path in closed if path.suffix == ".JPG"]
                     complete = (len(shots) == 1 and
@@ -1101,6 +1385,7 @@ def watch_native_heif(log):
                 elif ENABLED.exists():
                     if not STAMP.exists():
                         HEIC_READY.unlink(missing_ok=True)
+                        recover_burst_headroom(mode, log)
                     graph = direct_app_geometry() if mode[3] == 2 and packed == 2 else None
                     if graph and graph[0] > 4000 and memory_available() < LARGE_DIRECT_RAW_MEMORY:
                         # The app returns to idle when the old shutter receipt

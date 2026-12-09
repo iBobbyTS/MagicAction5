@@ -258,6 +258,8 @@ static void param_leave(void *self,void *sender) {
 }
 static void param_enter(void *self,void *sender) {
     ParamCard *card=param_touch_card(self,sender);
+    if((card==&param_live_card || card==&param_bracket_card)
+       && atomic_load(&ml_status.burst_blocked))return;
     if(card && param_pannel && pointer_at(self,VIEW_PARENT)==param_pannel && touch_tap(sender))
         param_ew.round_color(card->background,*param_ew.pressed);
 }
@@ -279,12 +281,14 @@ static void param_release(void *self,void *sender) {
     if(!is_normal_photo())return;
     if(card==&param_toggle_card)param_toggle();
     else if(card==&param_bracket_card) {
-        if(atomic_load(&ml_status.shoot_running) || atomic_load(&ml_status.shoot_busy)
+        if(atomic_load(&ml_status.burst_blocked) || atomic_load(&ml_status.shoot_running)
+           || atomic_load(&ml_status.shoot_busy)
            || atomic_load(&ml_status.bracket_running))return;
         atomic_fetch_add(&ml_status.param_clicks,1);
         ml_request_bracket_enable(!atomic_load(&ml_status.bracket_enabled));
     } else if(card==&param_live_card) {
-        if(atomic_load(&ml_status.shoot_running) || atomic_load(&ml_status.shoot_busy)
+        if(atomic_load(&ml_status.burst_blocked) || atomic_load(&ml_status.shoot_running)
+           || atomic_load(&ml_status.shoot_busy)
            || atomic_load(&ml_status.bracket_running))return;
         atomic_fetch_add(&ml_status.param_clicks,1);
         ml_request_live_enable(!atomic_load(&ml_status.live_enabled));
@@ -332,6 +336,10 @@ static void apply_param_text_style(void *view,ParamTextStyle style) {
     param_ew.text_color(view,style.color);
     param_ew.text_size(view,style.size);
     param_ew.text_gap(view,style.gap);
+}
+static void show_param_availability(ParamCard *card,int unavailable) {
+    param_ew.text_color(card->title,unavailable?0xff9a9a9a:param_style.title.color);
+    param_ew.text_color(card->value,unavailable?0xff9a9a9a:param_style.value.color);
 }
 static void size_param_card(ParamCard *card,ParamGrid grid,const ParamStyle *style) {
     AcRect old=bounds_of(card->view);
@@ -512,7 +520,11 @@ void inspect_interval_cards(void *p,int photo,int video,int32_t *changed) {
                     ParamCard *card=param_cards[i];
                     AcRect r=bounds_of(card->view);
                     int resize=r.x2-r.x1!=grid.w || r.y2-r.y1!=grid.h;
-                    if(resize || restyle)size_param_card(card,grid,&style);
+                    if(resize || restyle) {
+                        size_param_card(card,grid,&style);
+                        if(card==&param_live_card)param_live_shown=-1;
+                        if(card==&param_bracket_card)param_bracket_shown=-1;
+                    }
                     relayout|=resize;
                 }
                 if(restyle) {
@@ -552,27 +564,31 @@ void refresh_param_toggle(int32_t *changed) {
         param_show_state(state);
         if(changed)*changed=1;
     }
+    int burst_blocked=atomic_load(&ml_status.burst_blocked);
     if(param_bracket_card.value) {
         int frames=atomic_load(&ml_status.bracket_frames);
-        int value=!atomic_load(&ml_status.bracket_enabled)?0:
-            atomic_load(&ml_status.bracket_running)?10+frames:
+        int value=atomic_load(&ml_status.bracket_running)?10+frames:
+            burst_blocked?3:!atomic_load(&ml_status.bracket_enabled)?0:
             atomic_load(&ml_status.bracket_result)<0?2:1;
         if(value!=param_bracket_shown) {
             char progress[24];
-            const char *label=value==0?"关":value==1?"4 张":value==2?"已中止":progress;
+            static const char *labels[]={"关","4 张","已中止","不可用"};
             if(value>=10)snprintf(progress,sizeof(progress),"%d/4",frames);
-            param_ew.text_string(param_bracket_card.value,string(label));
+            param_ew.text_string(param_bracket_card.value,string(value>=10?progress:labels[value]));
+            show_param_availability(&param_bracket_card,value==3);
             param_bracket_shown=value;
             if(changed)*changed=1;
         }
     }
     if(param_live_card.value) {
-        int value=!atomic_load(&ml_status.live_enabled)?0:
+        int value=burst_blocked?4:
+            !atomic_load(&ml_status.live_enabled)?0:
             atomic_load(&ml_status.live_failed)?3:
             atomic_load(&ml_status.live_warm)?2:1;
         if(value!=param_live_shown) {
-            static const char *labels[]={"关","准备中","开","失败"};
+            static const char *labels[]={"关","准备中","开","失败","不可用"};
             param_ew.text_string(param_live_card.value,string(labels[value]));
+            show_param_availability(&param_live_card,value==4);
             param_live_shown=value;
             if(changed)*changed=1;
         }

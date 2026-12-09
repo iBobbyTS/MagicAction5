@@ -21,6 +21,12 @@ static void shooting(void *camera,int32_t value) {
         return;
     }
     if(atomic_load(&ml_status.bracket_running))return;
+    /* Read the current native selection before claiming the shutter. The UI
+     * status snapshot may still reflect the previous burst setting. */
+    if(!ml_single_photo_selected()) {
+        stock_shoot(camera,value);
+        return;
+    }
     struct timespec now;
     if(!clock_gettime(CLOCK_MONOTONIC,&now)) {
         uint64_t timestamp=(uint64_t)now.tv_sec*1000000+(uint64_t)now.tv_nsec/1000;

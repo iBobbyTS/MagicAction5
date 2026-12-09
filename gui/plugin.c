@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include "magiclapse.h"
 #include "sha256.h"
+#include "../daemon/live_photo_capture.h"
 #include "../daemon/video_color_state.h"
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -109,6 +110,11 @@ static int read_small(const char *path,char *buf,int cap) {
     return (int)n;
 }
 
+int ml_single_photo_selected(void) {
+    char selection[3];
+    return read_small(ML_LIVE_BURST,selection,sizeof(selection))==1 && selection[0]=='0';
+}
+
 void ml_wake_command_worker(void) {
     if(command_wake_fd>=0) {
         const uint64_t one=1;
@@ -206,8 +212,8 @@ static void *report_worker(void *unused) {
             "\"error\":%d,\"running\":%d,\"frames\":%d,\"interval\":%d,\"interval_idx\":%d,"
             "\"param\":%d,\"pclicks\":%d,\"shutter\":%d,\"enabled\":%d,\"nextus\":%ld,\"photo\":%d,"
             "\"dlog_ready\":%d,\"dlog_active\":%d,\"dlog_menu\":%d,\"clog2_ready\":%d,\"log_preview\":%d,"
-            "\"bracket_hook\":%d,\"bracket\":%d,\"bracket_running\":%d,\"bracket_frames\":%d,\"bracket_result\":%d,"
-            "\"live_ready\":%d,\"live_photo\":%d,\"native_heif_ready\":%d,\"native_heif\":%d}\n",
+            "\"bracket_hook\":%d,\"bracket\":%d,\"bracket_running\":%d,\"bracket_frames\":%d,\"bracket_result\":%d,\"burst_blocked\":%d,"
+            "\"live_ready\":%d,\"live_photo\":%d,\"live_blocked\":%d,\"native_heif_ready\":%d,\"native_heif\":%d}\n",
             (long)getpid(),atomic_load(&attached),atomic_load(&ml_status.callback_ticks),
             atomic_load(&ml_status.ew_update_cycle),atomic_load(&ml_status.callback_tid),
             atomic_load(&ml_status.root_ready),atomic_load(&ml_status.panel_visible),
@@ -226,8 +232,10 @@ static void *report_worker(void *unused) {
             atomic_load(&ml_status.clog2_ready),ml_log_preview_mode(),
             atomic_load(&ml_status.bracket_hooked),atomic_load(&ml_status.bracket_enabled),
             atomic_load(&ml_status.bracket_running),atomic_load(&ml_status.bracket_frames),
-            atomic_load(&ml_status.bracket_result),atomic_load(&ml_status.live_ready),
-            atomic_load(&ml_status.live_enabled),atomic_load(&ml_status.native_heif_ready),
+            atomic_load(&ml_status.bracket_result),atomic_load(&ml_status.burst_blocked),
+            atomic_load(&ml_status.live_ready),atomic_load(&ml_status.live_enabled),
+            atomic_load(&ml_status.burst_blocked),
+            atomic_load(&ml_status.native_heif_ready),
             atomic_load(&ml_status.native_heif));
         if(n>0 && (size_t)n<sizeof(buffer) && (n!=last_len || memcmp(buffer,last_status,(size_t)n))) {
             if(write_file_atomic(target,buffer,n)==0){memcpy(last_status,buffer,(size_t)n);last_len=n;}
@@ -381,15 +389,18 @@ static void *report_worker(void *unused) {
                 atomic_store(&ml_status.bracket_running,b_running);
                 atomic_store(&ml_status.bracket_frames,b_frames);
                 atomic_store(&ml_status.bracket_result,b_result);
-                int live_ready=0,live_enabled=0,live_warm=0,live_failed=0;
+                int live_ready=0,live_enabled=0,live_warm=0,live_failed=0,burst_blocked=1;
                 parse_status(dbuf,"live_ready",&live_ready);
                 parse_status(dbuf,"live_photo",&live_enabled);
                 parse_status(dbuf,"live_warm",&live_warm);
                 parse_status(dbuf,"live_failed",&live_failed);
+                if(parse_status(dbuf,"burst_blocked",&burst_blocked))
+                    parse_status(dbuf,"live_blocked",&burst_blocked);
                 atomic_store(&ml_status.live_ready,live_ready);
                 atomic_store(&ml_status.live_enabled,live_enabled);
                 atomic_store(&ml_status.live_warm,live_warm);
                 atomic_store(&ml_status.live_failed,live_failed);
+                atomic_store(&ml_status.burst_blocked,burst_blocked);
                 int native_heif_ready=0,native_heif=0,native_heif_busy=0,photo_format_target=-1;
                 parse_status(dbuf,"native_heif_ready",&native_heif_ready);
                 parse_status(dbuf,"native_heif",&native_heif);
@@ -423,6 +434,7 @@ static void *report_worker(void *unused) {
                 atomic_store(&ml_status.live_enabled,0);
                 atomic_store(&ml_status.live_warm,0);
                 atomic_store(&ml_status.live_failed,0);
+                atomic_store(&ml_status.burst_blocked,1);
                 atomic_store(&ml_status.native_heif_ready,0);
                 atomic_store(&ml_status.native_heif,0);
                 atomic_store(&ml_status.native_heif_busy,0);

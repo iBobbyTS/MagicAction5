@@ -169,6 +169,7 @@ if [ "$MODE" = --live-photo-only ]; then
     install_payload ../daemon/preview_compactor.py /data/magiclapse/preview_compactor.py
     install_payload ../daemon/heif_grid.py /data/magiclapse/heif_grid.py
     install_payload ../daemon/heif_dng.py /data/magiclapse/heif_dng.py
+    install_payload ../daemon/libmagiclapse_heif.so /data/magiclapse/libmagiclapse_heif.so 755
     install_payload ../daemon/heif_service.py /data/magiclapse/heif_service.py
     install_payload dlog-runtime.sh /data/magiclapse/dlog-runtime.sh
     install_live_photo_processing

@@ -30,7 +30,8 @@ if __package__:
     from .integer_fps_profiles import RUNTIME as FPS_RUNTIME, integer_mode_selected, select_video_rate_mode
     from .live_photo_service import (ENABLE as LIVE_ENABLE, FAILED as LIVE_FAILED, HEIC_ENCODING,
                                      START_MEMORY as LIVE_START_MEMORY, WARM as LIVE_WARM, enable_live_photo,
-                                     live_photo_ready, prepare_photo_preview, wait_live_photo_drained, watch_live_photos)
+                                     live_photo_burst_selection, live_photo_ready, prepare_photo_preview,
+                                     wait_live_photo_drained, watch_live_photos)
     from .photo_bracket import RAW_PREFERENCE, confirm_computational_raw, run_bracket, select_computational_raw, settle
     from .video_color import select_dlog_color
 else:
@@ -45,7 +46,8 @@ else:
     from integer_fps_profiles import RUNTIME as FPS_RUNTIME, integer_mode_selected, select_video_rate_mode
     from live_photo_service import (ENABLE as LIVE_ENABLE, FAILED as LIVE_FAILED, HEIC_ENCODING,
                                     START_MEMORY as LIVE_START_MEMORY, WARM as LIVE_WARM, enable_live_photo,
-                                    live_photo_ready, prepare_photo_preview, wait_live_photo_drained, watch_live_photos)
+                                    live_photo_burst_selection, live_photo_ready, prepare_photo_preview,
+                                    wait_live_photo_drained, watch_live_photos)
     from photo_bracket import RAW_PREFERENCE, confirm_computational_raw, run_bracket, select_computational_raw, settle
     from video_color import select_dlog_color
 
@@ -179,6 +181,7 @@ def run(control_sock):
                "bracket_running": 0, "bracket_frames": 0, "bracket_result": 0}
     live_photo = bool(cfg["live_photo"]) and not enabled and not bracket["bracket_enabled"]
     live_worker = None
+    burst_selection_probed = False
     native_heif = 0
     native_worker = None
     photo_format_target = -1
@@ -214,10 +217,14 @@ def run(control_sock):
 
     def publish(*args, **kwargs):
         ready = live_photo_ready()
+        single = live_photo_burst_selection() is False
+        effective_live = live_photo and ready and single
         write_status(*args, **kwargs, bracket={
-            **bracket, "live_ready": int(ready), "live_photo": int(live_photo and ready),
-            "live_warm": int(live_photo and ready and LIVE_WARM.is_file()),
-            "live_failed": int(live_photo and ready and LIVE_FAILED.is_file()),
+            **bracket, "burst_blocked": int(not single),
+            "live_ready": int(ready), "live_blocked": int(ready and not single),
+            "live_photo": int(effective_live),
+            "live_warm": int(effective_live and LIVE_WARM.is_file()),
+            "live_failed": int(effective_live and LIVE_FAILED.is_file()),
             "native_heif_ready": int(native_heif_ready()), "native_heif": native_heif,
             "native_heif_busy": int(native_heif_busy()),
             "photo_format_target": photo_format_target,
@@ -226,13 +233,26 @@ def run(control_sock):
         })
 
     def sync_live():
-        nonlocal live_worker
+        nonlocal live_worker, burst_selection_probed
         try:
-            if live_photo and live_photo_ready():
+            ready = live_photo_ready()
+            if not ready:
+                burst_selection_probed = False
+            elif live_photo_burst_selection() is None and not burst_selection_probed:
+                burst_selection_probed = True
+                # Seed the stock notification state after boot without holding
+                # a Binder connection between status updates.
+                probe = Camera(log)
+                try:
+                    if probe.connect():
+                        probe.burst_parameters()
+                finally:
+                    probe.close()
+            if live_photo and ready and live_photo_burst_selection() is False:
                 if not live_worker:
                     live_worker = threading.Thread(target=watch_live_photos, args=(log,), daemon=True)
                     live_worker.start()
-                if not LIVE_ENABLE.is_file():
+                if not LIVE_ENABLE.is_file() and not native_heif_busy():
                     enable_live_photo(True)
             elif LIVE_ENABLE.exists():
                 enable_live_photo(False)
@@ -299,13 +319,16 @@ def run(control_sock):
                          enabled, profile=profile, profile_at=profile_at)
             last_status = time.monotonic()
             log("enable=%d" % enabled)
-        elif cmd in ("bracket-enable 0", "bracket-enable 1") and not running:
+        elif (cmd in ("bracket-enable 0", "bracket-enable 1") and not running
+              and live_photo_burst_selection() is False):
             bracket["bracket_result"] = bracket["bracket_frames"] = 0
             chosen = cmd.endswith("1")
             try:
                 if chosen:
                     if not cam.connect():
                         raise RuntimeError("连接相机失败")
+                    if cam.burst_parameters() != (0, 1):
+                        raise RuntimeError("当前连拍档位下计算摄影不可用")
                     enable_live_photo(False)
                     wait_live_photo_drained()
                     exit_direct_heif_preview(cam)
@@ -325,6 +348,8 @@ def run(control_sock):
             publish(running, frames, interval, "就绪", enabled, profile=profile, profile_at=profile_at)
         elif cmd in ("live-enable 0", "live-enable 1") and not running and not bracket["bracket_enabled"]:
             try:
+                if live_photo_burst_selection() is not False:
+                    raise RuntimeError("当前连拍档位下 Live Photo 不可用")
                 chosen = cmd.endswith("1")
                 if chosen and not live_photo and live_photo_ready():
                     if native_heif and native_capture_mode()[2] != 2:
@@ -390,7 +415,8 @@ def run(control_sock):
                         if memory_available() < DISK_CAPTURE_MEMORY:
                             raise RuntimeError("HEIC 暂存所需内存尚未恢复")
                         selection_changed = True
-                        arm_native_heif(cam.picture_format(), storage, live=live_photo)
+                        arm_native_heif(cam.picture_format(), storage,
+                                        live=live_photo and live_photo_burst_selection() is False)
                     else:
                         selection_changed = True
                         disable_native_heif()
@@ -423,7 +449,8 @@ def run(control_sock):
                     photo_format_target = -1
                     sync_live()
             publish(running, frames, interval, "就绪", enabled, profile=profile, profile_at=profile_at)
-        elif cmd.startswith("bracket ") and bracket["bracket_enabled"] and not running:
+        elif (cmd.startswith("bracket ") and bracket["bracket_enabled"] and not running
+              and live_photo_burst_selection() is False):
             stamp = cmd[8:]
             now_us = time.monotonic_ns() // 1_000
             if stamp.isascii() and stamp.isdecimal():
@@ -434,6 +461,8 @@ def run(control_sock):
                     try:
                         if not cam.connect():
                             raise RuntimeError("连接相机失败")
+                        if cam.burst_parameters() != (0, 1):
+                            raise RuntimeError("当前连拍档位下计算摄影不可用")
                         try:
                             confirm_computational_raw(cam)
                         except RuntimeError:

@@ -1,0 +1,43 @@
+#ifndef ML_HEIF_BURST_H
+#define ML_HEIF_BURST_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "heif_native_capture.h"
+
+#define ML_HEIF_BURST_DIR ML_HEIF_NATIVE_DIR "burst"
+#define ML_HEIF_BURST_PLAN ML_HEIF_BURST_DIR "/plan"
+#define ML_HEIF_BURST_SUBMITTED ML_HEIF_BURST_DIR "/submitted"
+#define ML_HEIF_BURST_ABORT ML_HEIF_BURST_DIR "/abort"
+#define ML_HEIF_BURST_DONE ML_HEIF_BURST_DIR "/capture.done"
+#define ML_HEIF_BURST_HEADROOM ML_HEIF_NATIVE_DIR "burst.headroom"
+#define ML_HEIF_BURST_MAX 30
+#define ML_HEIF_BURST_RAW_DONE ML_HEIF_BURST_DIR "/raw.done"
+#define ML_HEIF_BURST_NV21_DIR "/mnt/media_rw/emulated/.ml-native-snapshot/.nv21-burst-"
+#define ML_HEIF_BURST_RAW_DIR "/mnt/media_rw/emulated/.ml-native-snapshot/.raw-burst-"
+
+struct ml_heif_burst_plan {
+    uint64_t wall_ns;
+    uint32_t width, height, count, interval_ms, storage, reserved;
+};
+
+static inline bool ml_heif_burst_compact_nv21(const struct ml_heif_burst_plan *plan)
+{
+    return plan->storage == 2 && ((plan->width > 4000 && plan->count >= 6) ||
+                                 (plan->width == 3648 && plan->count == 30));
+}
+
+unsigned ml_heif_burst_memory_available(void);
+bool ml_heif_burst_fits(const struct ml_heif_burst_plan *plan);
+bool ml_heif_burst_wait_for_memory(const struct ml_heif_burst_plan *plan);
+bool ml_heif_burst_plan_read(struct ml_heif_burst_plan *plan);
+void ml_heif_burst_mark(const char *path);
+int ml_heif_direct_burst_admit(void *camera, bool live_suspended);
+int ml_heif_burst_dispatch_begin(const void *params);
+int ml_heif_burst_dispatch_end(int result);
+int ml_heif_burst_stage(int source, const struct ml_heif_direct_frame *frame,
+                        const struct ml_heif_burst_plan *plan, unsigned index,
+                        uint32_t stride, uint32_t chroma_offset);
+
+#endif

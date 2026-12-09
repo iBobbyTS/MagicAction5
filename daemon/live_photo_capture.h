@@ -6,6 +6,7 @@
 #define ML_LIVE_RECORD_DIR "/run/magiclapse-photo"
 #define ML_LIVE_ENABLE ML_LIVE_RECORD_DIR "/live.enabled"
 #define ML_LIVE_PID ML_LIVE_RECORD_DIR "/live.pid"
+#define ML_LIVE_BURST ML_LIVE_RECORD_DIR "/live.burst"
 #define ML_LIVE_WARM ML_LIVE_RECORD_DIR "/live.warm"
 #define ML_LIVE_FAILED ML_LIVE_RECORD_DIR "/live.failed"
 #define ML_LIVE_ACTIVE ML_LIVE_RECORD_DIR "/live.encoder"

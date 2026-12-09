@@ -1,11 +1,14 @@
 """Encode still images with the camera's hardware HEVC encoder."""
 import ctypes as C
 import os
+from pathlib import Path
+import re
 import signal
 import stat
 import struct
 import sys
 import time
+from contextlib import contextmanager
 from uuid import UUID
 
 P, I, U, U64, Z, B = C.c_void_p, C.c_int, C.c_uint, C.c_uint64, C.c_size_t, C.c_char_p
@@ -52,8 +55,9 @@ def memory():
     with open("/proc/meminfo") as stream:
         return int(next(row.split()[1] for row in stream if row.startswith("MemAvailable:")))
 
-def encode(planes,width,height,output,packer,tiff,rotation,next_stripe=None,*,chroma_order=None):
-    cols,rows=GRID_LAYOUT[width,height]
+@contextmanager
+def grid_encoder(width, height, packer, *, chroma_order=None, layout=None):
+    cols, rows = layout or GRID_LAYOUT[width, height]
     w,h=width//cols,height//rows
     fn("gst_init",[P,P],None)(None,None)
     for name in ("libgstcoreelements.so","libgstapp.so","libgstdjicamc2venc.so","libgstvideoparsersbad.so"):
@@ -87,27 +91,38 @@ def encode(planes,width,height,output,packer,tiff,rotation,next_stripe=None,*,ch
     swap = fn("swab", [P, P, C.c_ssize_t], None, libc) if chroma_order == "NV21" else None
     pull=fn("gst_app_sink_try_pull_sample",[P,U64],P,app)
     push=fn("gst_app_src_push_buffer",[P,P],I,app)
-    encoded=[]
-    submitted=0
-    minimum=memory()
-    def read(timeout):
-        sample=pull(sink,timeout)
-        if not sample:return False
-        try:
-            data=fn("gst_sample_get_buffer",[P],P)(sample)
-            size=fn("gst_buffer_get_size",[P],Z)(data)
-            assert 0<size<=1024**2
-            pts=pointer_at(data,0x48).value
-            assert abs(pts-len(encoded)*1000000000//30)<=1000,(pts,len(encoded))
-            payload=(C.c_ubyte*size)()
-            assert fn("gst_buffer_extract",[P,Z,P,Z],Z)(data,0,payload,size)==size
-            encoded.append(payload)
-            return True
-        finally:
-            fn("gst_sample_unref",[P],None)(sample)
-    assert set_active(pool,1)
-    try:
-        assert state(pipeline,4)
+    sequence = 0
+    # Keep the previous access-unit ceiling for the ordinary grid. A larger
+    # tile can use a larger access unit without increasing the picture cap.
+    tile_budget = 1024**2 if layout is None else 4 * 1024**2
+    picture_budget = 64 * 1024**2
+
+    def encode_tiles(planes, next_stripe=None, *, final=False):
+        nonlocal sequence
+        first_tile = sequence
+        encoded = []
+        submitted = 0
+        minimum = memory()
+        coded_bytes = 0
+
+        def read(timeout):
+            nonlocal coded_bytes
+            sample=pull(sink,timeout)
+            if not sample:return False
+            try:
+                data=fn("gst_sample_get_buffer",[P],P)(sample)
+                size=fn("gst_buffer_get_size",[P],Z)(data)
+                if not 0 < size <= tile_budget or coded_bytes + size > picture_budget:
+                    raise ValueError("hardware encoder access unit exceeds the image budget")
+                pts=pointer_at(data,0x48).value
+                assert abs(pts-(first_tile+len(encoded))*1000000000//30)<=1000,(pts,len(encoded))
+                payload=(C.c_ubyte*size)()
+                assert fn("gst_buffer_extract",[P,Z,P,Z],Z)(data,0,payload,size)==size
+                encoded.append(payload)
+                coded_bytes += size
+                return True
+            finally:
+                fn("gst_sample_unref",[P],None)(sample)
         for y in range(rows):
             start_line=y*h
             if next_stripe is not None:
@@ -142,7 +157,7 @@ def encode(planes,width,height,output,packer,tiff,rotation,next_stripe=None,*,ch
                             interleave(m.data+at,planes[1]+begin,planes[2]+begin,w//2)
                     fn("gst_buffer_unmap",[P,C.POINTER(Map)],None)(frame,C.byref(m))
                     m.data=None
-                    pts=submitted*1000000000//30
+                    pts=(first_tile+submitted)*1000000000//30
                     pointer_at(frame.value,0x48).value=pts
                     pointer_at(frame.value,0x50).value=pts
                     pointer_at(frame.value,0x58).value=33333333
@@ -158,17 +173,30 @@ def encode(planes,width,height,output,packer,tiff,rotation,next_stripe=None,*,ch
                 minimum=min(minimum,memory())
                 assert minimum>=MIN_ENCODING_KIB,minimum
                 read(70000000)
-        assert fn("gst_app_src_end_of_stream",[P],I,app)(source_element)==0
+        if final:
+            assert fn("gst_app_src_end_of_stream",[P],I,app)(source_element)==0
         until=time.monotonic()+5
         while len(encoded)<submitted and time.monotonic()<until:
             read(150000000)
         assert len(encoded)==cols*rows,(len(encoded),submitted)
+        sequence += submitted
+        print("hardware tiles", len(encoded), "coded_bytes", coded_bytes, "min_kib", minimum, flush=True)
+        return encoded
+
+    try:
+        assert set_active(pool,1)
+        assert state(pipeline,4)
+        yield encode_tiles
     finally:
         state(pipeline,1)
         set_active(pool,0)
         for obj in (source_element,sink,pool,pipeline):unref(obj)
         fn("gst_caps_unref",[P],None)(caps)
-    print("hardware tiles",len(encoded),"coded_bytes",sum(len(x) for x in encoded),"min_kib",minimum,flush=True)
+
+
+def write_grid(encoded, width, height, output, packer, tiff, rotation, *, layout=None):
+    cols, rows = layout or GRID_LAYOUT[width, height]
+    packer_api = C.CDLL(packer, use_errno=True)
     tile_array=(Tile*len(encoded))(*[Tile(C.addressof(x),len(x)) for x in encoded])
     handle=fn("fopen",[B,B],P,libc)(os.fsencode(output),b"wbx")
     assert handle
@@ -179,6 +207,269 @@ def encode(planes,width,height,output,packer,tiff,rotation,next_stripe=None,*,ch
         if result:raise OSError(C.get_errno(),"tile HEIF")
     finally:
         assert fn("fclose",[P],I,libc)(handle)==0
+
+
+def encode(planes,width,height,output,packer,tiff,rotation,next_stripe=None,*,chroma_order=None):
+    with grid_encoder(width, height, packer, chroma_order=chroma_order) as encode_tiles:
+        encoded = encode_tiles(planes, next_stripe, final=True)
+    write_grid(encoded, width, height, output, packer, tiff, rotation)
+
+
+
+# Burst files stay private until their hardware timestamps have been matched
+# with the original capture results. One record contains one complete image.
+BURST_FRAME_NAME = re.compile(r"([0-9]{2})-([0-9]{1,20})\.nv21")
+FALLOC_FL_KEEP_SIZE = 1
+FALLOC_FL_PUNCH_HOLE = 2
+TILE_SIZE = struct.Struct("<I")
+BURST_TILE_LIMIT = 4 * 1024**2
+
+
+def burst_grid(width, height, count, raw):
+    if raw and width <= 4000 and count == 30:
+        return 2, 2
+    if width > 4000 and (count == 9 or (raw and count >= 6)):
+        return 2, 4
+    return GRID_LAYOUT[width, height]
+
+
+def drain_burst_frames(source, count, consume):
+    deadline = time.monotonic() + 15
+    indexes = set()
+    timestamps = set()
+    while len(indexes) < count:
+        if (source / "abort").exists():
+            raise RuntimeError("HEIC burst capture aborted")
+        if time.monotonic() >= deadline:
+            raise RuntimeError("HEIC burst input did not complete")
+        pending = sorted(path for path in source.iterdir() if BURST_FRAME_NAME.fullmatch(path.name))
+        for frame in pending:
+            index, stamp = map(int, BURST_FRAME_NAME.fullmatch(frame.name).groups())
+            if not 1 <= index <= count or index in indexes or not stamp or stamp in timestamps:
+                raise ValueError("duplicate or invalid HEIC burst frame")
+            if memory() < 800_000:
+                raise RuntimeError("HEIC burst worker memory margin")
+            consume(frame)
+            frame.unlink()
+            indexes.add(index)
+            timestamps.add(stamp)
+            if (source / "abort").exists():
+                raise RuntimeError("HEIC burst capture aborted")
+        if not pending:
+            time.sleep(.015)
+
+
+NV21_BLOCK = 1024 * 1024
+NV21_PACKED_LIMIT = NV21_BLOCK + 8192
+
+
+class CompressedNv21:
+    """Read packed rows with a single bounded decompression cache."""
+
+    def __init__(self, source, size):
+        self.stream = source
+        self.size = size
+        self.offsets = []
+        for _ in range(0, size, NV21_BLOCK):
+            length, = TILE_SIZE.unpack(source.read(TILE_SIZE.size))
+            if not 0 < length <= NV21_PACKED_LIMIT:
+                raise ValueError("invalid compressed NV21 block")
+            self.offsets.append((source.tell(), length))
+            source.seek(length, os.SEEK_CUR)
+        if source.tell() != os.fstat(source.fileno()).st_size:
+            raise ValueError("incorrect compressed NV21 length")
+        self.decompress = fn("ZSTD_decompress", [P, Z, P, Z], Z, C.CDLL(ROOT + "libzstd.so.1"))
+        self.decoded = C.create_string_buffer(NV21_BLOCK)
+        self.view = memoryview(self.decoded).cast("B")
+        self.position = 0
+        self.cached = -1
+
+    def seek(self, position):
+        self.position = position
+
+    def readinto(self, target):
+        size = min(len(target), self.size - self.position)
+        written = 0
+        while written < size:
+            block, offset = divmod(self.position, NV21_BLOCK)
+            expected = min(self.size - block * NV21_BLOCK, NV21_BLOCK)
+            if block != self.cached:
+                position, length = self.offsets[block]
+                self.stream.seek(position)
+                payload = self.stream.read(length)
+                if len(payload) != length or self.decompress(self.decoded, expected, payload, length) != expected:
+                    raise ValueError("incorrect compressed NV21 block")
+                self.cached = block
+            count = min(size - written, expected - offset)
+            target[written:written + count] = self.view[offset:offset + count]
+            self.position += count
+            written += count
+        return written
+
+
+def encode_burst_tiles(source, scratch, packer, width, height, count, *, from_disk=False, raw=False):
+    layout = burst_grid(width, height, count, raw)
+    hardware_layout = None if layout == GRID_LAYOUT[width, height] else layout
+    with grid_encoder(width, height, packer, chroma_order="NV21", layout=hardware_layout) as encode_tiles:
+        def consume(frame):
+            mode = os.O_RDONLY if from_disk else os.O_RDWR
+            fd = os.open(frame, mode | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                compressed = from_disk and raw
+                pixels = CompressedNv21(stream, width * height * 3 // 2) if compressed else stream
+                planes, read_stripe = read_semiplanar(pixels, width, height, layout,
+                                                      release_rows=not from_disk, compressed=compressed)
+                tiles = encode_tiles(planes, read_stripe)
+            receipt = scratch / frame.with_suffix(".tiles").name
+            packed = os.open(receipt, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+            with os.fdopen(packed, "wb") as output:
+                for tile in tiles:
+                    output.write(TILE_SIZE.pack(len(tile)))
+                    output.write(tile)
+
+        drain_burst_frames(source, count, consume)
+
+
+def spill_burst_frames(source, scratch, _packer, width, height, count, *, raw=False):
+    size = width * height * 3 // 2
+    align = 4096
+    chunk = 4 * 1024 * 1024
+    buffer = bytearray(chunk + align - 1)
+    start = -C.addressof(C.c_char.from_buffer(buffer)) % align
+    aligned = memoryview(buffer)[start:start + chunk]
+    punch = fn("fallocate", [I, I, C.c_int64, C.c_int64], I, libc)
+
+    def consume(frame):
+        fd = os.open(frame, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            if os.fstat(fd).st_size != size:
+                raise ValueError("incorrect HEIC burst spill size")
+            target = os.open(scratch / frame.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                             os.O_NOFOLLOW | os.O_CLOEXEC | os.O_DIRECT, 0o600)
+            try:
+                for offset in range(0, size, chunk):
+                    length = min(chunk, size - offset)
+                    if stream.readinto(aligned[:length]) != length:
+                        raise ValueError("incomplete HEIC burst spill source")
+                    padded = (length + align - 1) // align * align
+                    if padded > length:
+                        aligned[length:padded] = bytes(padded - length)
+                    if os.write(target, aligned[:padded]) != padded:
+                        raise OSError("incomplete HEIC burst spill write")
+                    released = length // align * align
+                    if released and punch(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset, released):
+                        raise OSError("could not release spilled HEIC burst pages")
+                os.ftruncate(target, size)
+                os.fdatasync(target)
+            finally:
+                os.close(target)
+
+    drain_burst_frames(source, count, consume)
+
+
+def spill_compact_nv21(source, scratch, _packer, width, height, count, *, raw=False):
+    library = C.CDLL(ROOT + "libzstd.so.1")
+    compress = fn("ZSTD_compress", [P, Z, P, Z, I], Z, library)
+    failed = fn("ZSTD_isError", [Z], U, library)
+    punch = fn("fallocate", [I, I, C.c_int64, C.c_int64], I, libc)
+    page = os.sysconf("SC_PAGE_SIZE")
+    original = C.create_string_buffer(NV21_BLOCK)
+    input_view = memoryview(original).cast("B")
+    packed = C.create_string_buffer(NV21_PACKED_LIMIT)
+    packed_view = memoryview(packed).cast("B")
+    size = width * height * 3 // 2
+
+    def consume(frame):
+        fd = os.open(frame, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream, (scratch / frame.name).open("xb") as output:
+            if os.fstat(fd).st_size != size:
+                raise ValueError("incorrect HEIC+RAW spill size")
+            for offset in range(0, size, NV21_BLOCK):
+                length = min(size - offset, NV21_BLOCK)
+                if stream.readinto(input_view[:length]) != length:
+                    raise ValueError("incomplete HEIC+RAW spill source")
+                released = length // page * page
+                if released and punch(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset, released):
+                    raise OSError("could not release compressed NV21 pages")
+                compressed = compress(packed, NV21_PACKED_LIMIT, original, length, -3)
+                if not compressed or failed(compressed):
+                    raise OSError("NV21 spool compression failed")
+                output.write(TILE_SIZE.pack(compressed))
+                output.write(packed_view[:compressed])
+
+    drain_burst_frames(source, count, consume)
+
+
+def spill_bayer_blocks(source, scratch, _packer, width, height, count, *, raw=False):
+    pattern = re.compile(r"raw-([0-9]{1,20})\.rawz")
+    deadline = time.monotonic() + 18
+    finished = set()
+    punch = fn("fallocate", [I, I, C.c_int64, C.c_int64], I, libc)
+    page = os.sysconf("SC_PAGE_SIZE")
+    chunk = 1024 * 1024
+    while len(finished) < count:
+        if (source / "abort").exists() or time.monotonic() >= deadline:
+            raise RuntimeError("Bayer spill interrupted")
+        pending = sorted(path for path in source.iterdir() if pattern.fullmatch(path.name))
+        for path in pending:
+            stamp = pattern.fullmatch(path.name)[1]
+            if not int(stamp) or stamp in finished:
+                raise ValueError("duplicate Bayer spill frame")
+            fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            with os.fdopen(fd, "rb") as stream, (scratch / f"{stamp}.rawz").open("xb") as target:
+                size = os.fstat(fd).st_size
+                if not 0 < size <= width * height * 2 + 1024**2:
+                    raise ValueError("invalid Bayer spill size")
+                for offset in range(0, size, chunk):
+                    length = min(chunk, size - offset)
+                    data = stream.read(length)
+                    if len(data) != length or target.write(data) != length:
+                        raise OSError("incomplete Bayer spill")
+                    released = length // page * page
+                    if released and punch(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset, released):
+                        raise OSError("could not release spilled Bayer pages")
+            path.unlink()
+            finished.add(stamp)
+        if not pending:
+            time.sleep(.012)
+
+
+def pack_burst_tiles(scratch, destination, packer, width, height, count, *, raw=False):
+    layout = burst_grid(width, height, count, raw)
+    cols, rows = layout
+    frames = sorted(scratch.glob("*.tiles"))
+    if len(frames) != count:
+        raise ValueError("wrong number of encoded HEIC burst frames")
+    for frame in frames:
+        tiles = []
+        total = 0
+        with frame.open("rb") as stream:
+            for _ in range(cols * rows):
+                length, = TILE_SIZE.unpack(stream.read(TILE_SIZE.size))
+                total += length
+                if not 0 < length <= BURST_TILE_LIMIT or total > 64 * 1024**2:
+                    raise ValueError("invalid HEIC burst tile length")
+                tile = (C.c_ubyte * length)()
+                if stream.readinto(tile) != length:
+                    raise ValueError("truncated HEIC burst tile")
+                tiles.append(tile)
+            if stream.read(1):
+                raise ValueError("unexpected HEIC burst tile data")
+        with frame.with_suffix(".tiff").open("rb") as metadata:
+            data = metadata.read(EXIF_READ_LIMIT + 1)
+        if not data or len(data) > EXIF_READ_LIMIT:
+            raise ValueError("invalid HEIC burst EXIF")
+        exif, rotation = normalize_exif_tiff(data)
+        path = destination / frame.with_suffix(".HEIC").name
+        write_grid(tiles, width, height, path, packer, exif, rotation, layout=layout)
+        expected = bytes(4) + exif
+        with path.open("rb") as output:
+            if output.read(12)[4:12] not in (b"ftypheic", b"ftypmif1"):
+                raise ValueError("invalid HEIC burst output")
+            output.seek(-len(expected), os.SEEK_END)
+            if output.read(len(expected)) != expected:
+                raise ValueError("HEIC burst EXIF verification failed")
+            os.fsync(output.fileno())
 
 
 def normalize_exif_tiff(data):
@@ -223,15 +514,16 @@ def jpeg_exif(jpeg):
     return b"",0
 
 
-def encode_semiplanar(stream, out, packer, width, height, chroma_order, exif=b"", rotation=0):
-    """Read a packed NV12 or NV21 frame in one tile row at a time."""
+def read_semiplanar(stream, width, height, layout, *, release_rows=False, compressed=False):
+    """Provide one tile row at a time to the hardware session."""
     if (width, height) not in GRID_LAYOUT:
         raise ValueError("unsupported uncompressed still size")
-    info = os.fstat(stream.fileno())
     luma = width * height
-    if not stat.S_ISREG(info.st_mode) or info.st_size != luma * 3 // 2:
-        raise ValueError("incorrect packed YUV size")
-    _, rows = GRID_LAYOUT[width, height]
+    if not compressed:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size != luma * 3 // 2:
+            raise ValueError("incorrect packed YUV size")
+    _, rows = layout
     stripe = luma // rows
     minimum = MIN_ENCODING_KIB + STRIPED_ENCODER_HEADROOM_KIB + (stripe * 3 // 2 + 1023) // 1024
     if memory() < minimum:
@@ -243,6 +535,9 @@ def encode_semiplanar(stream, out, packer, width, height, chroma_order, exif=b""
     luma_rows = memoryview(pixels)[:stripe]
     chroma_rows = memoryview(pixels)[stripe:]
     row = 0
+    page = os.sysconf("SC_PAGE_SIZE")
+    punched = [0, ((luma + page - 1) // page) * page]
+    punch = fn("fallocate", [I, I, C.c_int64, C.c_int64], I, libc) if release_rows else None
 
     def read_stripe():
         nonlocal row
@@ -253,7 +548,22 @@ def encode_semiplanar(stream, out, packer, width, height, chroma_order, exif=b""
         if stream.readinto(chroma_rows) != stripe // 2:
             raise ValueError("truncated YUV chroma")
         row += 1
+        if punch is not None:
+            # The stripe has been copied out of tmpfs. Keep the shared
+            # boundary page between planes.
+            for plane, position in enumerate((row * stripe, luma + row * (stripe // 2))):
+                end = (position // page) * page
+                start = punched[plane]
+                if end > start:
+                    if punch(stream.fileno(), FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, start, end - start):
+                        raise OSError("could not release consumed HEIC burst pages")
+                    punched[plane] = end
 
+    return planes, read_stripe
+
+
+def encode_semiplanar(stream, out, packer, width, height, chroma_order, exif=b"", rotation=0):
+    planes, read_stripe = read_semiplanar(stream, width, height, GRID_LAYOUT[width, height])
     encode(planes, width, height, out, packer, exif, rotation, read_stripe, chroma_order=chroma_order)
 
 
@@ -319,6 +629,21 @@ def encode_jpeg(stream,out,packer):
 
 
 if __name__=="__main__":
+    burst_actions = {"--encode-burst-tiles": encode_burst_tiles, "--pack-burst-tiles": pack_burst_tiles,
+                     "--spill-burst-frames": spill_burst_frames, "--encode-spilled-tiles": encode_burst_tiles,
+                     "--spill-bayer-blocks": spill_bayer_blocks, "--spill-compact-nv21": spill_compact_nv21}
+    if len(sys.argv) in (8, 9) and sys.argv[1] in burst_actions:
+        action, first, second, packer = sys.argv[1:5]
+        width, height, count = map(int, sys.argv[5:8])
+        if not 2 <= count <= 30:
+            raise ValueError("invalid HEIC burst frame count")
+        signal.alarm(18)
+        options = {"raw": True} if sys.argv[8:] == ["raw"] else {}
+        if action == "--encode-spilled-tiles":
+            options["from_disk"] = True
+        burst_actions[action](Path(first), Path(second), packer, width, height, count, **options)
+        signal.alarm(0)
+        sys.exit(0)
     os.environ["GST_PLUGIN_SYSTEM_PATH_1_0"]=""
     os.environ["GST_PLUGIN_PATH_1_0"]=""
     os.environ["GST_REGISTRY_UPDATE"]="no"

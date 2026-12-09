@@ -402,6 +402,8 @@ def run_bracket(camera, progress):
     health(ACTIVE_MEMORY)
     if not camera.photo_idle():
         raise RuntimeError("计算摄影需要空闲的普通照片模式")
+    if camera.burst_parameters() != (0, 1):
+        raise RuntimeError("当前连拍档位下计算摄影不可用")
     original = camera.picture_format()
     geometry = picture_geometry(original)
     if not geometry or geometry[0] not in (3, 4) or geometry[1] not in (0, 1):
@@ -414,8 +416,7 @@ def run_bracket(camera, progress):
     get_exposure, set_exposure, baseline, bracket = photo_settings(camera, mode)
     native = None
     if mode == 1 and baseline == 16 and native_middle_burst_ready():
-        if camera.burst_parameters() == (0, 1):
-            native = (0, 1)
+        native = (0, 1)
 
     files = ShotFiles()
 

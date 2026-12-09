@@ -1,6 +1,7 @@
 /* AC204 QMMF still request: keep the native RAW and NV21 outputs. */
 #define _GNU_SOURCE
 #include "heif_direct_qmmf.h"
+#include "heif_burst.h"
 #include "heif_native_capture.h"
 
 #include <dlfcn.h>
@@ -8,6 +9,7 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -25,10 +27,13 @@ enum {
     RECORDER_RETURN = 0x552e0,
     RAW_JPEG_APPEND = 0x505f4,
     RAW_PROXY_APPEND = 0x50618,
+    YUV_JPEG_APPEND = 0x5071c,
+    YUV_PROXY_APPEND = 0x50734,
     RECORDER_APPEND_SLOT = 0x9cfb8,
     SOURCE_MANAGER = 0x46e20,
     SOURCE_INVOKE = 0x46e10,
     SNAPSHOT_RAW_YUV = 3,
+    SNAPSHOT_YUV = 2,
     NV21_BUFFER = 4,
     STREAM_JPEG = 0x21,
     STREAM_RAW16 = 0x20,
@@ -75,6 +80,15 @@ static struct {
     void *condition;
     bool inflight, trim_due;
 } shot;
+static struct {
+    struct ml_heif_burst_plan plan;
+    struct camera_stills streams;
+    void *owner, *condition;
+    return_fn release;
+    signal_fn signal;
+    unsigned submitted, assigned, inflight, completed;
+    bool trim_due;
+} burst_shot;
 
 const struct ml_heif_direct_layout *ml_heif_qmmf_allocation_layout(void)
 {
@@ -246,16 +260,29 @@ static bool trim_stills(void *owner, const struct camera_stills *expected)
 static void reclaim_stills(void *owner)
 {
     struct camera_stills expected;
+    struct ml_heif_burst_plan plan;
+    bool active = ml_heif_direct_shutter_active();
+    bool grouped = active && ml_heif_burst_plan_read(&plan);
     pthread_mutex_lock(&shot_lock);
-    bool trim = shot.trim_due && shot.owner == owner && ml_heif_direct_shutter_active();
-    if (trim) {
+    bool current = grouped && burst_shot.owner == owner && burst_shot.plan.wall_ns == plan.wall_ns;
+    bool pressure = current && !burst_shot.inflight && plan.storage == 2 && plan.width > 4000 &&
+                    plan.count >= 6 && ml_heif_burst_memory_available() < 1050000u;
+    bool burst = current && (burst_shot.trim_due || pressure);
+    bool single = active && !grouped && shot.trim_due && shot.owner == owner;
+    if (burst) {
+        expected = burst_shot.streams;
+        burst_shot.trim_due = false;
+    } else if (single) {
         expected = shot.streams;
         shot.trim_due = false;
     }
     pthread_mutex_unlock(&shot_lock);
-    if (trim && !trim_stills(owner, &expected)) {
+    if ((burst || single) && !trim_stills(owner, &expected)) {
         pthread_mutex_lock(&shot_lock);
-        if (shot.owner == owner && shot.streams.raw.object == expected.raw.object)
+        if (burst && burst_shot.plan.wall_ns == plan.wall_ns && burst_shot.owner == owner &&
+            burst_shot.streams.raw.object == expected.raw.object)
+            burst_shot.trim_due = true;
+        if (single && shot.owner == owner && shot.streams.raw.object == expected.raw.object)
             shot.trim_due = true;
         pthread_mutex_unlock(&shot_lock);
     }
@@ -274,8 +301,13 @@ ssize_t ml_heif_append(void *vector, const void *value)
     }
     if (submitting && value) {
         const void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
-        if ((module_base(caller, RECORDER, RAW_JPEG_APPEND) && !memcmp(value, &submitting->id[0], sizeof(unsigned))) ||
-            (module_base(caller, RECORDER, RAW_PROXY_APPEND) && !memcmp(value, &submitting->id[3], sizeof(unsigned))))
+        uintptr_t base = module_base(caller, RECORDER, 0);
+        uintptr_t offset = (uintptr_t)caller - base;
+        if (base &&
+            (((offset == RAW_JPEG_APPEND || offset == YUV_JPEG_APPEND) &&
+              !memcmp(value, &submitting->id[0], sizeof(unsigned))) ||
+             ((offset == RAW_PROXY_APPEND || offset == YUV_PROXY_APPEND) &&
+              !memcmp(value, &submitting->id[3], sizeof(unsigned)))))
             return 0;
     }
     return append(vector, value);
@@ -344,6 +376,55 @@ static void receive_picture(const void *closure, const unsigned *index, void *bu
     pthread_mutex_unlock(&shot_lock);
 }
 
+static void receive_burst_picture(const void *closure, const unsigned *index, void *buffer)
+{
+    pthread_mutex_lock(&shot_lock);
+    if (!burst_shot.inflight || !buffer || word_at(buffer, 0xd8) != burst_shot.streams.id[2]) {
+        pthread_mutex_unlock(&shot_lock);
+        atomic_load(&stock_picture)(closure, index, buffer);
+        return;
+    }
+    struct ml_heif_burst_plan plan = burst_shot.plan;
+    unsigned order = ++burst_shot.assigned;
+    void *owner = burst_shot.owner, *condition = burst_shot.condition;
+    return_fn release = burst_shot.release;
+    signal_fn signal = burst_shot.signal;
+    pthread_mutex_unlock(&shot_lock);
+
+    uint64_t timestamp;
+    memcpy(&timestamp, (unsigned char *)buffer + 0xc8, sizeof(timestamp));
+    struct ml_heif_direct_frame frame = {timestamp, plan.width, plan.height};
+    int fd = (int)word_at(buffer, 0xe8);
+    int result = -EINVAL;
+    if (!word_at(buffer, 0xd4) && word_at(buffer, 0) == NV21_BUFFER && word_at(buffer, 4) == 2 &&
+        word_at(buffer, 0x10) == plan.width && word_at(buffer, 0x14) == plan.height &&
+        !word_at(buffer, 0x18))
+        result = ml_heif_burst_stage(fd, &frame, &plan, order, word_at(buffer, 8), word_at(buffer, 0x30));
+    int returned = fd < 3 ? -EINVAL : release(owner, 0, fd);
+    int signalled = returned ? -EIO : signal(condition);
+    if (result || returned || signalled) {
+        ml_heif_burst_mark(ML_HEIF_BURST_ABORT);
+        char reason[80];
+        snprintf(reason, sizeof(reason), "burst NV21 frame %u stage %d return %d signal %d",
+                 order, result, returned, signalled);
+        ml_heif_reject_direct_frame(reason);
+    }
+
+    pthread_mutex_lock(&shot_lock);
+    --burst_shot.inflight;
+    if (!burst_shot.inflight)
+        atomic_store(&allocating, NULL);
+    bool done = ++burst_shot.completed == plan.count;
+    bool quiescing = done || (!burst_shot.inflight && !access(ML_HEIF_BURST_ABORT, F_OK));
+    if (quiescing && !returned && !signalled && plan.width > 4000)
+        burst_shot.trim_due = true;
+    pthread_mutex_unlock(&shot_lock);
+    if (quiescing || (plan.storage == 2 && plan.width > 4000))
+        reclaim_stills(owner);
+    if (done)
+        ml_heif_burst_mark(ML_HEIF_BURST_DONE);
+}
+
 EXPORTED int ml_heif_capture(void *owner, unsigned type, unsigned count,
                              const void *metadata, const struct native_callback *callback) __asm__(CAPTURE);
 int ml_heif_capture(void *owner, unsigned type, unsigned count,
@@ -352,8 +433,16 @@ int ml_heif_capture(void *owner, unsigned type, unsigned count,
     capture_fn stock = (capture_fn)dlsym(RTLD_NEXT, CAPTURE);
     if (!stock || stock == ml_heif_capture)
         return -ENOSYS;
-    if (type != SNAPSHOT_RAW_YUV || count != 1 || submitting || !ml_heif_direct_shutter_active())
+    if ((type != SNAPSHOT_RAW_YUV && type != SNAPSHOT_YUV) ||
+        count != 1 || submitting || !ml_heif_direct_shutter_active())
         return stock(owner, type, count, metadata, callback);
+    struct ml_heif_burst_plan plan = {0};
+    bool burst = ml_heif_burst_plan_read(&plan);
+    if (!burst && type == SNAPSHOT_YUV)
+        return stock(owner, type, count, metadata, callback);
+    if (burst && ((plan.storage == 2) != (type == SNAPSHOT_RAW_YUV) ||
+                  !access(ML_HEIF_BURST_ABORT, F_OK)))
+        return -EAGAIN;
 
     const void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
     uintptr_t base = module_base(caller, RECORDER, CAMERA_SOURCE_CAPTURE);
@@ -373,7 +462,7 @@ int ml_heif_capture(void *owner, unsigned type, unsigned count,
         ml_heif_reject_direct_frame("direct QMMF streams");
         return -EAGAIN;
     }
-    if (!still_idle(&stills.yuv) || !still_idle(&stills.raw)) {
+    if (!burst && (!still_idle(&stills.yuv) || !still_idle(&stills.raw))) {
         ml_heif_reject_direct_frame("direct QMMF still busy");
         return -EBUSY;
     }
@@ -383,8 +472,48 @@ int ml_heif_capture(void *owner, unsigned type, unsigned count,
         return -EAGAIN;
     }
 
+    if (burst) {
+        pthread_mutex_lock(&shot_lock);
+        bool first = burst_shot.plan.wall_ns != plan.wall_ns;
+        if (shot.inflight || (first && (burst_shot.inflight || !still_idle(&stills.yuv))) ||
+            (!first && (burst_shot.owner != owner || burst_shot.streams.yuv.object != stills.yuv.object ||
+                        burst_shot.condition != condition || burst_shot.submitted >= plan.count ||
+                        burst_shot.inflight >= 4))) {
+            pthread_mutex_unlock(&shot_lock);
+            ml_heif_reject_direct_frame("burst QMMF still busy");
+            return -EBUSY;
+        }
+        if (first) {
+            memset(&burst_shot, 0, sizeof(burst_shot));
+            burst_shot.plan = plan;
+            burst_shot.streams = stills;
+            burst_shot.owner = owner;
+            burst_shot.condition = condition;
+            burst_shot.release = release;
+            burst_shot.signal = signal;
+        }
+        ++burst_shot.submitted;
+        ++burst_shot.inflight;
+        atomic_store(&stock_picture, callback->invoke);
+        atomic_store_explicit(&allocating, stills.layout, memory_order_release);
+        pthread_mutex_unlock(&shot_lock);
+        struct native_callback wrapped = *callback;
+        wrapped.invoke = receive_burst_picture;
+        submitting = &stills;
+        int result = stock(owner, type, count, metadata, &wrapped);
+        submitting = NULL;
+        if (result) {
+            pthread_mutex_lock(&shot_lock);
+            if (--burst_shot.inflight == 0)
+                atomic_store(&allocating, NULL);
+            pthread_mutex_unlock(&shot_lock);
+            ml_heif_reject_direct_frame("burst QMMF request");
+        }
+        return result;
+    }
+
     pthread_mutex_lock(&shot_lock);
-    if (shot.inflight) {
+    if (shot.inflight || burst_shot.inflight) {
         pthread_mutex_unlock(&shot_lock);
         return -EBUSY;
     }

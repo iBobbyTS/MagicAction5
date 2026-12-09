@@ -1,6 +1,7 @@
 /* Observe the original still viewfinder. No pad is added to the camera graph. */
 #define _GNU_SOURCE
 #include "live_photo_capture.h"
+#include "heif_burst.h"
 #include "heif_native_capture.h"
 #include "photo_burst_capture.h"
 #include "live_photo_codec.h"
@@ -55,6 +56,9 @@ static _Atomic uint64_t last_sample_pts,last_sample_clock;
 static _Atomic uint64_t shutter_wait_until;
 static _Atomic unsigned general_kib;
 static _Atomic int photo_profile;
+enum { BURST_UNKNOWN, BURST_SINGLE, BURST_MULTIPLE };
+static _Atomic int burst_selection;
+static pthread_mutex_t burst_selection_lock=PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int enabled;
 static _Atomic int warmed;
 
@@ -83,6 +87,7 @@ static void publish_loaded(void) {
     unlink(ML_LIVE_ACTIVE);
     unlink(ML_LIVE_WARM);
     unlink(ML_LIVE_FAILED);
+    unlink(ML_LIVE_BURST);
     int fd=open(ML_LIVE_PID,O_WRONLY|O_TRUNC|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
     if(fd<0)return;
     dprintf(fd,"%ld\n",(long)getpid());
@@ -320,7 +325,8 @@ static void *supervise(void *unused) {
         atomic_store(&general_kib,normal);
         int temperature=armed || current?camera_temp():0;
         int paused=atomic_load(&preview_pauses)!=0 || access(ML_LIVE_HEIC_ENCODING,F_OK)==0;
-        int allow=armed && atomic_load(&photo_profile) && !paused && !retry.error &&
+        int allow=armed && atomic_load(&photo_profile) &&
+            atomic_load(&burst_selection)==BURST_SINGLE && !paused && !retry.error &&
             temperature>0 && temperature<62000 && normal>=STOP_GENERAL_KIB;
         /* This path borrows existing GBM surfaces. The witnessed stock HEVC
          * encoder uses the system DMA-BUF heap instead of adding a CMA stream. */
@@ -364,7 +370,8 @@ static void *supervise(void *unused) {
                     close(active);
                     /* The disable path removes the request before checking this
                      * marker, so it cannot miss a late encoder startup. */
-                    if(access(ML_LIVE_ENABLE,R_OK)==0 && access(ML_LIVE_HEIC_ENCODING,F_OK)!=0) {
+                    if(atomic_load(&burst_selection)==BURST_SINGLE &&
+                       access(ML_LIVE_ENABLE,R_OK)==0 && access(ML_LIVE_HEIC_ENCODING,F_OK)!=0) {
                         ml_live_cache_init(&cache,ML_LIVE_CACHE_MAX_BYTES);
                         current=ml_live_codec_open(sample,on_unit,NULL);
                         if(!current)encoder_failed(&retry,errno);
@@ -472,6 +479,67 @@ static int settings_call(const void *caller,const void *stock,const char *module
            (uintptr_t)stock-(uintptr_t)target.dli_fbase==stock_offset;
 }
 
+/* The packed stock setting is uint32_t duration followed by uint8_t count. */
+static void publish_burst_selection(const void *params,int initial_only)
+{
+    uint32_t duration;
+    memcpy(&duration,params,sizeof(duration));
+    unsigned count=((const unsigned char *)params)[sizeof(duration)];
+    int selection=duration==0 && count==1?BURST_SINGLE:BURST_MULTIPLE;
+    pthread_mutex_lock(&burst_selection_lock);
+    int previous=atomic_load(&burst_selection);
+    if(!initial_only || previous==BURST_UNKNOWN) {
+        atomic_store(&burst_selection,selection);
+        if(selection!=BURST_SINGLE)atomic_store(&enabled,0);
+        const char temporary[]=ML_LIVE_BURST ".tmp";
+        int fd=open(temporary,O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW,0600);
+        if(fd>=0) {
+            char value=selection==BURST_MULTIPLE?'1':'0';
+            int written=write(fd,&value,1)==1;
+            if(!close(fd) && written)(void)rename(temporary,ML_LIVE_BURST);
+            unlink(temporary);
+        }
+    }
+    pthread_mutex_unlock(&burst_selection_lock);
+}
+
+typedef int (*burst_get_fn)(void *,void *);
+typedef int (*burst_notify_fn)(void *,const void *);
+
+__attribute__((visibility("default"),noinline))
+int cam_event_handler_get_burst_param(void *camera,void *params)
+{
+    static _Atomic(burst_get_fn) original;
+    burst_get_fn stock=atomic_load(&original);
+    if(!stock) {
+        stock=dlsym(RTLD_NEXT,"cam_event_handler_get_burst_param");
+        if(!stock || stock==cam_event_handler_get_burst_param)return -1001;
+        atomic_store(&original,stock);
+    }
+    const void *caller=__builtin_extract_return_addr(__builtin_return_address(0));
+    int result=stock(camera,params);
+    if(!result && camera && params && atomic_load(&burst_selection)==BURST_UNKNOWN &&
+       settings_call(caller,(const void *)stock,CAMERA_SERVER,0x16c5b8,0xdaf90))
+        publish_burst_selection(params,1);
+    return result;
+}
+
+__attribute__((visibility("default"),noinline))
+int camera_on_burst_param_changed(void *camera,const void *params)
+{
+    static _Atomic(burst_notify_fn) original;
+    burst_notify_fn stock=atomic_load(&original);
+    if(!stock) {
+        stock=dlsym(RTLD_NEXT,"camera_on_burst_param_changed");
+        if(!stock || stock==camera_on_burst_param_changed)return -1001;
+        atomic_store(&original,stock);
+    }
+    const void *caller=__builtin_extract_return_addr(__builtin_return_address(0));
+    if(camera && params && settings_call(caller,(const void *)stock,CAMERA_SERVER,0x11d610,0x1c74b0))
+        publish_burst_selection(params,0);
+    return stock(camera,params);
+}
+
 /* Still and Timelapse share the stock display callback. Use the confirmed
  * top-mode notification to allow pre-roll only in ordinary Photo. */
 __attribute__((visibility("default"),noinline))
@@ -556,7 +624,7 @@ static int queue_live_clip(uint64_t scene, uint64_t wall, enum clip_request kind
 __attribute__((visibility("default")))
 int ml_live_photo_arm_direct(uint64_t wall)
 {
-    if (access(ML_LIVE_ENABLE,R_OK))
+    if (atomic_load(&burst_selection)!=BURST_SINGLE || access(ML_LIVE_ENABLE,R_OK))
         return 0;
     if (!wall || access(ML_HEIF_NATIVE_ENABLE,R_OK) || !heic_live_ready()
         || !atomic_load(&enabled) || !atomic_load(&streaming))
@@ -600,14 +668,19 @@ void ml_live_photo_cancel_direct(uint64_t wall)
 
 /* Both the GUI and the capture client must reject a missing HEIC reservation
  * before dispatching any of the stock capture events. */
-static int admit_heic_capture(const void *caller,const void *stock,
+static int admit_heic_capture(void *camera,const void *caller,const void *stock,
                               uintptr_t caller_offset,uintptr_t stock_offset)
 {
     if(!atomic_load(&photo_profile) ||
        !settings_call(caller,stock,CAMERA_SERVER,caller_offset,stock_offset))return 0;
-    if(!access(ML_HEIF_NATIVE_ENABLE,R_OK) && !access(ML_LIVE_ENABLE,R_OK) && !heic_live_ready())
+    int selection=atomic_load(&burst_selection);
+    if(selection==BURST_SINGLE && !access(ML_HEIF_NATIVE_ENABLE,R_OK) &&
+       !access(ML_LIVE_ENABLE,R_OK) && !heic_live_ready())
         return -EAGAIN;
-    return ml_heif_shutter_ready();
+    int ready=ml_heif_shutter_ready();
+    if(ready<=0)return ready;
+    if(selection==BURST_MULTIPLE && wait_for_live_references())return -EAGAIN;
+    return ml_heif_direct_burst_admit(camera,selection==BURST_MULTIPLE);
 }
 
 typedef int (*camera_start_fn)(void *);
@@ -623,7 +696,7 @@ int cam_event_handler_start_capture(void *camera)
         atomic_store(&original,stock);
     }
     const void *caller=__builtin_extract_return_addr(__builtin_return_address(0));
-    int ready=admit_heic_capture(caller,(const void *)stock,0x14b800,0x91df0);
+    int ready=admit_heic_capture(camera,caller,(const void *)stock,0x14b800,0x91df0);
     return ready<0?ready:stock(camera);
 }
 
@@ -638,7 +711,7 @@ int cam_event_handler_start_shooting(void *camera)
         atomic_store(&original,stock);
     }
     const void *caller=__builtin_extract_return_addr(__builtin_return_address(0));
-    int ready=admit_heic_capture(caller,(const void *)stock,0x14ca00,0x93160);
+    int ready=admit_heic_capture(camera,caller,(const void *)stock,0x14ca00,0x93160);
     return ready<0?ready:stock(camera);
 }
 
@@ -652,8 +725,14 @@ int gst_frwk_cap_start_capture(void *handle,const void *params) {
         if(!stock || stock==gst_frwk_cap_start_capture)return -1001;
         atomic_store(&original,stock);
     }
-    int single=params && *((const unsigned char *)params+0x14)==1;
-    int live_heic=single && access(ML_HEIF_NATIVE_ENABLE,R_OK)==0 && access(ML_LIVE_ENABLE,R_OK)==0;
+    int burst=ml_heif_burst_dispatch_begin(params);
+    if(burst)return burst<0?burst:ml_heif_burst_dispatch_end(stock(handle,params));
+    unsigned count=params?*((const unsigned char *)params+0x14):0;
+    int single=count==1;
+    if(count>1 && !access(ML_HEIF_NATIVE_ENABLE,F_OK))
+        return -EAGAIN;
+    int live_heic=single && atomic_load(&burst_selection)==BURST_SINGLE &&
+        access(ML_HEIF_NATIVE_ENABLE,R_OK)==0 && access(ML_LIVE_ENABLE,R_OK)==0;
     if(live_heic && !heic_live_ready())
         return -EAGAIN;
     int heif = ml_heif_request_shutter(single);
@@ -683,7 +762,8 @@ int gst_frwk_cap_start_capture(void *handle,const void *params) {
     if(params && atomic_load(&enabled))
         trace("capture rc=%d count=%u stream=%d pts=%llu\n",result,
               *((const unsigned char *)params+0x14),atomic_load(&streaming),(unsigned long long)scene);
-    if(!result && single && scene && atomic_load(&enabled) && atomic_load(&streaming) &&
+    if(!result && single && scene && atomic_load(&burst_selection)==BURST_SINGLE &&
+       atomic_load(&enabled) && atomic_load(&streaming) &&
        !(live_heic?pthread_mutex_lock(&trigger_lock):pthread_mutex_trylock(&trigger_lock))) {
         queue_live_clip(scene,capture_wall,live_heic?HEIC_CLIP:JPEG_CLIP);
         pthread_mutex_unlock(&trigger_lock);

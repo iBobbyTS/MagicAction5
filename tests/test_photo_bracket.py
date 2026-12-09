@@ -16,6 +16,7 @@ class PhotoBracketTest(unittest.TestCase):
         self.shutter = struct.pack("<III", 100, 1, 0)
         self.camera = Mock()
         self.camera.photo_idle.return_value = True
+        self.camera.burst_parameters.return_value = (0, 1)
         self.camera.exposure_mode.return_value = 1
         self.camera.picture_storage_format.return_value = 2
         self.camera.picture_format.side_effect = lambda: self.size
@@ -252,3 +253,14 @@ class PhotoBracketTest(unittest.TestCase):
               self.assertRaisesRegex(RuntimeError, "需要 RAW 格式")):
             photo_bracket.run_bracket(self.camera, Mock())
         self.camera.set_picture_format.assert_not_called()
+
+    def test_refuses_stock_burst_before_changing_capture_settings(self):
+        self.camera.burst_parameters.return_value = (1000, 5)
+        with (patch.object(photo_bracket, "health"),
+              patch.object(photo_bracket, "capture") as capture,
+              self.assertRaisesRegex(RuntimeError, "连拍档位")):
+            photo_bracket.run_bracket(self.camera, Mock())
+        self.camera.set_picture_format.assert_not_called()
+        self.camera.set_burst_parameters.assert_not_called()
+        self.camera.set_exposure_bias.assert_not_called()
+        capture.assert_not_called()

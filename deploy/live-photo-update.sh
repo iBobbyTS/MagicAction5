@@ -25,6 +25,7 @@ start_apps() {
 
 test "$(getprop ro.product.name)" = qcs8550_ac204
 for entry in \
+    da7713234f19353054fd9faede2fa9feb211a99564ba4352d796d538cf9c859f:/usr/lib/libdcam_camera_service_server.so \
     3e4c81ecde3b9fed05066fa683e468a8e3ba4134e1a0e3ffab0b463598e94ea6:/usr/lib/libgst_frwk_base.so \
     4c7c83e8ed5b2771fe05d53b5c2893c6802d5ce274e4e0a75d2f96bf259ab6a9:/usr/lib/gstreamer-1.0/libgstdjiqmmfsrc.so \
     a3711978fcb9ee3e9a7a0a3aa6a3357fc195b1861716b058438a54bd2e589db0:/usr/lib/libdcam_cs_topmode_common_still.so \

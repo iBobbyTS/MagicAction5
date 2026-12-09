@@ -12,6 +12,35 @@ from daemon import heif_service as heif, live_photo_service as live
 from daemon import live_photo_pair as pair
 
 
+class HeifBurstTest(unittest.TestCase):
+    def test_pairs_queued_frames_by_sensor_timestamp_and_shutter(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            output = root / "DJI_20261209120000_0001_D.HEIC"
+            wall = 1_800_000_000_000_000_000
+            for name in ("01-300.tiles", "02-100.tiles"):
+                frame = root / name
+                frame.write_bytes(bytes(24))
+                frame.chmod(0o777)  # The internal exFAT mount reports its own mode.
+            common = {"output": str(output)}
+            records = [
+                dict(common, timestamp_ns=100, requested_wall_ns=wall + 1, received_wall_ns=wall + 200),
+                dict(common, timestamp_ns=300, requested_wall_ns=wall, received_wall_ns=wall + 800),
+                dict(common, timestamp_ns=100, requested_wall_ns=wall, received_wall_ns=wall + 900),
+            ]
+            payload = lambda rows: "".join(json.dumps(row) + "\n" for row in rows).encode()
+            self.assertIsNone(heif.direct_burst_frames(root, wall, 2, payload(records[:2]), {root}))
+            result = heif.direct_burst_frames(root, wall, 2, payload(records), {root})
+            self.assertEqual([(frame.name, name.name, record["frame_wall_ns"]) for frame, name, record in result],
+                             [("02-100.tiles", output.stem + "_001.HEIC", wall + 600),
+                              ("01-300.tiles", output.stem + "_002.HEIC", wall + 800)])
+            duplicate = root / "01-100.tiles"
+            duplicate.write_bytes(bytes(24))
+            duplicate.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "连拍帧无效"):
+                heif.direct_burst_frames(root, wall, 2, payload(records), {root})
+
+
 class HeifJpegCleanupTest(unittest.TestCase):
     def test_live_receipt_matches_exact_shutter_and_keeps_the_pair_separate(self):
         with tempfile.TemporaryDirectory() as folder:

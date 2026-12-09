@@ -4,6 +4,8 @@
 
 在普通 Video Pro 的 4K59.94 档，可从前屏或后屏的原生色彩菜单选择 D-Log 或 C-Log2。「预览还原」关闭时，两块屏显示所选 Log 的平坦取景。打开时，使用对应的 SDR 监看曲线。录制按所选 Log 输出原厂 HEVC Main10。[双屏预览与实拍记录](docs/findings/dlog.md#2026-12-06-双屏-log-预览与灰闪修复)
 
+普通拍照支持用原厂定时档位连拍 HEIC 和 HEIC+RAW。选中连拍档位时，前后屏的 Live Photo 和计算摄影显示「不可用」，切回单拍后各自恢复原来的开关状态。[连拍实测与互斥行为](docs/findings/heic-burst.md)
+
 ## 快速开始
 
 首次连接或没有工程 ADB，先看[工程模式与设备连接](docs/device/README.md)。已有工程 ADB 时，先[确认设备和固件](docs/device/README.md#核对root模式和两项固件指纹)，然后从项目根按[部署手册](docs/deployment/README.md)操作。
@@ -12,7 +14,7 @@
 bash deploy/deploy.sh 123456789ABCDEF
 ```
 
-全量部署会构建并更新前后屏、间隔拍摄、仅 RAW 和两种 Log，自动备份并更新两份原厂插件配置。已全量部署当前后台、只改后屏时，可以用[后屏快速更新](docs/deployment/README.md#开发调试)。
+全量部署会构建并更新前后屏插件和拍照、录像功能组件，自动备份并更新两份原厂插件配置。已全量部署当前后台、只改后屏时，可以用[后屏快速更新](docs/deployment/README.md#开发调试)。
 
 **验收后默认保留工程 ADB。** 只有设备所有者明确要求「切回日常模式」，才另行[恢复原厂引导](docs/device/recovery.md#切回日常模式)。要停用附加功能，走[应用层回退](docs/deployment/README.md#应用层回退)。
 
