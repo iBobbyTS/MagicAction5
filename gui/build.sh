@@ -16,6 +16,7 @@ echo "built: $(pwd)/libmagiclapse_gui.so"
 echo "built: $(cd ../daemon && pwd)/libmagiclapse_dlog.so"
 "$ZIG" cc -target aarch64-linux-gnu.2.35 -O2 -fPIC -fvisibility=hidden -shared \
     -o ../daemon/libmagiclapse_live_photo.so ../daemon/live_photo_capture.c ../daemon/photo_burst_capture.c \
+    ../daemon/heif_direct_app.c ../daemon/heif_direct_raw.c \
     ../daemon/photo_burst_meter.c ../daemon/photo_preview_drain.c \
     ../daemon/photo_preview_perf.c ../daemon/photo_preview_perf.S ../daemon/heif_shutter.c \
     ../daemon/live_photo_cache.c ../daemon/live_photo_codec.c -ldl -pthread
@@ -28,6 +29,7 @@ echo "built: $(cd ../daemon && pwd)/magiclapse-live-mux"
 echo "built: $(cd ../daemon && pwd)/libmagiclapse_heif.so"
 "$ZIG" cc -target aarch64-linux-gnu.2.35 -O2 -fPIC -fvisibility=hidden -shared \
     -o ../daemon/libmagiclapse_integer_sensor.so ../daemon/integer_fps_sensor.c ../daemon/heif_native_capture.c \
+    ../daemon/heif_direct_qmmf.c ../daemon/heif_direct_dma.c \
     ../daemon/heif_disk_spool.c ../daemon/photo_preview_drain.c -ldl -pthread
 "$ZIG" cc -target aarch64-linux-gnu.2.35 -O2 -fPIC -fvisibility=hidden -fno-omit-frame-pointer -shared \
     -o ../daemon/libmagiclapse_integer_video.so ../daemon/integer_fps_video.c ../daemon/integer_fps_save.c -ldl

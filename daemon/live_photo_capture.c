@@ -462,11 +462,11 @@ static int pause_live_preview(void)
     return wait_for_live_references();
 }
 
-static int camera_call(const void *caller,const void *stock,
-                       uintptr_t caller_offset,uintptr_t stock_offset)
+static int settings_call(const void *caller,const void *stock,const char *module,
+                         uintptr_t caller_offset,uintptr_t stock_offset)
 {
     Dl_info info={0},target={0};
-    return dladdr(caller,&info) && info.dli_fname && !strcmp(info.dli_fname,CAMERA_SERVER) &&
+    return dladdr(caller,&info) && info.dli_fname && !strcmp(info.dli_fname,module) &&
            (uintptr_t)caller-(uintptr_t)info.dli_fbase==caller_offset &&
            dladdr(stock,&target) && target.dli_fbase==info.dli_fbase &&
            (uintptr_t)stock-(uintptr_t)target.dli_fbase==stock_offset;
@@ -486,7 +486,7 @@ int camera_on_mode_profile_changed(void *camera,int profile)
         atomic_store(&original,stock);
     }
     const void *caller=__builtin_extract_return_addr(__builtin_return_address(0));
-    if(camera && camera_call(caller,(const void *)stock,0x11368c,0x1be370))
+    if(camera && settings_call(caller,(const void *)stock,CAMERA_SERVER,0x11368c,0x1be370))
         atomic_store(&photo_profile,profile==PHOTO_PROFILE);
     return stock(camera,profile);
 }
@@ -505,7 +505,7 @@ int cam_event_handler_set_mode_profile(void *camera,int profile)
         atomic_store(&original,stock);
     }
     const void *caller=__builtin_extract_return_addr(__builtin_return_address(0));
-    if(!camera || !camera_call(caller,(const void *)stock,0x150850,0x9b840))
+    if(!camera || !settings_call(caller,(const void *)stock,CAMERA_SERVER,0x150850,0x9b840))
         return stock(camera,profile);
     int result=pause_live_preview();
     if(!result)result=stock(camera,profile);
@@ -526,13 +526,120 @@ int cam_event_handler_set_picture_format(void *camera,const void *format)
         atomic_store(&original,stock);
     }
     const void *caller=__builtin_extract_return_addr(__builtin_return_address(0));
-    if(!camera || !format || !camera_call(caller,(const void *)stock,0x150b40,0x9cbf0))
+    if(!camera || !format || !settings_call(caller,(const void *)stock,CAMERA_SERVER,0x150b40,0x9cbf0))
         return stock(camera,format);
 
     int result=pause_live_preview();
     if(!result)result=stock(camera,format);
+    if(!result && atomic_load(&photo_profile))result=ml_heif_refresh_preview(format);
     atomic_fetch_sub(&preview_pauses,1);
     return result;
+}
+
+static int heic_live_ready(void)
+{
+    return atomic_load(&warmed) && access(ML_LIVE_HEIC_ENCODING,F_OK)!=0 &&
+           access(ML_LIVE_HEIC_READY,F_OK)!=0;
+}
+
+static int queue_live_clip(uint64_t scene, uint64_t wall, enum clip_request kind)
+{
+    if (request || access(ML_LIVE_READY,F_OK)==0 || access(ML_LIVE_PART,F_OK)==0)
+        return 0;
+    still_pts=scene;
+    wall_ns=wall;
+    request=kind;
+    atomic_store(&shutter_wait_until,clock_ns(CLOCK_MONOTONIC)+SHUTTER_WAIT_NS);
+    return 1;
+}
+
+__attribute__((visibility("default")))
+int ml_live_photo_arm_direct(uint64_t wall)
+{
+    if (access(ML_LIVE_ENABLE,R_OK))
+        return 0;
+    if (!wall || access(ML_HEIF_NATIVE_ENABLE,R_OK) || !heic_live_ready()
+        || !atomic_load(&enabled) || !atomic_load(&streaming))
+        return -EAGAIN;
+
+    int result=-EAGAIN;
+    pthread_mutex_lock(&trigger_lock);
+    uint64_t scene=atomic_load(&last_sample_pts);
+    if (scene && !request && access(ML_LIVE_HEIC_READY,F_OK)!=0
+        && access(ML_LIVE_READY,F_OK)!=0 && access(ML_LIVE_PART,F_OK)!=0) {
+        int receipt=ml_heif_direct_shutter_active()?
+            open(ML_HEIF_NATIVE_STAMP,O_WRONLY|O_CLOEXEC|O_NOFOLLOW):-1;
+        if (receipt>=0) {
+            struct stat info;
+            int recorded=!fstat(receipt,&info) && info.st_size==0 &&
+                         write(receipt,&wall,sizeof(wall))==sizeof(wall);
+            int closed=close(receipt)==0;
+            if (recorded && closed && queue_live_clip(scene,wall,HEIC_CLIP))
+                result=1;
+        }
+    }
+    pthread_mutex_unlock(&trigger_lock);
+    return result;
+}
+
+__attribute__((visibility("default")))
+void ml_live_photo_cancel_direct(uint64_t wall)
+{
+    uint64_t recorded=0;
+    pthread_mutex_lock(&trigger_lock);
+    int receipt=open(ML_HEIF_NATIVE_STAMP,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    if (receipt>=0) {
+        if (read(receipt,&recorded,sizeof(recorded))==sizeof(recorded) && recorded==wall) {
+            if (request==HEIC_CLIP && wall_ns==wall)
+                request=NO_CLIP;
+        }
+        close(receipt);
+    }
+    pthread_mutex_unlock(&trigger_lock);
+}
+
+/* Both the GUI and the capture client must reject a missing HEIC reservation
+ * before dispatching any of the stock capture events. */
+static int admit_heic_capture(const void *caller,const void *stock,
+                              uintptr_t caller_offset,uintptr_t stock_offset)
+{
+    if(!atomic_load(&photo_profile) ||
+       !settings_call(caller,stock,CAMERA_SERVER,caller_offset,stock_offset))return 0;
+    if(!access(ML_HEIF_NATIVE_ENABLE,R_OK) && !access(ML_LIVE_ENABLE,R_OK) && !heic_live_ready())
+        return -EAGAIN;
+    return ml_heif_shutter_ready();
+}
+
+typedef int (*camera_start_fn)(void *);
+
+__attribute__((visibility("default"),noinline))
+int cam_event_handler_start_capture(void *camera)
+{
+    static _Atomic(camera_start_fn) original;
+    camera_start_fn stock=atomic_load(&original);
+    if(!stock) {
+        stock=dlsym(RTLD_NEXT,"cam_event_handler_start_capture");
+        if(!stock || stock==cam_event_handler_start_capture)return -1001;
+        atomic_store(&original,stock);
+    }
+    const void *caller=__builtin_extract_return_addr(__builtin_return_address(0));
+    int ready=admit_heic_capture(caller,(const void *)stock,0x14b800,0x91df0);
+    return ready<0?ready:stock(camera);
+}
+
+__attribute__((visibility("default"),noinline))
+int cam_event_handler_start_shooting(void *camera)
+{
+    static _Atomic(camera_start_fn) original;
+    camera_start_fn stock=atomic_load(&original);
+    if(!stock) {
+        stock=dlsym(RTLD_NEXT,"cam_event_handler_start_shooting");
+        if(!stock || stock==cam_event_handler_start_shooting)return -1001;
+        atomic_store(&original,stock);
+    }
+    const void *caller=__builtin_extract_return_addr(__builtin_return_address(0));
+    int ready=admit_heic_capture(caller,(const void *)stock,0x14ca00,0x93160);
+    return ready<0?ready:stock(camera);
 }
 
 __attribute__((visibility("default")))
@@ -547,8 +654,7 @@ int gst_frwk_cap_start_capture(void *handle,const void *params) {
     }
     int single=params && *((const unsigned char *)params+0x14)==1;
     int live_heic=single && access(ML_HEIF_NATIVE_ENABLE,R_OK)==0 && access(ML_LIVE_ENABLE,R_OK)==0;
-    if(live_heic && (!atomic_load(&warmed) || access(ML_LIVE_HEIC_ENCODING,F_OK)==0 ||
-                     access(ML_LIVE_HEIC_READY,F_OK)==0))
+    if(live_heic && !heic_live_ready())
         return -EAGAIN;
     int heif = ml_heif_request_shutter(single);
     if (heif < 0)
@@ -579,12 +685,7 @@ int gst_frwk_cap_start_capture(void *handle,const void *params) {
               *((const unsigned char *)params+0x14),atomic_load(&streaming),(unsigned long long)scene);
     if(!result && single && scene && atomic_load(&enabled) && atomic_load(&streaming) &&
        !(live_heic?pthread_mutex_lock(&trigger_lock):pthread_mutex_trylock(&trigger_lock))) {
-        if(!request && access(ML_LIVE_READY,F_OK)!=0 && access(ML_LIVE_PART,F_OK)!=0) {
-            still_pts=scene;
-            wall_ns=capture_wall;
-            request=live_heic?HEIC_CLIP:JPEG_CLIP;
-            atomic_store(&shutter_wait_until,clock_ns(CLOCK_MONOTONIC)+SHUTTER_WAIT_NS);
-        }
+        queue_live_clip(scene,capture_wall,live_heic?HEIC_CLIP:JPEG_CLIP);
         pthread_mutex_unlock(&trigger_lock);
     }
     return result;

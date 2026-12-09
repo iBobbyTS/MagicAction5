@@ -23,12 +23,14 @@ FMT_JPEG_RAW = 2
 if __package__:
     from .camera_control import Camera, picture_geometry, with_picture_geometry
     from .control_socket import open_command_socket, receive_command, send_command
-    from .heif_service import (DISK_CAPTURE_MEMORY, arm_native_heif, disable_native_heif, native_capture_mode, native_heif_busy,
-                               native_heif_ready, watch_native_heif)
+    from .heif_service import (DISK_CAPTURE_MEMORY, arm_native_heif, direct_app_geometry, disable_native_heif,
+                               exit_direct_heif_preview, memory_available, native_capture_mode,
+                               native_heif_busy, native_heif_ready,
+                               refresh_native_heif_preview, watch_native_heif, write_native_capture_mode)
     from .integer_fps_profiles import RUNTIME as FPS_RUNTIME, integer_mode_selected, select_video_rate_mode
     from .live_photo_service import (ENABLE as LIVE_ENABLE, FAILED as LIVE_FAILED, HEIC_ENCODING,
                                      START_MEMORY as LIVE_START_MEMORY, WARM as LIVE_WARM, enable_live_photo,
-                                     live_photo_ready, prepare_live_photo, wait_live_photo_drained, watch_live_photos)
+                                     live_photo_ready, prepare_photo_preview, wait_live_photo_drained, watch_live_photos)
     from .photo_bracket import RAW_PREFERENCE, confirm_computational_raw, run_bracket, select_computational_raw, settle
     from .video_color import select_dlog_color
 else:
@@ -36,12 +38,14 @@ else:
     sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
     from camera_control import Camera, picture_geometry, with_picture_geometry
     from control_socket import open_command_socket, receive_command, send_command
-    from heif_service import (DISK_CAPTURE_MEMORY, arm_native_heif, disable_native_heif, native_capture_mode, native_heif_busy,
-                              native_heif_ready, watch_native_heif)
+    from heif_service import (DISK_CAPTURE_MEMORY, arm_native_heif, direct_app_geometry, disable_native_heif,
+                              exit_direct_heif_preview, memory_available, native_capture_mode,
+                              native_heif_busy, native_heif_ready,
+                              refresh_native_heif_preview, watch_native_heif, write_native_capture_mode)
     from integer_fps_profiles import RUNTIME as FPS_RUNTIME, integer_mode_selected, select_video_rate_mode
     from live_photo_service import (ENABLE as LIVE_ENABLE, FAILED as LIVE_FAILED, HEIC_ENCODING,
                                     START_MEMORY as LIVE_START_MEMORY, WARM as LIVE_WARM, enable_live_photo,
-                                    live_photo_ready, prepare_live_photo, wait_live_photo_drained, watch_live_photos)
+                                    live_photo_ready, prepare_photo_preview, wait_live_photo_drained, watch_live_photos)
     from photo_bracket import RAW_PREFERENCE, confirm_computational_raw, run_bracket, select_computational_raw, settle
     from video_color import select_dlog_color
 
@@ -268,9 +272,21 @@ def run(control_sock):
         # GUI 状态轮询有延迟；运行中的配置变更由 daemon 最终拒绝。
         elif cmd.startswith("enable") and not running:
             try:
-                enabled = int(cmd.split()[1]) != 0
+                chosen = int(cmd.split()[1]) != 0
             except (ValueError, IndexError):
-                enabled = not enabled
+                chosen = not enabled
+            if chosen and direct_app_geometry() is not None:
+                try:
+                    enable_live_photo(False)
+                    wait_live_photo_drained()
+                    exit_direct_heif_preview(cam)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    log(f"间隔拍摄: {exc}")
+                    sync_live()
+                    chosen = enabled
+                finally:
+                    cam.close()
+            enabled = chosen
             if enabled:
                 bracket["bracket_enabled"] = 0
                 live_photo = False
@@ -292,6 +308,7 @@ def run(control_sock):
                         raise RuntimeError("连接相机失败")
                     enable_live_photo(False)
                     wait_live_photo_drained()
+                    exit_direct_heif_preview(cam)
                     select_computational_raw(cam)
                     enabled = state["enabled"] = False
                     live_photo = False
@@ -313,7 +330,8 @@ def run(control_sock):
                     if native_heif and native_capture_mode()[2] != 2:
                         raise RuntimeError("HEIC Live Photo 的磁盘暂存尚未就绪")
                     try:
-                        prepare_live_photo(log, DISK_CAPTURE_MEMORY if native_heif else LIVE_START_MEMORY)
+                        prepare_photo_preview(log, DISK_CAPTURE_MEMORY if native_heif else LIVE_START_MEMORY,
+                                              "Live Photo", heic=bool(native_heif))
                     except (OSError, RuntimeError, ValueError) as exc:
                         log(f"Live Photo 准备缓冲: {exc}")
                 enable_live_photo(chosen)
@@ -334,11 +352,13 @@ def run(control_sock):
             requested = int(cmd[-1]) if selected is None else (1 if selected == 1 else 2 if selected == 4 else 0)
             if native_heif_busy():
                 log("HEIC: 上一张照片还在写入")
-            elif requested == 0 and selected is None:
+            elif requested == 0 and selected is None and direct_app_geometry() is None:
                 disable_native_heif()
                 native_heif = 0
             else:
                 original_storage = None
+                original_mode = None
+                selection_changed = False
                 if selected is not None:
                     photo_format_target = selected
                     publish(running, frames, interval, "就绪", enabled, profile=profile, profile_at=profile_at)
@@ -348,37 +368,56 @@ def run(control_sock):
                     original_storage = cam.picture_storage_format()
                     if original_storage not in (1, 2):
                         raise RuntimeError("无法确认原厂照片格式")
-                    storage = requested or (2 if selected in (2, 3) else 1)
+                    try:
+                        original_mode = native_capture_mode()
+                    except FileNotFoundError:
+                        pass
+                    storage = 2 if selected in (2, 3) else 1
+                    if selected is None:
+                        storage = original_storage
+                    if requested:
+                        storage = requested
                     # A change between JPEG and JPEG+RAW rebuilds liveview.
                     # Return preview samples before the stock graph stops.
-                    if requested or storage != original_storage:
+                    if requested or storage != original_storage or direct_app_geometry() is not None:
                         enable_live_photo(False)
                         wait_live_photo_drained()
                     if requested:
                         if not native_heif_ready():
                             raise RuntimeError("HEIC 未压缩取帧模块未就绪")
                         settle(cam, cam.picture_storage_format, cam.set_picture_storage_format, storage)
+                        prepare_photo_preview(log, DISK_CAPTURE_MEMORY, "HEIC", heic=True)
+                        if memory_available() < DISK_CAPTURE_MEMORY:
+                            raise RuntimeError("HEIC 暂存所需内存尚未恢复")
+                        selection_changed = True
                         arm_native_heif(cam.picture_format(), storage, live=live_photo)
-                        if live_photo:
-                            try:
-                                prepare_live_photo(log, DISK_CAPTURE_MEMORY)
-                            except (OSError, RuntimeError, ValueError) as exc:
-                                log(f"Live Photo 准备缓冲: {exc}")
                     else:
+                        selection_changed = True
+                        disable_native_heif()
                         if selected == 2:
                             select_computational_raw(cam)
                         else:
                             settle(cam, cam.picture_storage_format, cam.set_picture_storage_format, storage)
-                        disable_native_heif()
+                    refresh_native_heif_preview(cam)
                     if selected is not None and selected != 2:
                         RAW_PREFERENCE.unlink(missing_ok=True)
                     native_heif = requested
                     sync_heif()
                     save_cfg()
-                except (OSError, RuntimeError) as exc:
+                except (OSError, RuntimeError, ValueError) as exc:
                     log(f"HEIC: {exc}")
-                    if original_storage and cam.photo_idle() and cam.picture_storage_format() != original_storage:
-                        cam.set_picture_storage_format(original_storage)
+                    if original_storage and cam.photo_idle():
+                        try:
+                            if selection_changed:
+                                if original_mode is None:
+                                    disable_native_heif()
+                                else:
+                                    write_native_capture_mode(*original_mode)
+                            settle(cam, cam.picture_storage_format, cam.set_picture_storage_format, original_storage)
+                            if selection_changed:
+                                refresh_native_heif_preview(cam)
+                        except (OSError, RuntimeError, ValueError) as restore:
+                            log(f"HEIC 恢复照片设置: {restore}")
                 finally:
                     cam.close()
                     photo_format_target = -1

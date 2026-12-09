@@ -15,7 +15,8 @@ check_idle() {
 buffers_ready() {
     available=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)
     contiguous=$(awk '/^CmaFree:/ { print $2 }' /proc/meminfo)
-    [ "$available" -ge 1700000 ] && [ "$contiguous" -ge 131072 ]
+    [ "$available" -ge 1700000 ] &&
+        { [ "$contiguous" -ge 131072 ] || /bin/sh "$root/dlog-runtime.sh" camera-dma-released; }
 }
 start_apps() {
     timeout 15 systemctl start "$recorder"
@@ -23,7 +24,24 @@ start_apps() {
 }
 
 test "$(getprop ro.product.name)" = qcs8550_ac204
-test "$(sha256sum /usr/lib/libgst_frwk_base.so | cut -d' ' -f1)" = 3e4c81ecde3b9fed05066fa683e468a8e3ba4134e1a0e3ffab0b463598e94ea6
+for entry in \
+    3e4c81ecde3b9fed05066fa683e468a8e3ba4134e1a0e3ffab0b463598e94ea6:/usr/lib/libgst_frwk_base.so \
+    4c7c83e8ed5b2771fe05d53b5c2893c6802d5ce274e4e0a75d2f96bf259ab6a9:/usr/lib/gstreamer-1.0/libgstdjiqmmfsrc.so \
+    a3711978fcb9ee3e9a7a0a3aa6a3357fc195b1861716b058438a54bd2e589db0:/usr/lib/libdcam_cs_topmode_common_still.so \
+    585520cf4e8620fdd4560e0647c19b344e5885d8dd0e78ff663915d4555c4a09:/usr/lib/libdcam_topmode_comm.so \
+    7e4a76b751655948e717cad49bd530193b92fb5c74564b54c63a6785d03c874d:/usr/lib/libdcam_camdev.so \
+    d072ae7993dea3d58f65cf1dc2aac458190880cffa6bac70aab8d6573e9908b3:/usr/lib/libdcam_base.so \
+    08dc8ead069a96dded0c000a5d75e09e0989784d80212f16e52ef2abf696c08d:/usr/lib/libdcam_state_util.so \
+    82b0c3b71065616cbb2de6cc2ad3b355222a6250020252080b24086fb9c61184:/usr/lib/libdcam_cs_cbb.so \
+    8d406edecd75d3cb36f7480a4026df29359c75479b80dec50130eb13b13dde96:/usr/lib/libdcam_storage_dev.so \
+    6a916de84dbd928b2fa378eb7d866bdecca097671901093bcf605a586919aba2:/usr/lib/libdcam_fnm.so \
+    0c563816644441057a9fa0a63f0b1611541cbca7531e18c6779dd1066d43ccb5:/usr/lib/libdcam_fnm_ent2.so; do
+    digest=$(sha256sum "${entry#*:}")
+    if [ "${digest%% *}" != "${entry%%:*}" ]; then
+        printf 'Unexpected camera library: %s\n' "${entry#*:}" >&2
+        exit 1
+    fi
+done
 test ! -L "$root" && test ! -L "$lib" && test ! -L "$candidate" && test -x "$lib" && test -x "$candidate"
 test ! -e /run/magiclapse-photo/live.frames.tmp
 case "$replace_sensor" in 0|1) ;; *) exit 2 ;; esac
@@ -50,7 +68,10 @@ if [ "$replace_sensor" = 1 ]; then
     for entry in \
         0a7849e665894a0d228cef5b54e7d6663abb1d73b5403736887f80a1755c80db:/usr/lib/libqmmf_recorder_service.so \
         a9af3babc6333e812d85473f9f65e19e110fc94bfdfe2d04dd066d8c37f7652f:/usr/lib/libqmmf_recorder_client.so \
-        4c7c83e8ed5b2771fe05d53b5c2893c6802d5ce274e4e0a75d2f96bf259ab6a9:/usr/lib/gstreamer-1.0/libgstdjiqmmfsrc.so; do
+        88e1f68458e2f13afc0c9dfed669b673603d6bd7511316d391ca6a9b79d85340:/usr/lib/libqmmf_camera_adaptor.so \
+        85b358c31b43804faa69ed1df3398fa1c269ae69a7a826336e02f2111e073fb3:/usr/lib/libqmmf_memory_interface.so \
+        015e5ba2e0c99671cfe8a61ef8bb98555f57a0911d1fee9501ffa9764154658b:/usr/lib/libgbm.so \
+        2f57a20c89b79f3e9d88921f8536facd5d1621119f2645918cacf226501231f9:/usr/lib/hw/com.qti.chi.override.so; do
         digest=$(sha256sum "${entry#*:}")
         test "${digest%% *}" = "${entry%%:*}"
     done

@@ -76,13 +76,15 @@ def pause_for_heic():
         HEIC_ENCODING.unlink(missing_ok=True)
 
 
-def prepare_live_photo(log, minimum=START_MEMORY):
+def prepare_photo_preview(log, minimum, label, *, heic=False):
     # Older full deployments import STOCK_NAME from this module. Load the
     # shared preview release only when needed, after both modules are ready.
     if __package__:
         from .heif_service import DIMENSIONS, memory_available, release_native_photo_memory
+        from .photo_bracket import rebuild_photo_preview
     else:
         from heif_service import DIMENSIONS, memory_available, release_native_photo_memory
+        from photo_bracket import rebuild_photo_preview
     available = memory_available()
     if available >= minimum or int(THERMAL.read_text()) >= 62_000:
         return
@@ -91,14 +93,19 @@ def prepare_live_photo(log, minimum=START_MEMORY):
     try:
         if not camera.connect() or not camera.photo_idle():
             return
-        dimensions = DIMENSIONS.get(picture_geometry(camera.picture_format()))
+        original = camera.picture_format()
+        dimensions = DIMENSIONS.get(picture_geometry(original))
         storage = camera.picture_storage_format()
+        if not dimensions or storage not in (1, 2):
+            return
+        if heic:
+            release_native_photo_memory(dimensions, storage, minimum)
+        else:
+            rebuild_photo_preview(camera, original, storage, preserve_aspect=True)
     finally:
         camera.close()
-    if dimensions and storage in (1, 2):
-        release_native_photo_memory(dimensions, storage)
-        if log is not None:
-            log(f"Live Photo 准备缓冲 {available} → {memory_available()} KiB")
+    if log is not None:
+        log(f"{label} 准备缓冲 {available} → {memory_available()} KiB")
 
 
 def selected_still(wall_ns):

@@ -1,0 +1,153 @@
+"""Build a DNG header around the camera's already staged Bayer strip."""
+from fractions import Fraction
+import json
+import math
+import os
+import stat
+import struct
+
+if __package__:
+    from .preview_compactor import entries, tiff
+else:
+    from preview_compactor import entries, tiff
+
+HEADER_BYTES = 8192
+GAIN_POINTS = (13, 17, 3)
+TIFF_BYTES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8}
+# The stock DNG has body calibration in IFD0 and CFA declarations in its
+# first SubIFD. Do not inherit previews, offsets, or per-frame values.
+ROOT_TAGS = {271, 272, 50706, 50707, 50708, 50721, 50722, 50778, 50779}
+CFA_TAGS = {33421, 33422, 50710, 50713, 50714, 50717, 50718}
+
+
+def integers(kind, *values):
+    code = {3: "H", 4: "I"}[kind]
+    return kind, len(values), struct.pack("<" + code * len(values), *values)
+
+
+def fractions(kind, *values):
+    code = {5: "<II", 10: "<ii"}[kind]
+    values = [Fraction(value).limit_denominator(10**8) for value in values]
+    return kind, len(values), b"".join(struct.pack(code, f.numerator, f.denominator) for f in values)
+
+
+def stock_calibration(path):
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("DNG 校准样本无效")
+        data = source.read(128 * 1024)
+    order, root_at = tiff(data, 0, len(data))
+    if order != "<":
+        raise ValueError("DNG 校准样本字节序无效")
+
+    def value(tag):
+        kind, n, offset = tag
+        size = TIFF_BYTES.get(kind, 0) * n
+        if not 0 < size <= 4096:
+            raise ValueError("DNG 校准标签无效")
+        if size > 4:
+            offset, = struct.unpack_from("<I", data, offset)
+        if not 8 <= offset <= len(data) - size:
+            raise ValueError("DNG 校准标签超出文件范围")
+        return kind, n, data[offset:offset+size]
+
+    root = entries(data, order, root_at, len(data))
+    if 330 not in root or root[330][:2] != (4, 2) or not ROOT_TAGS <= root.keys():
+        raise ValueError("DNG 校准需要原厂 DNG 样本")
+    raw_at, _ = struct.unpack("<II", value(root[330])[2])
+    raw = entries(data, order, raw_at, len(data))
+    if not CFA_TAGS <= raw.keys():
+        raise ValueError("DNG 校准缺少 Bayer 标签")
+    return validate_calibration({k: value(root[k]) for k in ROOT_TAGS} |
+                                {k: value(raw[k]) for k in CFA_TAGS})
+
+
+def validate_calibration(tags):
+    if (tags.keys() != ROOT_TAGS | CFA_TAGS or tags[271] != (2, 4, b"DJI\0") or
+            tags[272] != (2, 6, b"AC004\0") or tags[33422] != (1, 4, bytes((2, 1, 1, 0))) or
+            tags[50717] != integers(3, 16383) or tags[50721][:2] != (10, 9) or tags[50722][:2] != (10, 9)):
+        raise ValueError("DNG 校准样本与 Action 5 不匹配")
+    return tags
+
+
+def calibration_json(tags):
+    return json.dumps({k: [kind, n, payload.hex()] for k, (kind, n, payload) in tags.items()},
+                      separators=(",", ":")) + "\n"
+
+
+def parse_calibration(data):
+    try:
+        tags = {int(k): (kind, n, bytes.fromhex(payload))
+                for k, (kind, n, payload) in json.loads(data).items()}
+    except (TypeError, AttributeError, ValueError) as exc:
+        raise ValueError("DNG 校准记录无效") from exc
+    return validate_calibration(tags)
+
+
+def encode_tiff(root, exif):
+    root = dict(root)
+    exif_at = 8 + 6 + 12 * (len(root)+1)
+    root[0x8769] = integers(4, exif_at)
+    data_at = exif_at + 6 + 12 * len(exif)
+    values = bytearray()
+
+    def encode_ifd(tags):
+        result = bytearray(struct.pack("<H", len(tags)))
+        for tag, (kind, count, payload) in sorted(tags.items()):
+            if TIFF_BYTES.get(kind, 0) * count != len(payload):
+                raise ValueError("无效的 TIFF 标签尺寸")
+            if len(payload) <= 4:
+                inline = payload.ljust(4, b"\0")
+            else:
+                inline = struct.pack("<I", data_at + len(values))
+                values.extend(payload)
+                if len(values) % 2:
+                    values.append(0)
+            result.extend(struct.pack("<HHI", tag, kind, count) + inline)
+        return result + bytes(4)
+
+    return b"II*\0" + struct.pack("<I", 8) + encode_ifd(root) + encode_ifd(exif) + values
+
+
+def lens_opcodes(dimensions, gain):
+    width, height = dimensions
+    rows, columns, channels = GAIN_POINTS
+    if len(gain) != rows * columns * channels or not all(0.1 <= g <= 16 for g in gain):
+        raise ValueError("DNG 缺少本帧镜头增益")
+    samples = struct.pack(f">{len(gain)}f", *gain)
+    geometry = struct.pack(">10I4dI", 0, 0, height, width, 0, channels, 1, 1, rows, columns,
+                           1/(rows-1), 1/(columns-1), 0, 0, channels)
+    # The original files declare identity rectilinear warp for all three
+    # channels. The measured gain map varies per exposure and comes from ISP.
+    identity = struct.pack(">I20d", channels, *((1.0, 0, 0, 0, 0, 0) * channels), 0.5, 0.5)
+    return (struct.pack(">I4I", 2, 9, 0x01030000, 0, len(geometry)+len(samples)) +
+            geometry + samples + struct.pack(">4I", 1, 0x01030000, 0, len(identity)) + identity)
+
+
+def write_header(fd, dimensions, record, exif, calibration, gain):
+    width, height = dimensions
+    r, g, b = record.get("awb", (0, 0, 0))
+    predictive, adrc = record.get("predictive", 0), record.get("adrc", 0)
+    if not all(type(v) in (int, float) and 0 < v <= 64 for v in (r, g, b, predictive, adrc)):
+        raise ValueError("DNG 缺少本帧白平衡或基准曝光")
+    payload = width * height * 2
+    opcodes = lens_opcodes(dimensions, gain)
+    tags = dict(calibration)
+    tags.update({
+        0xfe: integers(4, 0), 0x100: integers(4, width), 0x101: integers(4, height),
+        0x102: integers(3, 16), 0x103: integers(3, 1), 0x106: integers(3, 32803),
+        0x111: integers(4, HEADER_BYTES), 0x115: integers(3, 1),
+        0x116: integers(4, height), 0x117: integers(4, payload), 0x11c: integers(3, 1),
+        0xc61f: fractions(5, 0, 0), 0xc620: fractions(5, width, height),
+        0xc628: fractions(5, g/r, 1, g/b),
+        0xc62a: fractions(10, math.log2(predictive * adrc)),
+        0xc62b: fractions(5, 1), 0xc62c: fractions(5, 1),
+        0xc68d: integers(4, 0, 0, height, width), 0xc74e: (7, len(opcodes), opcodes),
+    })
+    head = encode_tiff(tags, exif)
+    if len(head) > HEADER_BYTES or os.pwrite(fd, head, 0) != len(head):
+        raise OSError("DNG 文件头写入不完整")
+    os.ftruncate(fd, HEADER_BYTES + payload)
+    os.fsync(fd)

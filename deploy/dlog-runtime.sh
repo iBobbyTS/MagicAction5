@@ -128,6 +128,12 @@ if [ "$mode" = preflight ]; then
     exit 0
 fi
 
+if [ "$mode" = camera-dma-released ]; then
+    [ "$(getprop ro.product.name)" = qcs8550_ac204 ]
+    camera_dma_pools_ready
+    exit 0
+fi
+
 if [ "$mode" = preview-recover ]; then
     expected=${2:-}
     case "$expected" in ''|*[!0-9]*) exit 2 ;; esac
@@ -286,7 +292,9 @@ systemctl is-active --quiet magiclapse-dlog-restore.timer
 timeout 12 systemctl stop dji_camera3.service
 timeout 15 systemctl stop qmmf-server.service
 if ! wait_for_released_camera_buffers; then
-    # The deployment override has not been changed. Restore the previous stack.
+    # At boot, the persistent overlays can appear after systemd read the
+    # original units. Re-read them before starting the existing modules.
+    if [ "$mode" = boot ]; then systemctl daemon-reload; fi
     start_camera_apps
     systemctl stop magiclapse-dlog-restore.timer
     exit 1

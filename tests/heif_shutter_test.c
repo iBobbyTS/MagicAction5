@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -70,6 +71,13 @@ static void *renew(void *unused)
 int main(void)
 {
     assert(ml_heif_request_shutter(1) == 0);
+    assert(ml_heif_shutter_ready() == 0);
+    int rebuild = open(ML_HEIF_NATIVE_REBUILD, O_RDWR | O_CREAT | O_EXCL, 0600);
+    assert(rebuild >= 0 && !flock(rebuild, LOCK_EX | LOCK_NB));
+    assert(ml_heif_shutter_ready() == -EBUSY);
+    assert(!close(rebuild));
+    assert(ml_heif_shutter_ready() == 0);
+    assert(!unlink(ML_HEIF_NATIVE_REBUILD));
     write_marker(ML_HEIF_NATIVE_ENABLE);
     assert(ml_heif_request_shutter(0) == 0);
     int detached = reserve_frame();
@@ -79,6 +87,9 @@ int main(void)
 
     pthread_t worker;
     assert(!pthread_create(&worker, NULL, renew, NULL));
+    assert(ml_heif_shutter_ready() == 1);
+    assert(access(ML_HEIF_NATIVE_STAMP, F_OK) == -1 && errno == ENOENT);
+    assert(access(ML_HEIF_NATIVE_REQUEST, F_OK) == -1 && errno == ENOENT);
     assert(ml_heif_request_shutter(1) == 1);
     assert(!pthread_join(worker, NULL));
     struct stat before, now, request;
@@ -86,12 +97,22 @@ int main(void)
     assert(before.st_ino != now.st_ino);
     assert(!stat(ML_HEIF_NATIVE_REQUEST, &request) && request.st_size == sizeof(struct ml_heif_disk_ticket));
     assert(ml_heif_request_shutter(1) == -EBUSY);
+    assert(ml_heif_shutter_ready() == -EBUSY);
     assert(!unlink(ML_HEIF_NATIVE_REQUEST) && !unlink(ML_HEIF_NATIVE_STAMP));
     assert(!close(detached));
 
+    write_marker(ML_HEIF_DIRECT_SHUTTER);
+    assert(ml_heif_request_direct_shutter() == 1);
+    struct stat shutter, direct;
+    assert(!stat(ML_HEIF_NATIVE_STAMP, &shutter) && !stat(ML_HEIF_DIRECT_SHUTTER, &direct));
+    assert(shutter.st_dev == direct.st_dev && shutter.st_ino == direct.st_ino && direct.st_nlink == 2);
+    assert(ml_heif_request_direct_shutter() == -EBUSY);
+    assert(!unlink(ML_HEIF_NATIVE_REQUEST) && !unlink(ML_HEIF_DIRECT_SHUTTER) && !unlink(ML_HEIF_NATIVE_STAMP));
+
     assert(!unlink(ML_HEIF_NATIVE_SLOT));
     publish_ticket(1);
-    assert(ml_heif_request_shutter(1) == -EAGAIN);
+    assert(ml_heif_shutter_ready() == -EAGAIN);
+    assert(access(ML_HEIF_NATIVE_STAMP, F_OK) == -1 && errno == ENOENT);
     assert(access(ML_HEIF_NATIVE_REQUEST, F_OK) == -1 && errno == ENOENT);
 
     assert(!unlink(ML_HEIF_NATIVE_DISK_FRAME));

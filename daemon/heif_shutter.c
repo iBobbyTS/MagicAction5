@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -69,7 +70,7 @@ static int claim_reservation(const struct stat *selected)
     return -EAGAIN;
 }
 
-int ml_heif_request_shutter(int single)
+static int wait_for_reservation(int single, int claim)
 {
     struct stat selected;
     if (lstat(ML_HEIF_NATIVE_ENABLE, &selected))
@@ -92,6 +93,8 @@ int ml_heif_request_shutter(int single)
             if (!access(ML_HEIF_NATIVE_REQUEST, F_OK) || !access(ML_HEIF_NATIVE_READY, F_OK))
                 return -EBUSY;
         } else if (reservation_ready(ML_HEIF_NATIVE_SLOT)) {
+            if (!claim)
+                return 1;
             int result = claim_reservation(&selected);
             if (result != -EAGAIN)
                 return result;
@@ -101,4 +104,45 @@ int ml_heif_request_shutter(int single)
             return -EAGAIN;
         nanosleep(&pause, NULL);
     }
+}
+
+int ml_heif_shutter_ready(void)
+{
+    /* JPEG-to-HEIC setup can release buffers before HEIC is armed. */
+    int fd = open(ML_HEIF_NATIVE_REBUILD, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd >= 0) {
+        int busy = flock(fd, LOCK_SH | LOCK_NB) && errno == EWOULDBLOCK;
+        close(fd);
+        if (busy)
+            return -EBUSY;
+    }
+    return wait_for_reservation(1, 0);
+}
+
+int ml_heif_request_shutter(int single)
+{
+    return wait_for_reservation(single, 1);
+}
+
+__attribute__((visibility("default")))
+int ml_heif_request_direct_shutter(void)
+{
+    int reserved = ml_heif_request_shutter(1);
+    if (reserved != 1)
+        return reserved;
+    struct stat ticket, stale;
+    if (!lstat(ML_HEIF_NATIVE_REQUEST, &ticket) && ticket.st_size == sizeof(struct ml_heif_disk_ticket)) {
+        if (!link(ML_HEIF_NATIVE_STAMP, ML_HEIF_DIRECT_SHUTTER))
+            return 1;
+        /* The new exclusive shutter owns this slot. A single-link marker
+         * can remain if the previous worker stopped after removing STAMP. */
+        if (errno == EEXIST && !lstat(ML_HEIF_DIRECT_SHUTTER, &stale) &&
+            S_ISREG(stale.st_mode) && stale.st_uid == geteuid() && stale.st_nlink == 1 &&
+            (stale.st_mode & 0777) == 0600 && stale.st_size <= (off_t)sizeof(uint64_t) &&
+            !unlink(ML_HEIF_DIRECT_SHUTTER) && !link(ML_HEIF_NATIVE_STAMP, ML_HEIF_DIRECT_SHUTTER))
+            return 1;
+    }
+    unlink(ML_HEIF_NATIVE_REQUEST);
+    unlink(ML_HEIF_NATIVE_STAMP);
+    return -EAGAIN;
 }

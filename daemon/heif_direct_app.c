@@ -1,0 +1,984 @@
+/* Stock AC204 photo graph and ordinary single-shot dispatcher. */
+#define _GNU_SOURCE
+#include "heif_native_capture.h"
+#include "heif_direct_layout.h"
+#include "heif_direct_raw.h"
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdbool.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/file.h>
+#include <sys/uio.h>
+#include <time.h>
+#include <unistd.h>
+
+#define BASE "/usr/lib/libgst_frwk_base.so"
+#define CAPTURE_READY 0x9b50
+#define SOURCE "/usr/lib/gstreamer-1.0/libgstdjiqmmfsrc.so"
+#define TOPMODE "/usr/lib/libdcam_cs_topmode_common_still.so"
+#define CAMERA_COMMON "/usr/lib/libdcam_cs_cbb.so"
+#define TOPMODE_COMMON "/usr/lib/libdcam_topmode_comm.so"
+#define CAMDEV "/usr/lib/libdcam_camdev.so"
+#define STORAGE "/usr/lib/libdcam_storage_dev.so"
+#define NAMES "/usr/lib/libdcam_fnm.so"
+#define DCF "/usr/lib/libdcam_fnm_ent2.so"
+#define DCF_NAME_BYTES 768
+#define META_LIBRARY "/usr/lib/libcamera_metadata.so.0"
+
+struct gst_api {
+    void *(*parse_bin)(const char *, int, void **);
+    int (*add)(void *, void *);
+    int (*remove)(void *, void *);
+    void *(*request_pad)(void *, const char *);
+    void (*release_pad)(void *, void *);
+    void *(*get_pad)(void *, const char *);
+    int (*link)(void *, void *);
+    int (*unlink)(void *, void *);
+    void *(*ref)(void *);
+    void (*unref)(void *);
+    void *(*parent)(void *);
+    int (*get_state)(void *, int *, int *, uint64_t);
+    void *(*get_element)(void *, const char *);
+    void (*get_property)(void *, const char *, ...);
+    void (*set_property)(void *, const char *, ...);
+    void *(*caps_copy)(void *);
+    unsigned (*caps_size)(void *);
+    void *(*caps_structure)(void *, unsigned);
+    const char *(*structure_name)(const void *);
+    int (*structure_int)(const void *, const char *, int *);
+    void (*caps_set)(void *, const char *, ...);
+    void (*caps_unref)(void *);
+    void *(*caps_event)(void *);
+    int (*push_event)(void *, void *);
+    void *(*allowed_caps)(void *);
+};
+
+struct branch {
+    void *bin, *src_pad, *sink_pad;
+    bool added, linked;
+};
+
+struct still_graph {
+    struct gst_api gst;
+    struct branch branch[2];
+    void *pipeline, *source, *raw_config, *raw_caps;
+    const struct ml_heif_direct_layout *layout;
+};
+
+static pthread_mutex_t graph_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct still_graph owned_graph;
+static atomic_bool native_direct_ready;
+static atomic_uint graph_generation;
+static _Atomic(void *) photo_device;
+static pthread_mutex_t result_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t observe_until, requested_wall;
+static char shot_path[DCF_NAME_BYTES];
+static const struct ml_heif_direct_layout *direct_layout;
+static _Atomic int raw_output = -1;
+static const struct ml_heif_direct_layout *raw_layout;
+static bool capture_raw;
+static void *direct_source, *direct_jpeg, *direct_raw, *direct_yuv;
+static uintptr_t capture_owner;
+static int (*direct_capture)(void *, void *, void *, void *, void *, int, unsigned, void *);
+static const void *(*lock_metadata)(const void *);
+static int (*unlock_metadata)(const void *, const void *);
+
+struct metadata_entry {
+    size_t index;
+    uint32_t tag;
+    uint8_t type;
+    size_t count;
+    const void *data;
+};
+_Static_assert(sizeof(struct metadata_entry) == 32, "unexpected Android capture metadata ABI");
+static int (*find_metadata)(const void *, uint32_t, struct metadata_entry *);
+static void *(*probe_buffer)(void *);
+static unsigned (*buffer_memories)(void *);
+struct gst_map_info {
+    void *memory;
+    int flags;
+    unsigned char *data;
+    size_t size, maximum;
+    void *reserved[8];
+};
+static int (*map_buffer)(void *, struct gst_map_info *, int);
+static void (*unmap_buffer)(void *, struct gst_map_info *);
+
+
+static void *pointer_at(const void *data, size_t offset)
+{
+    void *out;
+    memcpy(&out, (const unsigned char *)data + offset, sizeof(out));
+    return out;
+}
+
+static uint32_t number_at(const void *data, size_t offset)
+{
+    uint32_t out;
+    memcpy(&out, (const unsigned char *)data + offset, sizeof(out));
+    return out;
+}
+
+static bool match_caps(const struct gst_api *gst, void *caps, const char *media, int w, int h)
+{
+    if (!caps || gst->caps_size(caps) != 1)
+        return false;
+    void *structure = gst->caps_structure(caps, 0);
+    if (!structure || strcmp(gst->structure_name(structure), media))
+        return false;
+    int width = 0, height = 0;
+    return gst->structure_int(structure, "width", &width)
+        && gst->structure_int(structure, "height", &height) && width == w && height == h;
+}
+
+static bool caller_is(const char *path, const void *address, uintptr_t offset, uintptr_t *base)
+{
+    Dl_info origin;
+    if (!dladdr(address, &origin) || !origin.dli_fname)
+        return false;
+    /* The stock app loads its still controller using a root-relative path. */
+    if (strcmp(origin.dli_fname, path) && strcmp(origin.dli_fname, path + 1))
+        return false;
+    *base = (uintptr_t)origin.dli_fbase;
+    return (uintptr_t)address - *base == offset;
+}
+
+static uint64_t clock_ns(clockid_t clock)
+{
+    struct timespec tick;
+    return clock_gettime(clock, &tick) ? 0 : (uint64_t)tick.tv_sec * 1000000000 + tick.tv_nsec;
+}
+
+static bool direct_selection(bool *raw)
+{
+    char text[64] = {0};
+    struct stat file;
+    int fd = open(ML_HEIF_NATIVE_ENABLE, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return false;
+    ssize_t size = fstat(fd, &file) || !S_ISREG(file.st_mode) || file.st_uid != geteuid() ||
+                   (file.st_mode & 0777) != 0600 ? -1 : read(fd, text, sizeof(text) - 1);
+    close(fd);
+    unsigned width, height, packed, storage;
+    char extra;
+    if (size <= 0 || size == (ssize_t)sizeof(text) - 1 ||
+        sscanf(text, "%u %u %u %u %c", &width, &height, &packed, &storage, &extra) != 4 ||
+        !ml_heif_direct_layout(width, height) ||
+        packed != 2 || (storage != 1 && (storage != 2 || access(ML_HEIF_DIRECT_RAW_PROFILE, R_OK))))
+        return false;
+    if (raw)
+        *raw = storage == 2;
+    return true;
+}
+
+static float metadata_float(const void *packet, uint32_t tag)
+{
+    struct metadata_entry entry = {0};
+    float value = 0;
+    if (!find_metadata(packet, tag, &entry) && entry.data && entry.count == 1 && entry.type == 2)
+        memcpy(&value, entry.data, sizeof(value));
+    return value > 0 && value <= 100 ? value : 0;
+}
+
+static float predictive_gain(const void *packet)
+{
+    struct metadata_entry entry = {0};
+    float value = 0;
+    if (!find_metadata(packet, 0x80130005, &entry) && entry.data && entry.count == 304 && entry.type == 0)
+        memcpy(&value, (const unsigned char *)entry.data + 0x14, sizeof(value));
+    return value > 0 && value <= 64 ? value : 0;
+}
+
+static void write_lens_gain(const void *packet, uint64_t timestamp)
+{
+    struct metadata_entry entry = {0};
+    if (find_metadata(packet, 0x80b70044, &entry) || !entry.data || entry.count != 13 * 17 * 3 || entry.type != 2)
+        return;
+    int fd = open(ML_HEIF_DIRECT_GAIN, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0)
+        return;
+    struct stat record;
+    struct iovec data[] = {{&timestamp, sizeof(timestamp)}, {(void *)entry.data, entry.count * sizeof(float)}};
+    if (!fstat(fd, &record) && S_ISREG(record.st_mode) && record.st_uid == geteuid() &&
+        (record.st_mode & 0777) == 0600 && record.st_size < ML_HEIF_DIRECT_GAIN_LIMIT - 4096) {
+        ssize_t expected = sizeof(timestamp) + entry.count * sizeof(float);
+        if (writev(fd, data, 2) != expected)
+            (void)ftruncate(fd, record.st_size);
+    }
+    close(fd);
+}
+
+static void capture_metadata(void *source, const void *metadata, void *unused)
+{
+    (void)unused;
+    uint64_t wall = clock_ns(CLOCK_REALTIME);
+    uint64_t monotonic = clock_ns(CLOCK_MONOTONIC);
+    pthread_mutex_lock(&result_lock);
+    if (source != direct_source || !metadata || !wall || !monotonic ||
+        monotonic >= observe_until || !ml_heif_direct_shutter_active())
+        goto done;
+    const void *packet = lock_metadata(metadata);
+    if (!packet)
+        goto done;
+    struct metadata_entry stamp = {0}, exposure = {0}, iso = {0};
+    uint64_t timestamp = 0, shutter = 0;
+    uint32_t sensitivity = 0;
+    if (!find_metadata(packet, 0xe0010, &stamp) && stamp.data && stamp.count == 1 && stamp.type == 3 &&
+        !find_metadata(packet, 0xe0000, &exposure) && exposure.data && exposure.count == 1 && exposure.type == 3 &&
+        !find_metadata(packet, 0xe0002, &iso) && iso.data && iso.count == 1 && iso.type == 1) {
+        memcpy(&timestamp, stamp.data, sizeof(timestamp));
+        memcpy(&shutter, exposure.data, sizeof(shutter));
+        memcpy(&sensitivity, iso.data, sizeof(sensitivity));
+    }
+    float aperture = metadata_float(packet, 0x80000), focal = metadata_float(packet, 0x80002);
+    float predictive = 0, adrc = 0, r = 0, g = 0, b = 0;
+    if (capture_raw && timestamp && shutter && sensitivity) {
+        predictive = predictive_gain(packet);
+        adrc = metadata_float(packet, 0x80130020);
+        r = metadata_float(packet, 0x8013000b);
+        g = metadata_float(packet, 0x8013000c);
+        b = metadata_float(packet, 0x8013000d);
+        write_lens_gain(packet, timestamp);
+    }
+    unlock_metadata(metadata, packet);
+    if (timestamp && shutter && sensitivity) {
+        int fd = open(ML_HEIF_DIRECT_METADATA, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd >= 0) {
+            struct stat info;
+            if (!fstat(fd, &info) && S_ISREG(info.st_mode) && info.st_uid == geteuid() &&
+                (info.st_mode & 0777) == 0600 && info.st_size < ML_HEIF_DIRECT_METADATA_LIMIT - 1024)
+                dprintf(fd, "{\"timestamp_ns\":%llu,\"exposure_ns\":%llu,\"iso\":%u,"
+                            "\"received_wall_ns\":%llu,\"requested_wall_ns\":%llu,"
+                            "\"aperture\":%.9g,\"focal\":%.9g,\"predictive\":%.9g,"
+                            "\"adrc\":%.9g,\"awb\":[%.9g,%.9g,%.9g],\"output\":\"%s\"}\n",
+                        (unsigned long long)timestamp, (unsigned long long)shutter, sensitivity,
+                        (unsigned long long)wall, (unsigned long long)requested_wall,
+                        aperture, focal, predictive, adrc, r, g, b, shot_path);
+            close(fd);
+        }
+    }
+done:
+    pthread_mutex_unlock(&result_lock);
+}
+
+static int drop_direct_raw(void *pad, void *info, void *unused)
+{
+    (void)pad;
+    (void)unused;
+    if (!ml_heif_direct_shutter_active())
+        return 1;
+    int fd = atomic_exchange(&raw_output, -1);
+    if (fd < 0)
+        return 0;
+    void *buffer = probe_buffer(info);
+    struct gst_map_info map = {0};
+    int result = -EINVAL;
+    if (buffer && buffer_memories(buffer) == 1 && map_buffer(buffer, &map, 1)) {
+        uint64_t stamp;
+        memcpy(&stamp, (const unsigned char *)buffer + 0x68, sizeof(stamp));
+        result = ml_heif_direct_raw_write(fd, map.data, map.size, raw_layout, stamp);
+        unmap_buffer(buffer, &map);
+    }
+    close(fd);
+    if (result && ml_heif_direct_shutter_active()) {
+        int rejected = open(ML_HEIF_NATIVE_REJECT, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (rejected >= 0) {
+            dprintf(rejected, "direct RAW buffer (%d)\n", result);
+            close(rejected);
+        }
+    }
+    return 0;
+}
+
+static void prepare_direct_capture(uintptr_t base, void *owner, void *source, void *pipeline,
+                                   const struct gst_api *gst, void *yuv)
+{
+    void *plugin = dlopen(SOURCE, RTLD_NOLOAD | RTLD_NOW);
+    void *metadata = dlopen(META_LIBRARY, RTLD_NOLOAD | RTLD_NOW);
+    if (!plugin || !metadata)
+        goto done;
+    int (*capture)(void *, void *, void *, void *, void *, int, unsigned, void *) =
+        dlsym(plugin, "gst_qmmf_context_capture_image");
+    lock_metadata = dlsym(metadata, "_ZNK7android8hardware6camera6common4V1_06helper14CameraMetadata10getAndLockEv");
+    unlock_metadata = dlsym(metadata, "_ZNK7android8hardware6camera6common4V1_06helper14CameraMetadata6unlockEPK15camera_metadata");
+    find_metadata = dlsym(metadata, "find_camera_metadata_ro_entry");
+    unsigned long (*connect)(void *, const char *, void (*)(void *, const void *, void *),
+                             void *, void *, int) = dlsym(RTLD_DEFAULT, "g_signal_connect_data");
+    unsigned long (*find_handler)(void *, unsigned, unsigned, unsigned, void *, void *, void *) =
+        dlsym(RTLD_DEFAULT, "g_signal_handler_find");
+    unsigned long (*add_probe)(void *, unsigned, int (*)(void *, void *, void *),
+                               void *, void *) = dlsym(RTLD_DEFAULT, "gst_pad_add_probe");
+    unsigned (*quark)(const char *) = dlsym(RTLD_DEFAULT, "g_quark_from_static_string");
+    void *(*get_data)(void *, unsigned) = dlsym(RTLD_DEFAULT, "g_object_get_qdata");
+    void (*set_data)(void *, unsigned, void *) = dlsym(RTLD_DEFAULT, "g_object_set_qdata");
+    probe_buffer = dlsym(RTLD_DEFAULT, "gst_pad_probe_info_get_buffer");
+    buffer_memories = dlsym(RTLD_DEFAULT, "gst_buffer_n_memory");
+    map_buffer = dlsym(RTLD_DEFAULT, "gst_buffer_map");
+    unmap_buffer = dlsym(RTLD_DEFAULT, "gst_buffer_unmap");
+    Dl_info loc;
+    if (!capture || !lock_metadata || !unlock_metadata || !find_metadata || !connect || !find_handler ||
+        !add_probe || !quark || !get_data || !set_data
+        || !probe_buffer || !buffer_memories || !map_buffer || !unmap_buffer
+        || !dladdr((void *)capture, &loc) || !loc.dli_fname || strcmp(loc.dli_fname, SOURCE))
+        goto done;
+    void *sink = gst->get_element(pipeline, "raw_sink");
+    if (!sink)
+        goto done;
+    void *pad = gst->get_pad(sink, "sink");
+    gst->unref(sink);
+    if (!pad)
+        goto done;
+    unsigned key = quark("magiclapse-direct-heif-raw-probe");
+    bool raw_filter = get_data(pad, key) != NULL;
+    if (!raw_filter && add_probe(pad, 16, drop_direct_raw, NULL, NULL)) {
+        set_data(pad, key, (void *)(uintptr_t)1);
+        raw_filter = true;
+    }
+    gst->unref(pad);
+    if (!raw_filter)
+        goto done;
+    capture_owner = base + 0x4f020;
+    pthread_mutex_lock(&result_lock);
+    direct_source = source;
+    direct_jpeg = pointer_at(owner, 0xf8);
+    direct_raw = pointer_at(owner, 0x190);
+    direct_yuv = yuv;
+    direct_capture = capture;
+    if (!find_handler(source, 1u << 3, 0, 0, NULL, (void *)capture_metadata, NULL) &&
+        !connect(source, "result-metadata", capture_metadata, NULL, NULL, 0))
+        direct_capture = NULL;
+    pthread_mutex_unlock(&result_lock);
+done:
+    if (metadata)
+        dlclose(metadata);
+    if (plugin)
+        dlclose(plugin);
+}
+
+static bool object_in(const struct gst_api *gst, void *object, void *container)
+{
+    void *parent = gst->parent(object);
+    if (parent)
+        gst->unref(parent);
+    return parent == container;
+}
+
+static void branch_cleanup(const struct gst_api *gst, void *pipeline, void *source,
+                           const struct branch *branch)
+{
+    if (branch->linked)
+        gst->unlink(branch->src_pad, branch->sink_pad);
+    if (branch->src_pad && object_in(gst, branch->src_pad, source))
+        gst->release_pad(source, branch->src_pad);
+    if (branch->src_pad)
+        gst->unref(branch->src_pad);
+    if (branch->sink_pad)
+        gst->unref(branch->sink_pad);
+    if (branch->added && object_in(gst, branch->bin, pipeline))
+        gst->remove(pipeline, branch->bin);
+    else if (branch->bin && !branch->added)
+        gst->unref(branch->bin);
+}
+
+static void finish_still_graph(struct still_graph *graph)
+{
+    const struct gst_api *gst = &graph->gst;
+    void *caps = NULL;
+    gst->get_property(graph->raw_config, "caps", &caps, NULL);
+    if (match_caps(gst, caps, "video/x-bayer", graph->layout->raw_width, graph->layout->raw_height))
+        gst->set_property(graph->raw_config, "caps", graph->raw_caps, NULL);
+    if (caps)
+        gst->caps_unref(caps);
+    for (unsigned i = 2; i != 0; --i) {
+        const struct branch *branch = &graph->branch[i - 1];
+        branch_cleanup(gst, graph->pipeline, graph->source, branch);
+        gst->unref(branch->bin);
+    }
+    gst->caps_unref(graph->raw_caps);
+    gst->unref(graph->raw_config);
+    gst->unref(graph->source);
+    gst->unref(graph->pipeline);
+}
+
+static bool owns_still_graph(void *pipeline)
+{
+    pthread_mutex_lock(&graph_lock);
+    bool owned = owned_graph.pipeline && (!pipeline || pipeline == owned_graph.pipeline);
+    pthread_mutex_unlock(&graph_lock);
+    return owned;
+}
+
+static bool release_still_graph(void *pipeline)
+{
+    struct still_graph graph = {0};
+    pthread_mutex_lock(&graph_lock);
+    if (owned_graph.pipeline && (!pipeline || pipeline == owned_graph.pipeline)) {
+        int current = 0, pending_state = 0;
+        owned_graph.gst.get_state(owned_graph.pipeline, &current, &pending_state, 0);
+        if ((current != 1 && current != 2) || pending_state != 0) {
+            pthread_mutex_unlock(&graph_lock);
+            return false;
+        }
+        graph = owned_graph;
+        memset(&owned_graph, 0, sizeof(owned_graph));
+    }
+    pthread_mutex_unlock(&graph_lock);
+    if (graph.pipeline)
+        finish_still_graph(&graph);
+    return true;
+}
+
+static bool add_branch(const struct gst_api *gst, struct branch *branch, void *pipeline, void *source,
+                       const char *description)
+{
+    branch->bin = gst->parse_bin(description, 1, NULL);
+    if (!branch->bin)
+        return false;
+    branch->added = gst->add(pipeline, branch->bin);
+    if (!branch->added)
+        return false;
+    branch->src_pad = gst->request_pad(source, "image_%u");
+    branch->sink_pad = gst->get_pad(branch->bin, "sink");
+    if (!branch->src_pad || !branch->sink_pad)
+        return false;
+    branch->linked = gst->link(branch->src_pad, branch->sink_pad) == 0;
+    return branch->linked;
+}
+
+static int setup_still_pads(uintptr_t base, void *pipeline)
+{
+    struct gst_api gst = {
+        .parse_bin = dlsym(RTLD_DEFAULT, "gst_parse_bin_from_description"),
+        .add = dlsym(RTLD_DEFAULT, "gst_bin_add"),
+        .remove = dlsym(RTLD_DEFAULT, "gst_bin_remove"),
+        .request_pad = dlsym(RTLD_DEFAULT, "gst_element_request_pad_simple"),
+        .release_pad = dlsym(RTLD_DEFAULT, "gst_element_release_request_pad"),
+        .get_pad = dlsym(RTLD_DEFAULT, "gst_element_get_static_pad"),
+        .link = dlsym(RTLD_DEFAULT, "gst_pad_link"),
+        .unlink = dlsym(RTLD_DEFAULT, "gst_pad_unlink"),
+        .ref = dlsym(RTLD_DEFAULT, "gst_object_ref"),
+        .unref = dlsym(RTLD_DEFAULT, "gst_object_unref"),
+        .parent = dlsym(RTLD_DEFAULT, "gst_object_get_parent"),
+        .get_state = dlsym(RTLD_DEFAULT, "gst_element_get_state"),
+        .get_element = dlsym(RTLD_DEFAULT, "gst_bin_get_by_name"),
+        .get_property = dlsym(RTLD_DEFAULT, "g_object_get"),
+        .set_property = dlsym(RTLD_DEFAULT, "g_object_set"),
+        .caps_copy = dlsym(RTLD_DEFAULT, "gst_caps_copy"),
+        .caps_size = dlsym(RTLD_DEFAULT, "gst_caps_get_size"),
+        .caps_structure = dlsym(RTLD_DEFAULT, "gst_caps_get_structure"),
+        .structure_name = dlsym(RTLD_DEFAULT, "gst_structure_get_name"),
+        .structure_int = dlsym(RTLD_DEFAULT, "gst_structure_get_int"),
+        .caps_set = dlsym(RTLD_DEFAULT, "gst_caps_set_simple"),
+        .caps_unref = dlsym(RTLD_DEFAULT, "gst_mini_object_unref"),
+        .caps_event = dlsym(RTLD_DEFAULT, "gst_event_new_caps"),
+        .push_event = dlsym(RTLD_DEFAULT, "gst_pad_push_event"),
+        .allowed_caps = dlsym(RTLD_DEFAULT, "gst_pad_get_allowed_caps"),
+
+    };
+    if (!gst.parse_bin || !gst.add || !gst.remove || !gst.request_pad || !gst.release_pad
+        || !gst.get_pad || !gst.link || !gst.unlink || !gst.ref || !gst.unref || !gst.parent ||
+        !gst.get_state || !gst.get_element
+        || !gst.get_property || !gst.set_property || !gst.caps_copy || !gst.caps_size
+        || !gst.caps_structure || !gst.structure_name || !gst.structure_int || !gst.caps_set || !gst.caps_unref
+        || !gst.caps_event || !gst.push_event || !gst.allowed_caps)
+        return -ENOSYS;
+
+    const void *owner = pointer_at((void *)base, 0x4f020);
+    if (!owner || pointer_at(owner, 8) != pipeline || number_at(owner, 0x28))
+        return -EINVAL;
+    void *source = pointer_at(owner, 0x38);
+    void *raw_pad = pointer_at(owner, 0x190);
+    if (!source || !pointer_at(owner, 0xf8) || !raw_pad)
+        return -ENOTSUP;
+    void *jpeg_config = gst.get_element(pipeline, "jpeg_config");
+    void *raw_config = gst.get_element(pipeline, "raw_config");
+    void *jpeg_caps = NULL, *raw_caps = NULL;
+    if (jpeg_config)
+        gst.get_property(jpeg_config, "caps", &jpeg_caps, NULL);
+    if (raw_config)
+        gst.get_property(raw_config, "caps", &raw_caps, NULL);
+    const struct ml_heif_direct_layout *layout = NULL;
+    if (jpeg_caps && gst.caps_size(jpeg_caps) == 1) {
+        void *structure = gst.caps_structure(jpeg_caps, 0);
+        int width = 0, height = 0;
+        if (structure && !strcmp(gst.structure_name(structure), "image/jpeg") &&
+            gst.structure_int(structure, "width", &width) && gst.structure_int(structure, "height", &height))
+            layout = ml_heif_direct_layout(width, height);
+    }
+    bool matched = layout && match_caps(&gst, raw_caps, "video/x-bayer", layout->width, layout->height);
+    void *sensor_caps = matched ? gst.caps_copy(raw_caps) : NULL;
+    if (jpeg_caps)
+        gst.caps_unref(jpeg_caps);
+    if (jpeg_config)
+        gst.unref(jpeg_config);
+    if (!sensor_caps) {
+        if (raw_caps)
+            gst.caps_unref(raw_caps);
+        if (raw_config)
+            gst.unref(raw_config);
+        return -ENOTSUP;
+    }
+    gst.caps_set(sensor_caps, "width", (uintptr_t)24, layout->raw_width,
+                 "height", (uintptr_t)24, layout->raw_height, NULL);
+
+    char descriptions[2][180];
+    const char *description = "capsfilter caps=\"video/x-raw,format=NV21,width=%u,height=%u,framerate=30/1\""
+                              " ! fakesink sync=false async=false enable-last-sample=false";
+    snprintf(descriptions[0], sizeof(descriptions[0]), description, layout->width, layout->height);
+    snprintf(descriptions[1], sizeof(descriptions[1]), description, layout->proxy_width, 720);
+    struct branch branches[2] = {0};
+    bool keep = true;
+    unsigned added = 0;
+    for (; added < 2; ++added) {
+        if (!add_branch(&gst, &branches[added], pipeline, source, descriptions[added])) {
+            keep = false;
+            break;
+        }
+    }
+    bool raw_changed = keep;
+    if (keep) {
+        gst.set_property(raw_config, "caps", sensor_caps, NULL);
+        void *event = gst.caps_event(sensor_caps);
+        if (event)
+            gst.push_event(raw_pad, event);
+        void *allowed = gst.allowed_caps(raw_pad);
+        keep = match_caps(&gst, allowed, "video/x-bayer", layout->raw_width, layout->raw_height);
+        if (allowed)
+            gst.caps_unref(allowed);
+    }
+    if (keep) {
+        direct_layout = layout;
+        prepare_direct_capture(base, (void *)owner, source, pipeline, &gst, branches[0].src_pad);
+        keep = direct_capture && direct_source == source && direct_yuv == branches[0].src_pad;
+        if (!keep)
+            direct_layout = NULL;
+    }
+    if (!keep && raw_changed) {
+        gst.set_property(raw_config, "caps", raw_caps, NULL);
+        void *event = gst.caps_event(raw_caps);
+        if (event)
+            gst.push_event(raw_pad, event);
+    }
+    gst.caps_unref(sensor_caps);
+    if (!keep) {
+        for (unsigned i = 2; i != 0; --i)
+            branch_cleanup(&gst, pipeline, source, &branches[i - 1]);
+        gst.caps_unref(raw_caps);
+        gst.unref(raw_config);
+        return -EIO;
+    }
+
+    pthread_mutex_lock(&graph_lock);
+    owned_graph = (struct still_graph){
+        .gst = gst, .branch = {branches[0], branches[1]},
+        .pipeline = gst.ref(pipeline), .source = gst.ref(source),
+        .raw_config = raw_config, .raw_caps = raw_caps, .layout = layout,
+    };
+    for (unsigned i = 0; i < 2; ++i)
+        gst.ref(branches[i].bin);
+    pthread_mutex_unlock(&graph_lock);
+    return 2;
+}
+
+__attribute__((visibility("default"), noinline))
+int gst_frwk_update_pipeline_state(void *pipeline, void *context, int state)
+{
+    typedef int (*stock_fn)(void *, void *, int);
+    stock_fn stock = dlsym(RTLD_NEXT, "gst_frwk_update_pipeline_state");
+    if (!stock || stock == gst_frwk_update_pipeline_state)
+        return 0;
+    if (state == 1 && owns_still_graph(pipeline)) {
+        atomic_store(&native_direct_ready, false);
+        atomic_fetch_add(&graph_generation, 1);
+        unlink(ML_HEIF_DIRECT_APP);
+        int result = stock(pipeline, context, state);
+        release_still_graph(pipeline);
+        return result;
+    }
+    uintptr_t base;
+    const void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
+    if (state != 2 || !caller_is(BASE, caller, CAPTURE_READY, &base))
+        return stock(pipeline, context, state);
+    atomic_store(&native_direct_ready, false);
+    atomic_fetch_add(&graph_generation, 1);
+    unlink(ML_HEIF_DIRECT_APP);
+    pthread_mutex_lock(&result_lock);
+    direct_layout = NULL;
+    direct_capture = NULL;
+    observe_until = 0;
+    pthread_mutex_unlock(&result_lock);
+    bool released = release_still_graph(NULL);
+    if (released && direct_selection(NULL))
+        setup_still_pads(base, pipeline);
+    return stock(pipeline, context, state);
+}
+
+__attribute__((visibility("default"), noinline))
+int gst_qmmf_context_create_image_stream(void *context, void *jpeg, void *raw, void *main, void *proxy)
+{
+    typedef int (*stock_fn)(void *, void *, void *, void *, void *);
+    typedef uintptr_t (*type_fn)(void);
+    static _Atomic(stock_fn) actual;
+    static _Atomic(type_fn) pad_type;
+    stock_fn stock = atomic_load(&actual);
+    if (!stock) {
+        void *library = dlopen(SOURCE, RTLD_NOLOAD | RTLD_NOW);
+        if (library) {
+            stock = dlsym(library, "gst_qmmf_context_create_image_stream");
+            type_fn kind = dlsym(library, "qmmfsrc_image_pad_get_type");
+            Dl_info location;
+            if (!stock || stock == gst_qmmf_context_create_image_stream
+                || !dladdr((void *)stock, &location) || !location.dli_fname
+                || strcmp(location.dli_fname, SOURCE)
+                || (uintptr_t)stock != (uintptr_t)location.dli_fbase + 0x1c550)
+                stock = NULL;
+            if (stock) {
+                atomic_store(&pad_type, kind);
+                atomic_store(&actual, stock);
+            }
+            dlclose(library);
+        }
+        if (!stock)
+            return 0;
+    }
+    const void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
+    Dl_info location;
+    const struct ml_heif_direct_layout *layout = direct_layout;
+    if (!layout || direct_jpeg != jpeg || direct_raw != raw || direct_yuv != main ||
+        !dladdr(caller, &location) || !location.dli_fname
+        || strcmp(location.dli_fname, SOURCE) || !context || number_at(context, 0x20)
+        || !jpeg || !raw || !main || !proxy)
+        return stock(context, jpeg, raw, main, proxy);
+    uintptr_t origin = (uintptr_t)caller - (uintptr_t)location.dli_fbase;
+    if (origin != 0xe124 && origin != 0xe2c8 && origin != 0xe328 && origin != 0xf9c0)
+        return stock(context, jpeg, raw, main, proxy);
+    type_fn image_type = atomic_load(&pad_type);
+    int (*is_type)(void *, uintptr_t) = dlsym(RTLD_DEFAULT, "g_type_check_instance_is_a");
+    void (*lock)(void *) = dlsym(RTLD_DEFAULT, "g_mutex_lock");
+    void (*unlock)(void *) = dlsym(RTLD_DEFAULT, "g_mutex_unlock");
+    void *(*allowed)(void *) = dlsym(RTLD_DEFAULT, "gst_pad_get_allowed_caps");
+    struct gst_api format = {
+        .caps_size = dlsym(RTLD_DEFAULT, "gst_caps_get_size"),
+        .caps_structure = dlsym(RTLD_DEFAULT, "gst_caps_get_structure"),
+        .structure_name = dlsym(RTLD_DEFAULT, "gst_structure_get_name"),
+        .structure_int = dlsym(RTLD_DEFAULT, "gst_structure_get_int"),
+        .caps_unref = dlsym(RTLD_DEFAULT, "gst_mini_object_unref"),
+    };
+    if (!image_type || !is_type || !lock || !unlock || !allowed || !format.caps_size
+        || !format.caps_structure || !format.structure_name || !format.structure_int || !format.caps_unref)
+        return stock(context, jpeg, raw, main, proxy);
+    uintptr_t tag = image_type();
+    if (!tag || !is_type(jpeg, tag) || !is_type(raw, tag) || !is_type(main, tag) || !is_type(proxy, tag))
+        return stock(context, jpeg, raw, main, proxy);
+
+    void *caps = allowed(raw);
+    bool expected = match_caps(&format, caps, "video/x-bayer", layout->raw_width, layout->raw_height);
+    bool original_crop = match_caps(&format, caps, "video/x-bayer", layout->width, layout->height);
+    if (caps)
+        format.caps_unref(caps);
+    unsigned prior_w = number_at(raw, 0x294), prior_h = number_at(raw, 0x298);
+    bool changed = (expected || original_crop) && prior_w == layout->width && prior_h == layout->height
+        && number_at(raw, 0x2a4) == 16 && number_at(raw, 0x2a0) - 0x1000 < 5
+        && number_at(jpeg, 0x294) == layout->width && number_at(jpeg, 0x298) == layout->height
+        && number_at(main, 0x294) == layout->width && number_at(main, 0x298) == layout->height
+        && number_at(proxy, 0x294) == layout->proxy_width && number_at(proxy, 0x298) == 720;
+    if (changed) {
+        void *mutex = (unsigned char *)raw + 0x288;
+        const uint32_t size[] = {layout->raw_width, layout->raw_height};
+        lock(mutex);
+        memcpy((unsigned char *)raw + 0x294, size, sizeof(size));
+        unlock(mutex);
+    }
+    unsigned requested_w = number_at(raw, 0x294), requested_h = number_at(raw, 0x298);
+    int result = stock(context, jpeg, raw, main, proxy);
+    if (result && direct_capture && requested_w == layout->raw_width && requested_h == layout->raw_height) {
+        atomic_store(&native_direct_ready, true);
+        int fd = open(ML_HEIF_DIRECT_APP, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd >= 0) {
+            dprintf(fd, "%ld %u %u\n", (long)getpid(), layout->width, layout->height);
+            close(fd);
+        }
+    }
+    return result;
+}
+
+/* The stock single-photo call passes this JPEG name request to the selected
+ * volume's DCF manager. Its last field is a wall-clock time_t value. */
+struct dcf_request {
+    uint32_t media, image, reserved[7];
+    uint8_t file, extension, attribute, unused;
+    uint64_t wall_seconds;
+};
+_Static_assert(offsetof(struct dcf_request, wall_seconds) == 0x28, "DCF name ABI");
+struct dcf_name {
+    char *name;
+    uint32_t capacity;
+};
+
+static bool known_symbol(const void *symbol, const char *path, uintptr_t offset)
+{
+    uintptr_t base;
+    return symbol && caller_is(path, symbol, offset, &base);
+}
+
+__attribute__((visibility("default"), noinline))
+int camdev_stream_ctrl(void *device, const void *params, void *result)
+{
+    int (*stock)(void *, const void *, void *) = dlsym(RTLD_NEXT, "camdev_stream_ctrl");
+    if (!stock || stock == camdev_stream_ctrl)
+        return -EIO;
+    const void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
+    static const unsigned char liveview[] = {1, 1, 'l', 'i', 'v', 'e', 'v', 'i', 'e', 'w', '0', 0};
+    bool primary = device && params && known_symbol(caller, TOPMODE_COMMON, 0x7260c) &&
+                   !memcmp(params, liveview, sizeof(liveview));
+    int status = stock(device, params, result);
+    if (!status && primary)
+        atomic_store(&photo_device, device);
+    return status;
+}
+
+int ml_heif_refresh_preview(const void *format)
+{
+    struct refresh_request {
+        uint64_t pid, deadline;
+        uint32_t size, aspect;
+    } request;
+    int fd = open(ML_HEIF_DIRECT_REFRESH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return errno == ENOENT ? 0 : -errno;
+    struct stat file, current;
+    bool valid = !fstat(fd, &file) && S_ISREG(file.st_mode) && file.st_uid == geteuid() &&
+                 (file.st_mode & 0777) == 0600 && file.st_size == sizeof(request) &&
+                 read(fd, &request, sizeof(request)) == sizeof(request);
+    close(fd);
+    uint64_t now = clock_ns(CLOCK_MONOTONIC);
+    if (!valid || request.pid != (uint64_t)getpid() || !now || request.deadline <= now ||
+        request.deadline - now > UINT64_C(10000000000) ||
+        request.size != number_at(format, 8) || request.aspect != number_at(format, 0) ||
+        lstat(ML_HEIF_DIRECT_REFRESH, &current) || file.st_ino != current.st_ino || file.st_dev != current.st_dev)
+        return 0;
+
+    int lock = open(ML_HEIF_NATIVE_REBUILD, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (lock < 0)
+        return -EAGAIN;
+    bool active = flock(lock, LOCK_EX | LOCK_NB) && errno == EWOULDBLOCK;
+    close(lock);
+    if (!active || access(ML_HEIF_NATIVE_STAMP, F_OK) == 0 || unlink(ML_HEIF_DIRECT_REFRESH))
+        return -EAGAIN;
+
+    int (*stop)(void *) = dlsym(RTLD_DEFAULT, "camdev_stop_streaming");
+    int (*start)(void *, const void *) = dlsym(RTLD_DEFAULT, "camdev_start_streaming");
+    int (*state)(void *) = dlsym(RTLD_DEFAULT, "camdev_get_streaming_state");
+    void *device = atomic_load(&photo_device);
+    if (!device || !known_symbol((const void *)stop, CAMDEV, 0x603b0) ||
+        !known_symbol((const void *)start, CAMDEV, 0x5feb0) ||
+        !known_symbol((const void *)state, CAMDEV, 0x29e90) || state(device) != 2)
+        return -EAGAIN;
+    int status = stop(device);
+    return status ? status : start(device, NULL);
+}
+
+/* The normal storage callback sends this pair on the still controller's
+ * looper after every write. The direct worker releases its shutter receipt
+ * once encoding or error cleanup finishes. */
+static struct {
+    void *still;
+    void *tree;
+    void *mode;
+    void *source;
+    unsigned generation;
+    uint64_t deadline;
+    int (*event)(void *, unsigned, const void *, unsigned);
+    int (*publish)(unsigned, const void *, unsigned);
+} pending;
+
+static int64_t finish_direct_capture(void *unused, unsigned removed)
+{
+    (void)unused;
+    if (removed || !pending.still || !atomic_load(&native_direct_ready) ||
+        direct_source != pending.source || pending.generation != atomic_load(&graph_generation))
+        goto stop;
+    uint64_t now = clock_ns(CLOCK_BOOTTIME);
+    if (ml_heif_direct_shutter_active() && now && now < pending.deadline)
+        return 50000;
+
+    /* Both the event and publication run on the original still looper.
+     * Recheck the two native owners before sending an event after a delay. */
+    void *owners[3];
+    struct iovec local = {owners, sizeof(owners)}, remote = {pending.still, sizeof(owners)};
+    if (now && process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == sizeof(owners) &&
+        owners[0] == pending.tree && owners[2] == pending.mode) {
+        pending.event(pending.tree, 0x08008009, NULL, 0);
+        if (atomic_load(&native_direct_ready) && direct_source == pending.source &&
+            pending.generation == atomic_load(&graph_generation) &&
+            process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == sizeof(owners) &&
+            owners[0] == pending.tree && owners[2] == pending.mode) {
+            unsigned char *status = (unsigned char *)pending.still + 0x20;
+            status[2] = 0;
+            pending.publish(0x08020003, status, 7);
+        }
+    }
+stop: {
+    int fd = atomic_exchange(&raw_output, -1);
+    if (fd >= 0)
+        close(fd);
+    pending.still = NULL;
+    return -1;
+}
+}
+
+static bool select_photo_path(void *still, uint64_t wall, char path[DCF_NAME_BYTES])
+{
+    void *(*current_device)(void *) = dlsym(RTLD_DEFAULT, "cs_storage_manager_get_current_storage_dev");
+    void *(*name_manager)(void *) = dlsym(RTLD_DEFAULT, "storage_dev_get_filename_manager");
+    int (*ready)(void *) = dlsym(RTLD_DEFAULT, "is_storage_dev_normal_work");
+    int (*generate)(void *, const struct dcf_request *, struct dcf_name *) =
+        dlsym(RTLD_DEFAULT, "cam_file_name_manager_gen_name");
+    if (!known_symbol((const void *)current_device, CAMERA_COMMON, 0x66020) ||
+        !known_symbol((const void *)name_manager, STORAGE, 0x3eca0) ||
+        !known_symbol((const void *)ready, STORAGE, 0x2b780) ||
+        !known_symbol((const void *)generate, NAMES, 0x29a0))
+        return false;
+    const void *mode = pointer_at(still, 0x10);
+    void *storage = mode ? pointer_at(mode, 0x88) : NULL;
+    void *device = storage && number_at(storage, 0x90) < 4 ? current_device(storage) : NULL;
+    void *names = device && ready(device) ? name_manager(device) : NULL;
+    if (!names || !known_symbol(pointer_at(names, 0), DCF, 0x11300))
+        return false;
+    struct dcf_request request = {.file = 1, .extension = 1, .wall_seconds = wall / UINT64_C(1000000000)};
+    struct dcf_name output = {.name = path, .capacity = DCF_NAME_BYTES - 1};
+    if (generate(names, &request, &output))
+        return false;
+
+    static const char media_root[] = "/mnt/media_rw/";
+    static const char valid[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-/";
+    size_t size = strnlen(path, DCF_NAME_BYTES);
+    if (size < sizeof(media_root) + 10 || size >= DCF_NAME_BYTES - 1 ||
+        strncmp(path, media_root, sizeof(media_root) - 1) || strcmp(path + size - 4, ".JPG") ||
+        strspn(path, valid) != size - 4)
+        return false;
+    char *dcim = strchr(path + sizeof(media_root) - 1, '/');
+    if (!dcim || strncmp(dcim, "/DCIM/DJI_", 10) || !strchr(dcim + 10, '/'))
+        return false;
+    memcpy(path + size - 4, ".HEIC", sizeof(".HEIC"));
+    return true;
+}
+
+/* Implemented with the existing Live Photo ring and shutter receipt. */
+int ml_live_photo_arm_direct(uint64_t wall);
+void ml_live_photo_cancel_direct(uint64_t wall);
+
+static void cancel_shutter(uint64_t wall)
+{
+    pthread_mutex_lock(&result_lock);
+    observe_until = 0;
+    pthread_mutex_unlock(&result_lock);
+    ml_live_photo_cancel_direct(wall);
+    int fd = atomic_exchange(&raw_output, -1);
+    if (fd >= 0) {
+        close(fd);
+        unlink(ML_HEIF_DIRECT_RAW);
+    }
+    if (ml_heif_direct_shutter_active()) {
+        unlink(ML_HEIF_NATIVE_REQUEST);
+        unlink(ML_HEIF_DIRECT_METADATA);
+        unlink(ML_HEIF_DIRECT_SHUTTER);
+        unlink(ML_HEIF_NATIVE_STAMP);
+    }
+}
+
+__attribute__((visibility("default"), noinline))
+int cs_comm_still_topmode_start_capture(void *still, unsigned use, unsigned count)
+{
+    typedef int (*stock_fn)(void *, unsigned, unsigned);
+    stock_fn stock = dlsym(RTLD_NEXT, "cs_comm_still_topmode_start_capture");
+    if (!stock || stock == cs_comm_still_topmode_start_capture)
+        return -EIO;
+    uintptr_t base;
+    const void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
+    bool raw = false;
+    bool direct = direct_selection(&raw);
+    if (!atomic_load(&native_direct_ready))
+        return stock(still, use, count);
+    if (!direct || !still || use || count || !caller_is(TOPMODE, caller, 0x61220, &base) ||
+        !known_symbol((const void *)stock, TOPMODE, 0xc910))
+        return -EAGAIN;
+    if (pending.still)
+        return -EBUSY;
+
+    const void *owner = pointer_at((void *)capture_owner, 0);
+    const struct ml_heif_direct_layout *layout = direct_layout;
+    if (!layout || !owner || pointer_at(owner, 0x38) != direct_source ||
+        pointer_at(owner, 0xf8) != direct_jpeg || pointer_at(owner, 0x190) != direct_raw)
+        return -EAGAIN;
+    void *context = pointer_at(direct_source, 0x130);
+    if (!context || number_at(context, 0x20))
+        return -EBUSY;
+    uint64_t wall = clock_ns(CLOCK_REALTIME);
+    uint64_t now = clock_ns(CLOCK_MONOTONIC);
+    uint64_t boot = clock_ns(CLOCK_BOOTTIME);
+    int (*event)(void *, unsigned, const void *, unsigned) = dlsym(RTLD_DEFAULT, "fs_tree_param_on_internal_event");
+    int (*publish)(unsigned, const void *, unsigned) = dlsym(RTLD_DEFAULT, "topmode_publish_info");
+    void *(*timer)(uint64_t, int64_t (*)(void *, unsigned), void *) = dlsym(RTLD_DEFAULT, "looper_add_timer");
+    void (*remove_timer)(void *) = dlsym(RTLD_DEFAULT, "looper_remove_timer");
+    if (!wall || !now || !boot ||
+        !known_symbol((const void *)timer, "/usr/lib/libdcam_base.so", 0x58410) ||
+        !known_symbol((const void *)remove_timer, "/usr/lib/libdcam_base.so", 0x586c0) ||
+        !known_symbol((const void *)event, "/usr/lib/libdcam_state_util.so", 0x2120) ||
+        !known_symbol((const void *)publish, "/usr/lib/libdcam_topmode_comm.so", 0xbb50))
+        return -EIO;
+    int reserved = ml_heif_request_direct_shutter();
+    if (reserved != 1)
+        return reserved < 0 ? reserved : -EAGAIN;
+
+    char path[DCF_NAME_BYTES] = {0};
+    if (!select_photo_path(still, wall, path) || ml_live_photo_arm_direct(wall) < 0) {
+        cancel_shutter(wall);
+        return -EAGAIN;
+    }
+    if (raw) {
+        int fd = ml_heif_direct_raw_open(layout);
+        if (fd < 0) {
+            cancel_shutter(wall);
+            return fd;
+        }
+        raw_layout = layout;
+        atomic_store(&raw_output, fd);
+    }
+    pthread_mutex_lock(&result_lock);
+    memcpy(shot_path, path, sizeof(shot_path));
+    requested_wall = wall;
+    capture_raw = raw;
+    observe_until = now + (layout->width > 4000 ? UINT64_C(8000000000) : UINT64_C(2500000000));
+    pthread_mutex_unlock(&result_lock);
+
+    pending.still = still;
+    pending.tree = pointer_at(still, 0);
+    pending.mode = pointer_at(still, 0x10);
+    pending.source = direct_source;
+    pending.generation = atomic_load(&graph_generation);
+    pending.event = event;
+    pending.publish = publish;
+    pending.deadline = boot + UINT64_C(22000000000);
+    void *completion = pending.tree && pending.mode ?
+                       timer(50000, finish_direct_capture, NULL) : NULL;
+    if (!completion) {
+        pending.still = NULL;
+        cancel_shutter(wall);
+        return -EIO;
+    }
+    if (!direct_capture(context, direct_jpeg, direct_raw, direct_yuv, NULL, 1, 1, NULL)) {
+        remove_timer(completion);
+        pending.still = NULL;
+        cancel_shutter(wall);
+        return -EIO;
+    }
+    return 0;
+}

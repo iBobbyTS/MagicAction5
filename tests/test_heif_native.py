@@ -1,4 +1,6 @@
+import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 import stat
 import struct
@@ -6,8 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from daemon import heif_service as heif, live_photo_service as live, photo_bracket
-from daemon.camera_control import picture_geometry
+from daemon import heif_service as heif, live_photo_service as live
+from daemon import live_photo_pair as pair
 
 
 class HeifJpegCleanupTest(unittest.TestCase):
@@ -74,12 +76,190 @@ class HeifJpegCleanupTest(unittest.TestCase):
                 self.assertEqual(raw.read_bytes(), b"raw")
                 self.assertFalse((root / ".ml-heic-carriers").exists())
 
+    def test_publishes_yuv_and_direct_tiff_without_a_jpeg_file(self):
+        for pixel_format, verified in (("NV12", True), ("NV21", False), ("NV21", True)):
+            with self.subTest(pixel_format=pixel_format, verified=verified), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                frame = root / "capture.nv12"
+                metadata = root / "capture.tiff"
+                output = root / "capture.HEIC"
+                paired = root / "Live" / output.name
+                paired.parent.mkdir()
+                frame.write_bytes(bytes(24))
+                tiff = b"II\x2a\x00\x08\x00\x00\x00" + bytes(6)
+                metadata.write_bytes(tiff)
+                identifier = "FD813F6B-2BEA-4496-A9B3-20D861A7F26D"
+
+                def encode(args, **options):
+                    frame_fd, exif_fd = options["pass_fds"]
+                    self.assertEqual(args[4], f"{pixel_format.lower()}-fd:{frame_fd}")
+                    self.assertEqual(args[9:], [f"tiff-fd:{exif_fd}", identifier])
+                    self.assertEqual(os.pread(exif_fd, len(tiff), 0), tiff)
+                    Path(args[5]).write_bytes(b"\x00\x00\x00\x0cftypheic")
+                    return Mock(returncode=0, stdout="exif-verified\n" if verified else "")
+
+                with (patch.object(heif, "memory_available", return_value=heif.ENCODE_MEMORY),
+                      patch.object(heif.subprocess, "run", side_effect=encode)):
+                    if verified:
+                        self.assertEqual(
+                            heif.publish_native_still(frame, output, (4, 4), metadata,
+                                                      pixel_format=pixel_format, identifier=identifier, paired_still=paired),
+                            output,
+                        )
+                        self.assertEqual(output.read_bytes(), paired.read_bytes())
+                    else:
+                        with self.assertRaisesRegex(ValueError, "EXIF"):
+                            heif.publish_native_still(frame, output, (4, 4), metadata,
+                                                      pixel_format=pixel_format, identifier=identifier, paired_still=paired)
+                        self.assertFalse(output.exists())
+                        self.assertFalse(paired.exists())
+                self.assertEqual(metadata.read_bytes(), tiff)
+                self.assertEqual(list(root.rglob("*.JPG")), [])
+
+    def test_concurrent_destination_is_preserved(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            jpeg = root / "photo.JPG"
+            frame = root / "capture.nv12"
+            output = jpeg.with_suffix(".HEIC")
+            jpeg.write_bytes(b"original")
+            frame.write_bytes(bytes(24))
+            publish = heif.publish_staged_still
+
+            def encode(args, **options):
+                Path(args[5]).write_bytes(b"\0\0\0\x0cftypheic")
+                return Mock(returncode=0, stdout="exif-verified\n")
+
+            def competing_write(stage, dst, name):
+                output.write_bytes(b"concurrent photo")
+                publish(stage, dst, name)
+
+            with (patch.object(heif, "memory_available", return_value=heif.ENCODE_MEMORY),
+                  patch.object(heif.subprocess, "run", side_effect=encode),
+                  patch.object(heif, "publish_staged_still", side_effect=competing_write)):
+                with self.assertRaises(FileExistsError):
+                    heif.encode_native_still(frame, jpeg, (4, 4))
+            self.assertEqual(output.read_bytes(), b"concurrent photo")
+            self.assertEqual(jpeg.read_bytes(), b"original")
+
+    def test_direct_live_heic_and_movie_share_one_identifier(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            output = root / "capture.HEIC"
+            frame = root / "capture.nv21"
+            metadata = root / "capture.tiff"
+            pair = root / "Live"
+            pair.mkdir()
+            frame.write_bytes(bytes(24))
+            metadata.write_bytes(b"II\x2a\x00\x08\x00\x00\x00" + bytes(6))
+            identifiers = []
+            timing = (23, 42, 81)
+
+            @contextmanager
+            def stage(name, spool, capture_timing):
+                self.assertEqual(name, output)
+                self.assertEqual(capture_timing, timing)
+                yield pair, root / "source.mov"
+
+            def mux(movie, destination, identifier, still, visible_start, duration):
+                self.assertEqual((still, visible_start, duration), (23, 42, heif.VISIBLE_NS))
+                self.assertEqual(destination, pair / "capture.MOV")
+                identifiers.append(identifier)
+
+            def encode(args, **options):
+                frame_fd, exif_fd = options["pass_fds"]
+                self.assertEqual(args[4], f"nv21-fd:{frame_fd}")
+                self.assertEqual(args[9], f"tiff-fd:{exif_fd}")
+                identifiers.append(args[10])
+                Path(args[5]).write_bytes(b"\0\0\0\x0cftypheic")
+                return Mock(returncode=0, stdout="exif-verified\n")
+
+            with (patch.object(heif, "stage_live_photo", side_effect=stage),
+                  patch.object(heif, "write_paired_movie", side_effect=mux),
+                  patch.object(heif, "memory_available", return_value=heif.ENCODE_MEMORY),
+                  patch.object(heif.subprocess, "run", side_effect=encode)):
+                result = heif.publish_live_heic(frame, output, (4, 4), metadata, timing,
+                                                pixel_format="NV21")
+            self.assertEqual(result, output)
+            self.assertEqual(len(identifiers), 2)
+            self.assertEqual(identifiers[0], identifiers[1])
+            self.assertEqual((pair / output.name).read_bytes(), output.read_bytes())
+            self.assertEqual(list(root.rglob("*.JPG")), [])
+
+
+class HeifDirectCaptureTest(unittest.TestCase):
+    def test_direct_shutter_must_reference_the_active_receipt(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stamp = Path(folder) / "shutter"
+            direct = Path(folder) / "direct.shutter"
+            stamp.touch(mode=0o600)
+            direct.touch(mode=0o600)
+            with patch.multiple(heif, STAMP=stamp, DIRECT_SHUTTER=direct):
+                self.assertFalse(heif.direct_shutter_active())
+                direct.unlink()
+                os.link(stamp, direct)
+                self.assertTrue(heif.direct_shutter_active())
+                stamp.unlink()
+                self.assertFalse(heif.direct_shutter_active())
+
+    def test_direct_frame_uses_the_matching_capture_metadata(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            frame = root / "direct.frame"
+            metadata = root / "direct-metadata.jsonl"
+            dcf = root / "DCIM" / "DJI_001"
+            output = dcf / "DJI_20261208194804_0076_D.HEIC"
+            row = dict(timestamp_ns=17, output=str(output), iso=566, exposure_ns=45454544)
+            frame.write_bytes(heif.DIRECT_FRAME_LAYOUT.pack(17, 3648, 2736))
+            metadata.write_text(json.dumps(dict(row, timestamp_ns=16)) + "\n")
+            frame.chmod(0o600)
+            metadata.chmod(0o600)
+            with (patch.multiple(heif, DIRECT_FRAME=frame, DIRECT_METADATA=metadata),
+                  patch.object(heif, "media_folders", return_value=(dcf,))):
+                self.assertIsNone(heif.direct_photo((3648, 2736)))
+                with metadata.open("a") as stream:
+                    stream.write(json.dumps(row) + "\n")
+                self.assertEqual(heif.direct_photo((3648, 2736)), (output, row))
+                with self.assertRaises(ValueError):
+                    heif.direct_photo((7296, 5472))
+
+    def test_capture_exif_uses_exact_shutter_and_iso(self):
+        tiff = heif.capture_result_tiff(dict(iso=566, exposure_ns=45454544))
+        root, _ = pair._ifd(tiff, "<", 8)
+        exif_offset, = struct.unpack_from("<I", root[0], 8)
+        exif, _ = pair._ifd(tiff, "<", exif_offset)
+        fields = {struct.unpack_from("<H", entry)[0]: entry for entry in exif}
+        numerator, denominator = struct.unpack_from("<II", tiff, struct.unpack_from("<I", fields[0x829a], 8)[0])
+        self.assertEqual(numerator * 1_000_000_000, denominator * 45_454_544)
+        self.assertEqual(struct.unpack_from("<H", fields[0x8827], 8)[0], 566)
+        self.assertNotIn(0x9003, fields)
+
+    def test_direct_raw_requires_bayer_and_gain_from_the_heic_exposure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            receipt = root / "direct-raw.frame"
+            gain = root / "direct-gain.bin"
+            receipt.write_bytes(heif.RAW_FRAME.pack(17, 3648, 2736, 1, 2, 3))
+            gain.write_bytes(heif.RAW_GAIN.pack(16, *([1.0] * 663)))
+            receipt.chmod(0o600)
+            gain.chmod(0o600)
+            with patch.multiple(heif, DIRECT_RAW_FRAME=receipt, DIRECT_GAIN=gain):
+                self.assertIsNone(heif.direct_raw_result({"timestamp_ns": 17}, (3648, 2736)))
+                with gain.open("ab") as stream:
+                    stream.write(heif.RAW_GAIN.pack(17, *([2.0] * 663)))
+                result = heif.direct_raw_result({"timestamp_ns": 17}, (3648, 2736))
+                self.assertEqual(result, ((1, 2, 3), (2.0,) * 663))
+                with self.assertRaisesRegex(ValueError, "Bayer"):
+                    heif.direct_raw_result({"timestamp_ns": 16}, (3648, 2736))
+
 
 class HeifMemoryReleaseTest(unittest.TestCase):
     def setUp(self):
         mount = patch.object(heif, "disk_mount_id", return_value=100)
         self.mock_mount_id = mount.start()
         self.addCleanup(mount.stop)
+        scratch = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(heif, "REBUILD_LOCK", Path(scratch) / "rebuild.lock"))
 
     def media_mount(self, mount):
         real_stat = Path.stat
@@ -104,55 +284,50 @@ class HeifMemoryReleaseTest(unittest.TestCase):
                   patch.object(heif, "heif_ready", return_value=True)):
                 self.assertFalse(heif.native_heif_ready())
 
-    def test_middle_rebuild_restores_aspect_without_switching_to_large(self):
-        camera = Mock()
-        camera.connect.return_value = True
-        camera.photo_idle.return_value = True
-        camera.picture_storage_format.return_value = 2
-        original = struct.pack("<III", 1, 0, 3) + bytes(20)
-        camera.picture_format.return_value = original
+    def test_heap_recovery_never_requests_a_photo_format_change(self):
+        for geometry, dimensions, minimum in (
+            ((3, 1), (4000, 2256), heif.DISK_CAPTURE_MEMORY),
+            ((4, 0), (7296, 5472), heif.LARGE_RECOVERY_MEMORY),
+        ):
+            with self.subTest(geometry=geometry):
+                camera = Mock()
+                camera.connect.return_value = True
+                camera.photo_idle.return_value = True
+                camera.picture_storage_format.return_value = 2
+                original = struct.pack("<III", geometry[1], 0, geometry[0]) + bytes(20)
+                camera.picture_format.return_value = original
 
-        def set_format(value):
-            camera.picture_format.return_value = value
-            return 0
+                def reclaim(target, still_idle):
+                    self.assertEqual(target, minimum)
+                    self.assertTrue(still_idle())
+                    camera.picture_storage_format.return_value = 1
+                    self.assertFalse(still_idle())
 
-        camera.set_picture_format.side_effect = set_format
-        with (patch.object(heif, "Camera", return_value=camera),
-              patch.object(photo_bracket, "health") as health,
-              patch.object(photo_bracket, "PHOTO_PREVIEW_PID", Mock(**{"read_text.return_value": "1234"})),
-              patch.object(photo_bracket, "wait_for_photo_preview") as preview,
-              patch.object(heif.time, "sleep")):
-            heif.release_native_photo_memory((4000, 2256), 2)
-        requests = [call.args[0] for call in camera.set_picture_format.call_args_list]
-        self.assertEqual([picture_geometry(value) for value in requests], [(3, 0), (3, 1)])
-        self.assertEqual([call.args[0] for call in health.call_args_list],
-                         [photo_bracket.ACTIVE_MEMORY, photo_bracket.MEDIUM_MEMORY])
-        self.assertEqual([call.args[0] for call in preview.call_args_list], [1234, 1234, 1234])
-        self.assertEqual(camera.picture_format(), original)
-        camera.close.assert_called_once()
+                with (patch.object(heif, "Camera", return_value=camera),
+                      patch.object(heif, "pageout_qmmf_anonymous", side_effect=reclaim) as release):
+                    heif.release_native_photo_memory(dimensions, 2, minimum)
+                release.assert_called_once()
+                camera.set_picture_format.assert_not_called()
+                camera.set_picture_storage_format.assert_not_called()
+                camera.close.assert_called_once()
 
-    def test_large_rebuild_checks_memory_again_before_restoring_large(self):
-        camera = Mock()
-        camera.connect.return_value = True
-        camera.photo_idle.return_value = True
-        camera.picture_storage_format.return_value = 2
-        original = struct.pack("<III", 0, 0, 4) + bytes(20)
-        camera.picture_format.return_value = original
+    def test_pageout_ranges_exclude_file_backed_locked_and_device_mappings(self):
+        def section(lo, hi, name, locked=0, flags="rd wr mr mw me ac", anonymous=32768):
+            return (f"{lo:x}-{hi:x} rw-p 00000000 00:00 0 {name}\n"
+                    f"Anonymous: {anonymous} kB\nLocked: {locked} kB\nVmFlags: {flags}\n")
 
-        def set_format(value):
-            camera.picture_format.return_value = value
-            return 0
-
-        camera.set_picture_format.side_effect = set_format
-        with (patch.object(heif, "Camera", return_value=camera),
-              patch.object(photo_bracket, "health") as health,
-              patch.object(photo_bracket, "PHOTO_PREVIEW_PID", Mock(**{"read_text.return_value": "1234"})),
-              patch.object(photo_bracket, "wait_for_photo_preview"),
-              patch.object(heif.time, "sleep")):
-            heif.release_native_photo_memory((7296, 5472), 2)
-        self.assertEqual([call.args[0] for call in health.call_args_list],
-                         [photo_bracket.ACTIVE_MEMORY, photo_bracket.MEDIUM_MEMORY])
-        self.assertEqual(camera.picture_format(), original)
+        source = (section(0x10000000, 0x20000000, "[heap]") +
+                  section(0x30000000, 0x36000000, "") +
+                  section(0x40000000, 0x46000000, "/dmabuf:isp") +
+                  section(0x50000000, 0x56000000, "", locked=1) +
+                  section(0x60000000, 0x66000000, "", flags="rd wr mr mw io pf") +
+                  section(0x70000000, 0x70300000, "", anonymous=3072) +
+                  section(0x71000000, 0x71200000, "", locked=2048, anonymous=2048))
+        ordinary = [(0x14000000, 0x20000000), (0x30000000, 0x36000000),
+                    (0x10000000, 0x14000000)]
+        self.assertEqual(heif.qmmf_anonymous_ranges(source), ordinary)
+        self.assertEqual(heif.qmmf_anonymous_ranges(source, include_small=True),
+                         ordinary + [(0x70000000, 0x70300000)])
 
     def test_disk_capture_recovers_only_when_the_next_shot_needs_memory(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -177,7 +352,7 @@ class HeifMemoryReleaseTest(unittest.TestCase):
                     release.assert_not_called()
                     with self.media_mount(volume):
                         heif.recover_disk_capture_memory(mode, dimensions, Mock())
-                        release.assert_called_once_with(dimensions, 2)
+                        release.assert_called_once_with(dimensions, 2, floor)
                         release.reset_mock()
                         available.return_value = floor
                         heif.recover_disk_capture_memory(mode, dimensions, Mock())
@@ -206,8 +381,8 @@ class HeifMemoryReleaseTest(unittest.TestCase):
             paused = root / "paused"
             log = Mock()
 
-            def rebuild(dimensions, storage):
-                self.assertEqual((dimensions, storage), (mode[:2], 2))
+            def rebuild(dimensions, storage, minimum):
+                self.assertEqual((dimensions, storage, minimum), (mode[:2], 2, heif.LARGE_RECOVERY_MEMORY))
                 self.assertTrue(shutter.exists())
                 self.assertTrue(paused.exists())
                 self.assertFalse(rejected.exists())

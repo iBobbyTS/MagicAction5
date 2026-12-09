@@ -110,12 +110,17 @@ def settle(camera, getter, setter, value, *, confirmations=2):
     raise RuntimeError("相机未确认照片设置")
 
 
-def rebuild_photo_preview(camera, original, storage):
+def rebuild_photo_preview(camera, original, storage, *, preserve_aspect=False):
     if (not camera.photo_idle() or camera.picture_format() != original or
             camera.picture_storage_format() != storage):
         raise RuntimeError("照片格式已变更")
     size, aspect = picture_geometry(original)
-    alternate = with_picture_geometry(original, 3, 1 - aspect if size == 3 else aspect)
+    if size == 3 and not preserve_aspect:
+        alternate = with_picture_geometry(original, 3, 1 - aspect)
+    else:
+        # HEIC can recycle the stock graph with a different still size at the
+        # current aspect. The shutter stays blocked until we restore it.
+        alternate = with_picture_geometry(original, 4 if size == 3 else 3, aspect)
     health(ACTIVE_MEMORY)
     pid = int(PHOTO_PREVIEW_PID.read_text())
     wait_for_photo_preview(pid)

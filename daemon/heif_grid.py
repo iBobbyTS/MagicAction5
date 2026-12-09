@@ -21,6 +21,7 @@ MIN_ENCODING_KIB = 730_000
 # Decoder setup, encoder state, the three GBM tiles and compressed output.
 ENCODER_HEADROOM_KIB = 61_440
 STRIPED_ENCODER_HEADROOM_KIB = 36_864
+EXIF_READ_LIMIT = 1024**2
 core = C.CDLL(ROOT+"libgstreamer-1.0.so.0", mode=os.RTLD_GLOBAL)
 app = C.CDLL(ROOT+"libgstapp-1.0.so.0", mode=os.RTLD_GLOBAL)
 video = C.CDLL(ROOT+"libgstvideo-1.0.so.0", mode=os.RTLD_GLOBAL)
@@ -51,7 +52,7 @@ def memory():
     with open("/proc/meminfo") as stream:
         return int(next(row.split()[1] for row in stream if row.startswith("MemAvailable:")))
 
-def encode(planes,width,height,output,packer,tiff,rotation,next_stripe=None,*,nv12=False):
+def encode(planes,width,height,output,packer,tiff,rotation,next_stripe=None,*,chroma_order=None):
     cols,rows=GRID_LAYOUT[width,height]
     w,h=width//cols,height//rows
     fn("gst_init",[P,P],None)(None,None)
@@ -83,6 +84,7 @@ def encode(planes,width,height,output,packer,tiff,rotation,next_stripe=None,*,nv
     unref=fn("gst_object_unref",[P],None)
     packer_api=C.CDLL(packer,use_errno=True)
     interleave=fn("ml_heif_interleave_chroma",[P,P,P,Z],None,packer_api)
+    swap = fn("swab", [P, P, C.c_ssize_t], None, libc) if chroma_order == "NV21" else None
     pull=fn("gst_app_sink_try_pull_sample",[P,U64],P,app)
     push=fn("gst_app_src_push_buffer",[P,P],I,app)
     encoded=[]
@@ -129,9 +131,12 @@ def encode(planes,width,height,output,packer,tiff,rotation,next_stripe=None,*,nv
                     for line in range(h//2):
                         at=layout.offsets[1]+line*layout.strides[1]
                         assert at+w<=m.size
-                        if nv12:
+                        if chroma_order:
                             begin=(start_line//2+line)*width+x*w
-                            C.memmove(m.data+at,planes[1]+begin,w)
+                            if swap is None:
+                                C.memmove(m.data+at,planes[1]+begin,w)
+                            else:
+                                swap(planes[1]+begin,m.data+at,w)
                         else:
                             begin=(start_line//2+line)*(width//2)+x*w//2
                             interleave(m.data+at,planes[1]+begin,planes[2]+begin,w//2)
@@ -176,53 +181,61 @@ def encode(planes,width,height,output,packer,tiff,rotation,next_stripe=None,*,nv
         assert fn("fclose",[P],I,libc)(handle)==0
 
 
+def normalize_exif_tiff(data):
+    tiff = bytearray(data)
+    if len(tiff) < 8 or tiff[:2] not in (b"II", b"MM"):
+        raise ValueError("invalid Exif TIFF header")
+    endian = "<" if tiff[:2] == b"II" else ">"
+    magic, offset = struct.unpack_from(endian + "HI", tiff, 2)
+    if magic != 42 or not 8 <= offset <= len(tiff) - 2:
+        raise ValueError("invalid Exif directory")
+    count, = struct.unpack_from(endian + "H", tiff, offset)
+    end = offset + 2 + 12 * count
+    if end + 4 > len(tiff):
+        raise ValueError("invalid Exif directory")
+    for entry in range(offset + 2, end, 12):
+        tag, kind, n = struct.unpack_from(endian + "HHI", tiff, entry)
+        if tag != 0x112:
+            continue
+        if kind != 3 or n != 1:
+            raise ValueError("invalid Exif orientation")
+        orientation, = struct.unpack_from(endian + "H", tiff, entry + 8)
+        rotation = {1: 0, 3: 2, 6: 3, 8: 1}.get(orientation)
+        if rotation is None:
+            raise ValueError("unsupported mirrored Exif orientation")
+        struct.pack_into(endian + "H", tiff, entry + 8, 1)
+        return bytes(tiff), rotation
+    return bytes(tiff), 0
+
+
 def jpeg_exif(jpeg):
     if not jpeg.startswith(b"\xff\xd8"):
         raise ValueError("invalid JPEG header")
     pos=2
-    while pos+4<=min(len(jpeg),1024**2) and jpeg[pos]==255:
+    while pos+4<=min(len(jpeg),EXIF_READ_LIMIT) and jpeg[pos]==255:
         marker=jpeg[pos+1]
         if marker==0xda:break
         length=struct.unpack_from(">H",jpeg,pos+2)[0]
         if length<2 or pos+length+2>len(jpeg):break
         if marker==0xe1 and jpeg[pos+4:pos+10]==b"Exif\0\0":
-            tiff=bytearray(jpeg[pos+10:pos+length+2])
-            if len(tiff)<8 or tiff[:2] not in (b"II",b"MM"):
-                raise ValueError("invalid JPEG Exif")
-            endian="<" if tiff[:2]==b"II" else ">"
-            magic,offset=struct.unpack_from(endian+"HI",tiff,2)
-            if magic!=42 or not 8<=offset<=len(tiff)-2:
-                raise ValueError("invalid JPEG Exif directory")
-            count,=struct.unpack_from(endian+"H",tiff,offset)
-            if offset+2+12*count+4>len(tiff):
-                raise ValueError("invalid JPEG Exif directory")
-            for entry in range(offset+2,offset+2+12*count,12):
-                tag,kind,n=struct.unpack_from(endian+"HHI",tiff,entry)
-                if tag==0x112:
-                    if kind!=3 or n!=1:raise ValueError("invalid JPEG orientation")
-                    orientation,=struct.unpack_from(endian+"H",tiff,entry+8)
-                    rotation={1:0,3:2,6:3,8:1}.get(orientation)
-                    if rotation is None:raise ValueError("unsupported mirrored JPEG orientation")
-                    struct.pack_into(endian+"H",tiff,entry+8,1)
-                    return bytes(tiff),rotation
-            return bytes(tiff),0
+            return normalize_exif_tiff(jpeg[pos+10:pos+length+2])
         pos+=length+2
     return b"",0
 
 
-def encode_nv12(stream, out, packer, width, height, exif=b"", rotation=0):
-    """Read a tightly packed owned NV12 frame in one tile row at a time."""
+def encode_semiplanar(stream, out, packer, width, height, chroma_order, exif=b"", rotation=0):
+    """Read a packed NV12 or NV21 frame in one tile row at a time."""
     if (width, height) not in GRID_LAYOUT:
         raise ValueError("unsupported uncompressed still size")
     info = os.fstat(stream.fileno())
     luma = width * height
     if not stat.S_ISREG(info.st_mode) or info.st_size != luma * 3 // 2:
-        raise ValueError("incorrect packed NV12 size")
+        raise ValueError("incorrect packed YUV size")
     _, rows = GRID_LAYOUT[width, height]
     stripe = luma // rows
     minimum = MIN_ENCODING_KIB + STRIPED_ENCODER_HEADROOM_KIB + (stripe * 3 // 2 + 1023) // 1024
     if memory() < minimum:
-        raise RuntimeError(f"NV12 HEIC needs {minimum} KiB before encoding")
+        raise RuntimeError(f"{chroma_order} HEIC needs {minimum} KiB before encoding")
     pixels = bytearray(stripe * 3 // 2)
     mapped = (C.c_ubyte * len(pixels)).from_buffer(pixels)
     base = C.addressof(mapped)
@@ -235,13 +248,13 @@ def encode_nv12(stream, out, packer, width, height, exif=b"", rotation=0):
         nonlocal row
         stream.seek(row * stripe)
         if stream.readinto(luma_rows) != stripe:
-            raise ValueError("truncated NV12 luma")
+            raise ValueError("truncated YUV luma")
         stream.seek(luma + row * (stripe // 2))
         if stream.readinto(chroma_rows) != stripe // 2:
-            raise ValueError("truncated NV12 chroma")
+            raise ValueError("truncated YUV chroma")
         row += 1
 
-    encode(planes, width, height, out, packer, exif, rotation, read_stripe, nv12=True)
+    encode(planes, width, height, out, packer, exif, rotation, read_stripe, chroma_order=chroma_order)
 
 
 def encode_jpeg(stream,out,packer):
@@ -310,22 +323,28 @@ if __name__=="__main__":
     os.environ["GST_PLUGIN_PATH_1_0"]=""
     os.environ["GST_REGISTRY_UPDATE"]="no"
     source,out,packer,*dimensions=sys.argv[1:]
-    nv12 = source.startswith("nv12-fd:")
-    if source.startswith("jpeg-fd:") or nv12:
+    semiplanar = source.startswith(("nv12-fd:", "nv21-fd:"))
+    if source.startswith("jpeg-fd:") or semiplanar:
         fd=os.dup(int(source[8:]))
     else:
         fd=os.open(source,os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW)
     signal.alarm(16)
     with os.fdopen(fd,"rb") as stream:
-        if nv12:
+        if semiplanar:
             width,height = map(int, dimensions[:2])
             exif,rotation = b"",0
             if dimensions[2:]:
                 metadata, *pairing = dimensions[2:]
-                if not metadata.startswith("exif-fd:"):
+                if not metadata.startswith(("exif-fd:", "tiff-fd:")):
                     raise ValueError("expected a still metadata descriptor")
                 with os.fdopen(os.dup(int(metadata[8:])), "rb") as reference:
-                    exif,rotation=jpeg_exif(reference.read(1024**2))
+                    if metadata.startswith("tiff-fd:"):
+                        data = reference.read(EXIF_READ_LIMIT + 1)
+                        if len(data) > EXIF_READ_LIMIT:
+                            raise ValueError("Exif TIFF exceeds metadata limit")
+                        exif,rotation=normalize_exif_tiff(data)
+                    else:
+                        exif,rotation=jpeg_exif(reference.read(EXIF_READ_LIMIT))
                 if not exif:
                     raise ValueError("原厂 JPEG 缺少 EXIF")
                 if pairing:
@@ -334,7 +353,7 @@ if __name__=="__main__":
                     sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
                     from live_photo_pair import live_photo_tiff
                     exif = live_photo_tiff(identifier, exif)
-            encode_nv12(stream, out, packer, width, height, exif, rotation)
+            encode_semiplanar(stream, out, packer, width, height, source[:4].upper(), exif, rotation)
             if exif:
                 # The grid writer places the Exif item last in mdat, with a
                 # four-byte TIFF offset. Read it back before releasing the JPEG.

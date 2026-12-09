@@ -1,7 +1,11 @@
 """Write HEIC from an owned pre-JPEG frame, outside the camera callback."""
 import ctypes
+import errno
+import json
+import math
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import struct
@@ -11,19 +15,23 @@ import tempfile
 import time
 import uuid
 from contextlib import nullcontext
+from datetime import datetime
+from fractions import Fraction
 
 if __package__:
+    from . import heif_dng
     from .camera_control import Camera, picture_geometry
-    from .live_photo_service import (HEIC_ENCODING, HEIC_READY, STOCK_NAME, VISIBLE_NS,
+    from .live_photo_service import (HEIC_ENCODING, HEIC_READY, LOADED, STOCK_NAME, VISIBLE_NS,
                                      pause_for_heic, spool_header, stage_live_photo)
     from .live_photo_pair import write_paired_movie
-    from .photo_bracket import ShotFiles, rebuild_photo_preview
+    from .photo_bracket import ShotFiles, media_folders
 else:
+    import heif_dng
     from camera_control import Camera, picture_geometry
-    from live_photo_service import (HEIC_ENCODING, HEIC_READY, STOCK_NAME, VISIBLE_NS,
+    from live_photo_service import (HEIC_ENCODING, HEIC_READY, LOADED, STOCK_NAME, VISIBLE_NS,
                                     pause_for_heic, spool_header, stage_live_photo)
     from live_photo_pair import write_paired_movie
-    from photo_bracket import ShotFiles, rebuild_photo_preview
+    from photo_bracket import ShotFiles, media_folders
 
 WORKER = Path("/data/magiclapse/heif_grid.py")
 PACKER = Path("/data/magiclapse/libmagiclapse_heif.so")
@@ -34,8 +42,21 @@ ENABLED = NATIVE / "enabled"
 REQUEST = NATIVE / "request.nv12"
 READY = NATIVE / "ready.nv12"
 STAMP = NATIVE / "shutter"
+REBUILD_LOCK = NATIVE / "rebuild.lock"
 REJECT = NATIVE / "reject"
+DIRECT_SHUTTER = NATIVE / "direct.shutter"
+DIRECT_FRAME = NATIVE / "direct.frame"
+DIRECT_METADATA = NATIVE / "direct-metadata.jsonl"
+DIRECT_APP = NATIVE / "direct-app"
+DIRECT_REFRESH = NATIVE / "direct-refresh"
+DIRECT_FRAME_LAYOUT = struct.Struct("<QII")
 DISK_FRAME = Path("/mnt/media_rw/emulated/.ml-native-snapshot/frame.nv12")
+DIRECT_RAW = DISK_FRAME.with_name("direct.raw16")
+DIRECT_RAW_FRAME = NATIVE / "direct-raw.frame"
+DIRECT_GAIN = NATIVE / "direct-gain.bin"
+DIRECT_RAW_PROFILE = NATIVE / "direct-raw-profile.json"
+RAW_FRAME = struct.Struct("<QIIQQQ")
+RAW_GAIN = struct.Struct("<Q663f")
 DISK_TICKET = struct.Struct("<8sQQQQ")
 DISK_MAGIC = b"MLDISK02"
 DIMENSIONS = {(3, 0): (3648, 2736), (3, 1): (4000, 2256),
@@ -48,10 +69,24 @@ ENCODE_MEMORY = 800_000
 DISK_CAPTURE_MEMORY = 875_000
 # A large stock still can use about 315 MiB before HEIC encoding starts.
 LARGE_RECOVERY_MEMORY = 975_000
+# L 16:9 HEIC+RAW left 904,736 KiB at peak from a 1,217,536 KiB
+# starting point. Keep a margin above the 800,000 KiB encoder floor.
+LARGE_DIRECT_RAW_MEMORY = 1_146_000
+PAGEOUT_BATCH = 16 * 1024**2
+PAGEOUT_HEAP_OFFSET = 64 * 1024**2
+PAGEOUT_LIMIT = 512 * 1024**2
+PAGEOUT_RESERVE = 512_000
+PAGEOUT_FLOOR = 625_000
+PAGEOUT_HEADROOM = 12_000
 LIVE_RECEIPT = struct.Struct("<Q")
-_flock = ctypes.CDLL(None, use_errno=True).flock
+_libc = ctypes.CDLL(None, use_errno=True)
+_flock = _libc.flock
 _flock.argtypes = [ctypes.c_int, ctypes.c_int]
 _flock.restype = ctypes.c_int
+_renameat2 = getattr(_libc, "renameat2", None)
+if _renameat2 is not None:
+    _renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    _renameat2.restype = ctypes.c_int
 
 
 def heif_ready():
@@ -112,6 +147,7 @@ def clear_native_heif_shot(keep_ticket=False):
     else:
         REJECT.unlink(missing_ok=True)
         if not keep_ticket:
+            clear_direct_receipts()
             HEIC_READY.unlink(missing_ok=True)
             STAMP.unlink(missing_ok=True)
         return True
@@ -133,6 +169,7 @@ def clear_native_heif_shot(keep_ticket=False):
         for path in (REQUEST, READY, SLOT, REJECT):
             path.unlink(missing_ok=True)
         if not keep_ticket:
+            clear_direct_receipts()
             HEIC_READY.unlink(missing_ok=True)
             STAMP.unlink(missing_ok=True)
         return True
@@ -140,10 +177,144 @@ def clear_native_heif_shot(keep_ticket=False):
         os.close(fd)
 
 
+def clear_direct_receipts():
+    if direct_shutter_active() or not STAMP.exists():
+        try:
+            DIRECT_RAW.unlink(missing_ok=True)
+        except OSError:
+            pass  # The internal volume may be detached.
+    for path in (DIRECT_SHUTTER, DIRECT_FRAME, DIRECT_METADATA, DIRECT_RAW_FRAME, DIRECT_GAIN):
+        path.unlink(missing_ok=True)
+
+
+def direct_shutter_active():
+    try:
+        stamp, direct = STAMP.lstat(), DIRECT_SHUTTER.lstat()
+    except FileNotFoundError:
+        return False
+    return (stat.S_ISREG(stamp.st_mode) and stamp.st_uid == os.geteuid()
+            and stat.S_IMODE(stamp.st_mode) == 0o600 and os.path.samestat(stamp, direct))
+
+
+def direct_receipt(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > limit):
+            raise ValueError("HEIC 直出回执无效")
+        content = stream.read(limit + 1)
+        if len(content) > limit:
+            raise ValueError("HEIC 直出回执过长")
+        return content
+
+
+def direct_photo(dimensions):
+    try:
+        payload = direct_receipt(DIRECT_FRAME, DIRECT_FRAME_LAYOUT.size)
+        metadata = direct_receipt(DIRECT_METADATA, 96 * 1024)
+    except FileNotFoundError:
+        return None
+    if len(payload) != DIRECT_FRAME_LAYOUT.size:
+        raise ValueError("HEIC 直出帧回执无效")
+    timestamp, width, height = DIRECT_FRAME_LAYOUT.unpack(payload)
+    if not timestamp or (width, height) != dimensions:
+        raise ValueError("HEIC 直出帧尺寸或时间戳无效")
+    # A second writer can still be appending the last metadata line.
+    for line in metadata.split(b"\n")[:-1]:
+        record = json.loads(line)
+        if not isinstance(record, dict):
+            raise ValueError("HEIC 直出曝光回执无效")
+        if record.get("timestamp_ns") != timestamp:
+            continue
+        name = record.get("output")
+        if not isinstance(name, str):
+            raise ValueError("HEIC 直出文件名无效")
+        output = Path(name)
+        if (not output.is_absolute() or output.parent not in media_folders()
+                or output.parent.name == "DCIM" or output.suffix != ".HEIC"
+                or not STOCK_NAME.fullmatch(output.with_suffix(".JPG").name)):
+            raise ValueError("HEIC 直出文件名无效")
+        return output, record
+    return None
+
+
+def capture_exif_fields(record):
+    exposure = record.get("exposure_ns")
+    iso = record.get("iso")
+    if type(exposure) is not int or not 0 < exposure <= 60_000_000_000:
+        raise ValueError("HEIC 直出曝光时间无效")
+    if type(iso) is not int or not 0 < iso <= 65535:
+        raise ValueError("HEIC 直出感光度无效")
+
+    def rational(value):
+        value = Fraction(value).limit_denominator(1_000_000_000)
+        return 5, 1, struct.pack("<II", value.numerator, value.denominator)
+
+    def ascii_field(value):
+        data = value.encode("ascii") + b"\0"
+        return 2, len(data), data
+
+    fields = {0x829a: rational(Fraction(exposure, 1_000_000_000)),
+              0x8827: (3, 1, struct.pack("<H", iso))}
+    before, after = record.get("requested_wall_ns"), record.get("received_wall_ns")
+    if (type(before) is int and type(after) is int and
+            0 < before <= after <= 0x7fffffffffffffff and before // 1_000_000_000 == after // 1_000_000_000):
+        capture = datetime.fromtimestamp(before // 1_000_000_000).astimezone()
+        fields[0x9003] = ascii_field(capture.strftime("%Y:%m:%d %H:%M:%S"))
+        offset = capture.strftime("%z")
+        fields[0x9011] = ascii_field(offset[:3] + ":" + offset[3:])
+    for key, tag in (("aperture", 0x829d), ("focal", 0x920a)):
+        value = record.get(key)
+        if type(value) in (int, float) and math.isfinite(value) and 0 < value <= 1000:
+            fields[tag] = rational(Fraction(str(round(value, 3))))
+
+    return fields
+
+
+def capture_result_tiff(record):
+    return heif_dng.encode_tiff({}, capture_exif_fields(record))
+
+
+def prepare_direct_raw_profile():
+    try:
+        heif_dng.parse_calibration(direct_receipt(DIRECT_RAW_PROFILE, 4096))
+        return True
+    except (OSError, ValueError):
+        pass
+    for folder in media_folders():
+        if folder.name == "DCIM":
+            continue
+        for candidate in sorted(folder.glob("DJI_*_D.DNG"), reverse=True):
+            try:
+                profile = heif_dng.stock_calibration(candidate)
+            except (OSError, ValueError, struct.error):
+                continue
+            fd, temporary = tempfile.mkstemp(dir=NATIVE)
+            try:
+                with os.fdopen(fd, "w") as stream:
+                    stream.write(heif_dng.calibration_json(profile))
+                os.replace(temporary, DIRECT_RAW_PROFILE)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+            return True
+    return False
+
+
 def disable_native_heif():
     ENABLED.unlink(missing_ok=True)
     if not STAMP.exists():
         clear_native_heif_shot()
+
+
+def write_native_capture_mode(width, height, packed, storage):
+    fd, staged = tempfile.mkstemp(dir=NATIVE)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            stream.write(f"{width} {height} {packed} {storage}\n")
+        os.replace(staged, ENABLED)
+    finally:
+        Path(staged).unlink(missing_ok=True)
 
 
 def arm_native_heif(size, storage, *, live=False):
@@ -166,6 +337,8 @@ def arm_native_heif(size, storage, *, live=False):
 
     if ready("disk.pid"):
         packed = 2
+        if storage == 2:
+            prepare_direct_raw_profile()
     elif live:
         raise RuntimeError("HEIC Live Photo 的磁盘暂存尚未就绪")
     elif width > 4000:
@@ -176,13 +349,7 @@ def arm_native_heif(size, storage, *, live=False):
         packed = 1
     if not clear_native_heif_shot():
         raise RuntimeError("HEIC 缓冲尚未释放")
-    fd, staged = tempfile.mkstemp(dir=NATIVE)
-    try:
-        with os.fdopen(fd, "w") as stream:
-            stream.write(f"{width} {height} {packed} {storage}\n")
-        os.replace(staged, ENABLED)
-    finally:
-        Path(staged).unlink(missing_ok=True)
+    write_native_capture_mode(width, height, packed, storage)
 
 
 def native_capture_mode():
@@ -198,14 +365,200 @@ def native_capture_mode():
     return width, height, packed, storage
 
 
+def direct_app_geometry():
+    try:
+        pid, width, height = map(int, direct_receipt(DIRECT_APP, 64).split())
+        if (width, height) in DIMENSIONS.values() and pid > 1 and (
+                os.readlink(f"/proc/{pid}/exe") == "/usr/bin/dji_camera3"):
+            return width, height
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def refresh_native_heif_preview(camera):
+    picture = camera.picture_format()
+    dimensions = DIMENSIONS.get(picture_geometry(picture))
+    try:
+        _, _, packed, storage = native_capture_mode()
+        wanted = dimensions if packed == 2 and (storage == 1 or DIRECT_RAW_PROFILE.is_file()) else None
+    except FileNotFoundError:
+        wanted = None
+    if direct_app_geometry() == wanted:
+        return
+
+    fd = os.open(REBUILD_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        deadline = time.monotonic() + 5
+        while _flock(fd, 2 | 4):
+            if ctypes.get_errno() not in (errno.EAGAIN, errno.EWOULDBLOCK) or time.monotonic() >= deadline:
+                raise RuntimeError("相机仍在释放照片缓冲")
+            time.sleep(0.06)
+        if not dimensions or not camera.photo_idle() or STAMP.exists():
+            raise RuntimeError("照片取景尚未空闲")
+        storage = camera.picture_storage_format()
+        if storage not in (1, 2):
+            raise RuntimeError("无法确认原厂照片格式")
+        retire = Path("/sys/class/drm/sde-crtc-0/retire_frame_event")
+        previous = retire.read_bytes()
+        pid = int(direct_receipt(LOADED, 32))
+        if pid <= 1 or os.readlink(f"/proc/{pid}/exe") != "/usr/bin/dji_camera3":
+            raise RuntimeError("相机取景进程尚未就绪")
+        size, aspect = picture_geometry(picture)
+        request = struct.pack("<QQII", pid, time.monotonic_ns() + 8_000_000_000, size, aspect)
+        # The normal picture-setting call enters the camera app. The app
+        # consumes this request and restarts its current native stream.
+        DIRECT_REFRESH.unlink(missing_ok=True)
+        request_fd = os.open(DIRECT_REFRESH, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        try:
+            with os.fdopen(request_fd, "wb") as stream:
+                stream.write(request)
+            if camera.set_picture_format(picture) or DIRECT_REFRESH.exists():
+                raise RuntimeError("相机未接受同尺寸取景重建")
+        finally:
+            DIRECT_REFRESH.unlink(missing_ok=True)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if direct_app_geometry() == wanted and camera.photo_idle() and (
+                    camera.picture_format() == picture and camera.picture_storage_format() == storage and
+                    retire.read_bytes() != previous):
+                return
+            time.sleep(0.06)
+        raise RuntimeError("照片取景没有确认当前格式")
+    finally:
+        os.close(fd)
+
+
+def exit_direct_heif_preview(camera):
+    if direct_app_geometry() is None:
+        return
+    if not camera.connect() or not camera.photo_idle():
+        raise RuntimeError("照片取景尚未空闲")
+    try:
+        previous = native_capture_mode()
+    except FileNotFoundError:
+        previous = None
+    disable_native_heif()
+    try:
+        refresh_native_heif_preview(camera)
+    except (OSError, RuntimeError):
+        if previous is not None:
+            write_native_capture_mode(*previous)
+        raise
+
+
 def memory_available():
     with open("/proc/meminfo") as stream:
         return next(int(row.split()[1]) for row in stream if row.startswith("MemAvailable:"))
 
 
-def release_native_photo_memory(dimensions, storage):
-    camera = Camera()
+class MemoryRange(ctypes.Structure):
+    _fields_ = [("base", ctypes.c_void_p), ("length", ctypes.c_size_t)]
+
+
+def qmmf_anonymous_ranges(smaps, *, include_small=False):
+    heap = []
+    heap_start = []
+    arenas = []
+    small_arenas = []
+    for section in re.split(r"(?m)(?=^[0-9a-f]+-[0-9a-f]+ )", smaps):
+        if not section:
+            continue
+        header, _, fields = section.partition("\n")
+        columns = header.split(maxsplit=5)
+        if len(columns) < 5 or columns[1] != "rw-p":
+            continue
+        name = columns[5] if len(columns) == 6 else ""
+        if name not in ("", "[heap]"):
+            continue
+        values = dict(line.split(":", 1) for line in fields.splitlines() if ":" in line)
+        anonymous = int(values["Anonymous"].split()[0])
+        if (anonymous < (1024 if include_small else 4096) or
+                int(values["Locked"].split()[0]) or
+                {"io", "pf", "lo", "ht", "sh", "gd"}.intersection(values["VmFlags"].split())):
+            continue
+        start, end = (int(value, 16) for value in columns[0].split("-"))
+        if name == "[heap]":
+            split = min(start + PAGEOUT_HEAP_OFFSET, end)
+            heap.append((split, end))
+            heap_start.append((start, split))
+        elif end - start >= PAGEOUT_BATCH // 2 and anonymous >= 4096:
+            arenas.append((start, end))
+        elif include_small:
+            small_arenas.append((anonymous, start, end))
+    # L still capture also leaves private recorder arenas smaller than 8 MiB.
+    # Visit those only after the existing heap and large-area pass.
+    return (heap + sorted(arenas, key=lambda bounds: bounds[1] - bounds[0], reverse=True) + heap_start +
+            [(start, end) for _, start, end in sorted(small_arenas, reverse=True)])
+
+
+def pageout_qmmf_anonymous(minimum, still_idle):
+    if memory_available() >= minimum:
+        return
+    swaps = Path("/proc/swaps").read_text().splitlines()[1:]
+    if len(swaps) != 1 or swaps[0].split()[0] != "/dev/zram0":
+        raise RuntimeError("相机的压缩交换暂不可用")
+    with open("/proc/meminfo") as memory:
+        swap_free = next(int(row.split()[1]) for row in memory if row.startswith("SwapFree:"))
+    budget = min(PAGEOUT_LIMIT, (swap_free - PAGEOUT_RESERVE) * 1024)
+    if budget < PAGEOUT_BATCH:
+        raise RuntimeError("相机压缩交换余量不足")
+    if os.uname().machine != "aarch64":
+        raise RuntimeError("当前平台无法释放相机匿名页")
+
+    pid = int((NATIVE / "producer.pid").read_text())
+    if pid <= 1:
+        raise RuntimeError("拍照缓冲服务尚未就绪")
+    proc = Path("/proc") / str(pid)
+    pidfd = os.pidfd_open(pid)
     try:
+        if os.readlink(proc / "exe") != "/usr/bin/qmmf-server":
+            raise RuntimeError("拍照缓冲服务已变更")
+        ranges = qmmf_anonymous_ranges((proc / "smaps").read_text(),
+                                       include_small=minimum >= LARGE_DIRECT_RAW_MEMORY)
+        page_size = os.sysconf("SC_PAGESIZE")
+        target = minimum + PAGEOUT_HEADROOM
+        syscall = _libc.syscall
+        syscall.restype = ctypes.c_long
+        deadline = time.monotonic() + 4
+        with (proc / "pagemap").open("rb", buffering=0) as pages:
+            for start, end in ranges:
+                for base in range(start, end, PAGEOUT_BATCH):
+                    available = memory_available()
+                    if available >= target:
+                        return
+                    if budget < PAGEOUT_BATCH or time.monotonic() >= deadline:
+                        if available >= minimum:
+                            return
+                        raise RuntimeError("相机尚未归还 HEIC 所需内存")
+                    if available < PAGEOUT_FLOOR or not still_idle():
+                        raise RuntimeError("相机状态不适合继续释放匿名页")
+                    length = min(PAGEOUT_BATCH, end - base)
+                    entries = os.pread(pages.fileno(), length // page_size * 8, base // page_size * 8)
+                    resident = sum(entry >> 63 for entry, in struct.iter_unpack("<Q", entries)) * page_size
+                    if resident < length // 4:
+                        continue
+                    region = MemoryRange(base, length)
+                    # AArch64 process_madvise(2), MADV_PAGEOUT. Only unlocked
+                    # private anonymous pages can move to the existing zram swap.
+                    result = syscall(ctypes.c_long(440), ctypes.c_int(pidfd), ctypes.byref(region),
+                                     ctypes.c_size_t(1), ctypes.c_int(21), ctypes.c_uint(0))
+                    if result != length:
+                        raise OSError(ctypes.get_errno() if result < 0 else errno.EIO, "相机匿名页回收失败")
+                    budget -= resident
+                    time.sleep(0.03)
+        if memory_available() < minimum:
+            raise RuntimeError("相机尚未归还 HEIC 所需内存")
+    finally:
+        os.close(pidfd)
+
+
+def release_native_photo_memory(dimensions, storage, minimum=DISK_CAPTURE_MEMORY):
+    camera = Camera()
+    fd = os.open(REBUILD_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        if _flock(fd, 2 | 4):
+            raise RuntimeError("相机正在释放拍照缓冲")
         if not camera.connect():
             raise RuntimeError("无法连接相机以释放拍照缓冲")
         deadline = time.monotonic() + 2
@@ -217,9 +570,11 @@ def release_native_photo_memory(dimensions, storage):
         geometry = picture_geometry(original)
         if DIMENSIONS.get(geometry) != dimensions or camera.picture_storage_format() != storage:
             raise RuntimeError("照片格式已变更")
-        rebuild_photo_preview(camera, original, storage)
+        pageout_qmmf_anonymous(minimum, lambda: camera.photo_idle() and
+                         camera.picture_format() == original and camera.picture_storage_format() == storage)
     finally:
         camera.close()
+        os.close(fd)
 
 
 def wait_for_native_encoder(dimensions, storage, log):
@@ -228,8 +583,8 @@ def wait_for_native_encoder(dimensions, storage, log):
         time.sleep(0.08)
     available = memory_available()
     if available < ENCODE_MEMORY:
-        release_native_photo_memory(dimensions, storage)
-        log(f"HEIC native: 重建拍照流，内存 {available} → {memory_available()} KiB")
+        release_native_photo_memory(dimensions, storage, ENCODE_MEMORY)
+        log(f"HEIC native: 回收编码内存 {available} → {memory_available()} KiB")
     deadline = time.monotonic() + 6
     while memory_available() < ENCODE_MEMORY:
         if time.monotonic() >= deadline:
@@ -249,7 +604,7 @@ def recover_disk_capture_memory(mode, dimensions, log, *, pause_live=False):
     if volume.stat().st_dev == volume.parent.stat().st_dev:
         return
     with pause_for_heic() if pause_live else nullcontext():
-        release_native_photo_memory(dimensions, mode[3])
+        release_native_photo_memory(dimensions, mode[3], minimum)
         label = "L 档拍后回收" if large else "恢复下次拍摄内存"
         log(f"HEIC native: {label} {available} → {memory_available()} KiB")
 
@@ -260,7 +615,8 @@ def finish_native_heif_shot(mode, dimensions, log, *, pause_live=False):
     if not clear_native_heif_shot(keep_ticket=True):
         return False
     try:
-        recover_disk_capture_memory(mode, dimensions, log, pause_live=pause_live)
+        if not (direct_shutter_active() and mode[3] == 2 and dimensions[0] > 4000):
+            recover_disk_capture_memory(mode, dimensions, log, pause_live=pause_live)
     except (OSError, RuntimeError, ValueError) as exc:
         log(f"HEIC 缓冲恢复: {exc}")
     finally:
@@ -379,26 +735,44 @@ def reserve_disk_frame(length):
 
 
 def encode_native_still(frame, source, dimensions, *, identifier=None, paired_still=None):
+    return publish_native_still(frame, source.with_suffix(".HEIC"), dimensions, source,
+                                source_jpeg=True, identifier=identifier, paired_still=paired_still)
+
+
+def publish_staged_still(stage, folder, name):
+    if _renameat2 is None:
+        os.link(stage, name, dst_dir_fd=folder, follow_symlinks=False)
+        return
+    if _renameat2(-100, os.fsencode(stage), folder, os.fsencode(name), 1):  # AT_FDCWD, RENAME_NOREPLACE
+        failure = ctypes.get_errno()
+        raise OSError(failure, os.strerror(failure), name)
+
+
+def publish_native_still(frame, output, dimensions, metadata, *,
+                         pixel_format="NV12", source_jpeg=False, identifier=None, paired_still=None):
+    """Publish a YUV still using capture-result TIFF or EXIF from a factory JPEG."""
+    if pixel_format not in ("NV12", "NV21"):
+        raise ValueError("HEIC 的 YUV 像素格式不受支持")
     width, height = dimensions
     raw = os.open(frame, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     reference = -1
     try:
         info = os.fstat(raw)
         if not stat.S_ISREG(info.st_mode) or info.st_size != width * height * 3 // 2:
-            raise ValueError("HEIC 的 NV12 帧与当前照片尺寸不符")
-        output = source.with_suffix(".HEIC")
+            raise ValueError("HEIC 的 YUV 帧与当前照片尺寸不符")
         if output.exists() or output.is_symlink():
             raise FileExistsError(output)
-        reference = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        reference = os.open(metadata, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         original = os.fstat(reference)
         if not stat.S_ISREG(original.st_mode) or not original.st_size:
-            raise ValueError("原厂照片尚未写完")
+            raise ValueError("HEIC 拍摄元数据尚未写完")
+        descriptor = "exif-fd" if source_jpeg else "tiff-fd"
         with tempfile.TemporaryDirectory(prefix=".ml-heic-", dir=output.parent) as directory:
             stage = Path(directory) / "still.HEIC"
             if memory_available() < ENCODE_MEMORY:
                 raise RuntimeError("相机尚未归还 HEIC 编码所需内存")
-            arguments = [sys.executable, "-I", "-B", str(WORKER), f"nv12-fd:{raw}",
-                         str(stage), str(PACKER), str(width), str(height), f"exif-fd:{reference}"]
+            arguments = [sys.executable, "-I", "-B", str(WORKER), f"{pixel_format.lower()}-fd:{raw}",
+                         str(stage), str(PACKER), str(width), str(height), f"{descriptor}:{reference}"]
             if identifier is not None:
                 arguments.append(identifier)
             result = subprocess.run(arguments,
@@ -419,17 +793,16 @@ def encode_native_still(frame, source, dimensions, *, identifier=None, paired_st
                     os.fsync(paired.fileno())
             folder = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
-                if output.exists() or output.is_symlink():
-                    raise FileExistsError(output)
-                os.rename(stage, output.name, dst_dir_fd=folder)
+                publish_staged_still(stage, folder, output.name)
                 os.fsync(folder)
-                current = os.stat(source.name, dir_fd=folder, follow_symlinks=False)
-                if (not os.path.samestat(original, current) or original.st_size != current.st_size
-                        or original.st_mtime_ns != current.st_mtime_ns
-                        or original.st_ctime_ns != current.st_ctime_ns):
-                    raise RuntimeError("HEIC 写入期间原厂 JPEG 已改变")
-                os.unlink(source.name, dir_fd=folder)
-                os.fsync(folder)
+                if source_jpeg:
+                    current = os.stat(metadata.name, dir_fd=folder, follow_symlinks=False)
+                    if (not os.path.samestat(original, current) or original.st_size != current.st_size
+                            or original.st_mtime_ns != current.st_mtime_ns
+                            or original.st_ctime_ns != current.st_ctime_ns):
+                        raise RuntimeError("HEIC 写入期间原厂 JPEG 已改变")
+                    os.unlink(metadata.name, dir_fd=folder)
+                    os.fsync(folder)
             finally:
                 os.close(folder)
         return output
@@ -538,12 +911,74 @@ def wait_for_live_spool(wall):
     return None
 
 
-def encode_live_heic(frame, source, dimensions, timing):
+def publish_live_heic(frame, output, dimensions, metadata, timing, *,
+                      pixel_format="NV12", source_jpeg=False):
     identifier = str(uuid.uuid4()).upper()
-    with stage_live_photo(source, HEIC_READY, timing) as (pair, movie):
-        write_paired_movie(movie, pair / (source.stem + ".MOV"), identifier, *timing[:2], VISIBLE_NS)
-        destination = encode_native_still(frame, source, dimensions, identifier=identifier,
-                                          paired_still=pair / (source.stem + ".HEIC"))
+    with stage_live_photo(output, HEIC_READY, timing) as (pair, movie):
+        write_paired_movie(movie, pair / (output.stem + ".MOV"), identifier, *timing[:2], VISIBLE_NS)
+        destination = publish_native_still(frame, output, dimensions, metadata,
+                                           pixel_format=pixel_format, source_jpeg=source_jpeg,
+                                           identifier=identifier, paired_still=pair / output.name)
+    return destination
+
+
+def direct_raw_result(record, dimensions):
+    try:
+        receipt = direct_receipt(DIRECT_RAW_FRAME, RAW_FRAME.size)
+        gains = direct_receipt(DIRECT_GAIN, 768 * 1024)
+    except FileNotFoundError:
+        return None
+    if len(receipt) != RAW_FRAME.size:
+        return None
+    timestamp, width, height, device, inode, mount = RAW_FRAME.unpack(receipt)
+    if timestamp != record["timestamp_ns"] or (width, height) != dimensions:
+        raise ValueError("DNG 的 Bayer 帧与 HEIC 拍摄不一致")
+    for sample in RAW_GAIN.iter_unpack(gains[:len(gains) // RAW_GAIN.size * RAW_GAIN.size]):
+        if sample[0] == timestamp:
+            return (device, inode, mount), sample[1:]
+    return None
+
+
+def publish_direct_dng(output, dimensions, record, exif_fields, raw_result):
+    (device, inode, mount), gain = raw_result
+    calibration = heif_dng.parse_calibration(direct_receipt(DIRECT_RAW_PROFILE, 4096))
+    fd = os.open(DIRECT_RAW, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as raw:
+        info = os.fstat(raw.fileno())
+        payload = dimensions[0] * dimensions[1] * 2
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
+                (info.st_dev, info.st_ino, disk_mount_id(fd)) != (device, inode, mount) or
+                info.st_size != heif_dng.HEADER_BYTES + ((payload + 4095) & ~4095)):
+            raise ValueError("DNG 的 Bayer 磁盘暂存无效")
+        heif_dng.write_header(fd, dimensions, record, exif_fields, calibration, gain)
+        folder = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            if disk_mount_id(folder) == mount:
+                publish_staged_still(DIRECT_RAW, folder, output.name)
+            else:
+                with tempfile.TemporaryDirectory(prefix=".ml-dng-", dir=output.parent) as temporary:
+                    stage = Path(temporary) / "still.DNG"
+                    with stage.open("xb") as stream:
+                        shutil.copyfileobj(raw, stream, length=256 * 1024)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    publish_staged_still(stage, folder, output.name)
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+
+
+def publish_direct_heic(frame, output, dimensions, record, live_timing, *, raw_result=None):
+    fields = capture_exif_fields(record)
+    exif = frame.parent / "capture.tiff"
+    with exif.open("xb") as stream:
+        stream.write(heif_dng.encode_tiff({}, fields))
+    if raw_result is not None:
+        publish_direct_dng(output.with_suffix(".DNG"), dimensions, record, fields, raw_result)
+    if live_timing is None:
+        destination = publish_native_still(frame, output, dimensions, exif, pixel_format="NV21")
+    else:
+        destination = publish_live_heic(frame, output, dimensions, exif, live_timing, pixel_format="NV21")
     return destination
 
 
@@ -576,38 +1011,69 @@ def watch_native_heif(log):
                     shots = [path for path in closed if path.suffix == ".JPG"]
                     complete = (len(shots) == 1 and
                                 (storage == 1 or shots[0].with_suffix(".DNG") in closed))
-                    if READY.exists() and complete:
+                    direct = direct_shutter_active()
+                    ready = READY.exists()
+                    direct_result = direct_photo(disk_capture_dimensions()) if direct and ready else None
+                    raw_result = None
+                    if direct_result and storage == 2:
+                        raw_result = direct_raw_result(direct_result[1], disk_capture_dimensions())
+                        if raw_result is None:
+                            direct_result = None
+                    if ready and (direct_result or (not direct and complete)):
                         live_timing = wait_for_live_spool(live_wall) if live_wall is not None else None
                         if live_wall is not None and live_timing is None:
                             log("HEIC Live Photo: 动态缓冲未完成，保存 HEIC 静帧")
                         captured_dimensions = disk_capture_dimensions() if packed == 2 else dimensions
                         with pause_for_heic() if live_wall is not None else nullcontext():
                             try:
-                                directory, frame = stage_native_frame(shots[0], captured_dimensions, packed)
+                                output = direct_result[0] if direct_result else shots[0]
+                                directory, frame = stage_native_frame(output, captured_dimensions, packed)
                                 with directory:
                                     wait_for_native_encoder(captured_dimensions, storage, log)
-                                    if live_timing is None:
+                                    if direct_result:
+                                        destination = publish_direct_heic(frame, output, captured_dimensions,
+                                                                          direct_result[1], live_timing,
+                                                                          raw_result=raw_result)
+                                    elif live_timing is None:
                                         destination = encode_native_still(frame, shots[0], captured_dimensions)
                                     else:
-                                        destination = encode_live_heic(frame, shots[0], captured_dimensions, live_timing)
+                                        destination = publish_live_heic(frame, shots[0].with_suffix(".HEIC"),
+                                                                        captured_dimensions, shots[0], live_timing,
+                                                                        source_jpeg=True)
                                 label = "HEIC Live Photo" if live_timing else "HEIC native"
                                 log(f"{label} {destination.name} (暂存={packed})")
                             finally:
                                 finish_native_heif_shot(mode, captured_dimensions, log)
                             recent.clear()
-                    elif (REJECT.exists() and complete) or len(shots) > 1 or now - started > 20_000_000_000:
+                    elif (REJECT.exists() and (direct or complete)) or len(shots) > 1 or now - started > 20_000_000_000:
                         captured, requested = READY.exists(), REQUEST.exists()
                         reason = REJECT.read_text().strip() if REJECT.exists() else ""
-                        if complete:
+                        if complete and not direct:
                             released = finish_native_heif_shot(mode, dimensions, log, pause_live=live_wall is not None)
                         else:
                             released = clear_native_heif_shot()
                         if released:
                             recent.clear()
-                            log(f"HEIC native: 保留原厂照片 (提交={int(requested)}, 未压缩帧={int(captured)}, JPEG={len(shots)}, 原因={reason or '收尾超时'})")
+                            if direct:
+                                log(f"HEIC 直出: 保存失败 (提交={int(requested)}, 未压缩帧={int(captured)}, 原因={reason or '收尾超时'})")
+                            else:
+                                log(f"HEIC native: 保留原厂照片 (提交={int(requested)}, 未压缩帧={int(captured)}, JPEG={len(shots)}, 原因={reason or '收尾超时'})")
                 elif ENABLED.exists():
                     if not STAMP.exists():
                         HEIC_READY.unlink(missing_ok=True)
+                    graph = direct_app_geometry() if mode[3] == 2 and packed == 2 else None
+                    if graph and graph[0] > 4000 and memory_available() < LARGE_DIRECT_RAW_MEMORY:
+                        # The app returns to idle when the old shutter receipt
+                        # is released. Reclaim before issuing the next slot.
+                        try:
+                            release_native_photo_memory(graph, storage, LARGE_DIRECT_RAW_MEMORY)
+                        except (OSError, RuntimeError, ValueError) as exc:
+                            error = str(exc)
+                            if error != last_error:
+                                log(f"HEIC RAW 缓冲恢复: {error}")
+                                last_error = error
+                            time.sleep(0.8)
+                            continue
                     reserve_native_frame(*mode[:3])
                 last_error = None
                 time.sleep(0.08)

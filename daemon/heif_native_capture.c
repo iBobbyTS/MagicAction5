@@ -1,5 +1,6 @@
-/* AC204: copy one owned NV12 frame after the stock JPEG input fence is ready. */
+/* AC204: spool the owned ISP still frame after its DMA fence is ready. */
 #define _GNU_SOURCE
+#include "heif_direct_layout.h"
 #include "heif_native_capture.h"
 #include "heif_disk_ticket.h"
 #include "heif_disk_spool.h"
@@ -189,6 +190,29 @@ static void copy_plane(unsigned char *output, const unsigned char *plane, size_t
     }
 }
 
+static int open_disk_frame(int reservation, size_t payload)
+{
+    struct ml_heif_disk_ticket ticket;
+    if (pread(reservation, &ticket, sizeof(ticket), 0) != sizeof(ticket) ||
+        memcmp(ticket.magic, ML_HEIF_DISK_MAGIC, sizeof(ticket.magic)) ||
+        ticket.capacity < payload || ticket.capacity > ML_HEIF_DISK_CAPACITY)
+        return -EINVAL;
+    int fd = open(ML_HEIF_NATIVE_DISK_FRAME, O_WRONLY | O_DIRECT | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return -errno;
+    if (!ml_heif_disk_reservation(fd, &ticket)) {
+        close(fd);
+        return -ESTALE;
+    }
+    return fd;
+}
+
+static int set_disk_payload(int reservation, uint64_t payload)
+{
+    return pwrite(reservation, &payload, sizeof(payload),
+                  offsetof(struct ml_heif_disk_ticket, capacity)) == sizeof(payload);
+}
+
 static const char *copy_image(int out, uintptr_t buffer, const uint32_t fields[10], size_t output_size)
 {
     size_t width = fields[0], height = fields[1], stride = fields[8], rows = fields[9];
@@ -230,18 +254,9 @@ static const char *copy_image(int out, uintptr_t buffer, const uint32_t fields[1
     unsigned char *output = MAP_FAILED;
     uint64_t payload = width * height * 3 / 2;
     if (disk) {
-        struct ml_heif_disk_ticket ticket;
-        if (pread(out, &ticket, sizeof(ticket), 0) != sizeof(ticket) ||
-            memcmp(ticket.magic, ML_HEIF_DISK_MAGIC, sizeof(ticket.magic)) ||
-            ticket.capacity < payload || ticket.capacity > ML_HEIF_DISK_CAPACITY)
-            return "disk ticket";
-        output_fd = open(ML_HEIF_NATIVE_DISK_FRAME, O_WRONLY | O_DIRECT | O_NOFOLLOW | O_CLOEXEC);
+        output_fd = open_disk_frame(out, payload);
         if (output_fd < 0)
-            return "disk open";
-        if (!ml_heif_disk_reservation(output_fd, &ticket)) {
-            close(output_fd);
             return "disk reservation";
-        }
     } else {
         output = mmap(NULL, output_size, PROT_READ | PROT_WRITE, MAP_SHARED, out, 0);
         if (output == MAP_FAILED)
@@ -286,8 +301,7 @@ static const char *copy_image(int out, uintptr_t buffer, const uint32_t fields[1
     if (disk) {
         close(output_fd);
         /* Publish the actual payload in the ticket before linking it to READY. */
-        if (!reason && pwrite(out, &payload, sizeof(payload), offsetof(struct ml_heif_disk_ticket, capacity)) !=
-                       (ssize_t)sizeof(payload))
+        if (!reason && !set_disk_payload(out, payload))
             reason = "disk receipt";
     } else
         munmap(output, output_size);
@@ -303,10 +317,110 @@ static void record_rejection(const char *reason)
     }
 }
 
+void ml_heif_reject_direct_frame(const char *reason)
+{
+    if (ml_heif_direct_shutter_active())
+        record_rejection(reason);
+}
+
+static int lock_frame_ticket(struct stat *info)
+{
+    int fd = open(ML_HEIF_NATIVE_REQUEST, O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0)
+        return -errno;
+    struct stat current;
+    struct statfs fs;
+    if (flock(fd, LOCK_EX | LOCK_NB) || fstat(fd, info) || !S_ISREG(info->st_mode) ||
+        info->st_uid != 0 || (info->st_mode & 0777) != 0600 || info->st_size <= 0 ||
+        (uint64_t)info->st_blocks * 512 < (uint64_t)info->st_size || fstatfs(fd, &fs) ||
+        (unsigned long)fs.f_type != 0x01021994UL || lstat(ML_HEIF_NATIVE_REQUEST, &current) ||
+        info->st_dev != current.st_dev || info->st_ino != current.st_ino ||
+        !access(ML_HEIF_NATIVE_READY, F_OK)) {
+        close(fd);
+        return -EAGAIN;
+    }
+    return fd;
+}
+
+__attribute__((visibility("default")))
+int ml_heif_stage_direct_frame(int source, const struct ml_heif_direct_frame *frame,
+                              uint32_t stride, uint32_t chroma_offset)
+{
+    if (!frame || !frame->timestamp_ns || !ml_heif_direct_shutter_active())
+        return -EINVAL;
+    size_t width = frame->width, height = frame->height;
+    const struct ml_heif_direct_layout *layout = ml_heif_direct_layout(width, height);
+    if (!layout || stride != layout->stride || chroma_offset != stride * layout->y_rows)
+        return -EINVAL;
+    size_t backing = chroma_offset + stride * layout->uv_rows;
+    size_t payload = width * height * 3 / 2;
+    size_t length = chroma_offset + stride * (height / 2 - 1) + width;
+    struct stat source_info, info;
+    struct pollfd fence = {.fd = source, .events = POLLIN};
+    if (source < 3 || fstat(source, &source_info) || source_info.st_size < (off_t)backing ||
+        source_info.st_size > 80U * 1024U * 1024U ||
+        poll(&fence, 1, 0) != 1 || !(fence.revents & POLLIN) || available_memory() < 650000)
+        return -EAGAIN;
+
+    int ticket = lock_frame_ticket(&info);
+    if (ticket < 0)
+        return ticket;
+    int out = info.st_size == sizeof(struct ml_heif_disk_ticket) ?
+              open_disk_frame(ticket, payload) : -EINVAL;
+    if (out < 0) {
+        close(ticket);
+        return out;
+    }
+    unsigned char *pixels = mmap(NULL, length, PROT_READ, MAP_SHARED, source, 0);
+    const char *failure = "mapping";
+    if (pixels != MAP_FAILED) {
+        struct dma_buf_sync sync = {.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
+        failure = "dma sync";
+        if (!ioctl(source, DMA_BUF_IOCTL_SYNC, &sync)) {
+            failure = ml_heif_disk_spool_write(out, pixels, width, height, stride, chroma_offset,
+                                               disk_memory_ready);
+            sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+            if (ioctl(source, DMA_BUF_IOCTL_SYNC, &sync))
+                failure = "dma sync";
+        }
+        munmap(pixels, length);
+    }
+    close(out);
+    if (!failure && set_disk_payload(ticket, payload))
+        return ticket;
+    record_rejection(failure ? failure : "disk receipt");
+    close(ticket);
+    return -EIO;
+}
+
+__attribute__((visibility("default")))
+int ml_heif_publish_direct_frame(int ticket, const struct ml_heif_direct_frame *frame)
+{
+    int result = -EIO;
+    struct stat current, reserved;
+    if (!ml_heif_direct_shutter_active() || fstat(ticket, &reserved) ||
+        lstat(ML_HEIF_NATIVE_REQUEST, &current) || reserved.st_dev != current.st_dev ||
+        reserved.st_ino != current.st_ino) {
+        close(ticket);
+        return -EAGAIN;
+    }
+    int receipt = open(ML_HEIF_DIRECT_FRAME, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (receipt >= 0) {
+        ssize_t written = write(receipt, frame, sizeof(*frame));
+        close(receipt);
+        if (written == sizeof(*frame) && !link(ML_HEIF_NATIVE_REQUEST, ML_HEIF_NATIVE_READY))
+            result = 0;
+        else
+            unlink(ML_HEIF_DIRECT_FRAME);
+    }
+    close(ticket);
+    return result;
+}
+
 static void export_frame(const void *request)
 {
     if (access(ML_HEIF_NATIVE_REQUEST, F_OK) || !enabled_file(native_enable) ||
-        access(ML_HEIF_NATIVE_READY, F_OK) == 0)
+        access(ML_HEIF_NATIVE_READY, F_OK) == 0 || ml_heif_direct_shutter_active())
         return;
     uintptr_t context[2], input;
     uint32_t sequence, ports;
@@ -316,20 +430,10 @@ static void export_frame(const void *request)
         !read_self(&input, context[1] + 0x10, sizeof(input)) || !input)
         return;
 
-    int out = open(ML_HEIF_NATIVE_REQUEST, O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    struct stat st;
+    int out = lock_frame_ticket(&st);
     if (out < 0)
         return;
-    struct stat st, current;
-    struct statfs fs;
-    if (flock(out, LOCK_EX | LOCK_NB) ||
-        fstat(out, &st) || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
-        (st.st_mode & 0777) != 0600 || st.st_size <= 0 || (uint64_t)st.st_blocks * 512 < (uint64_t)st.st_size ||
-        fstatfs(out, &fs) || (unsigned long)fs.f_type != 0x01021994UL ||
-        lstat(ML_HEIF_NATIVE_REQUEST, &current) || st.st_dev != current.st_dev || st.st_ino != current.st_ino ||
-        access(ML_HEIF_NATIVE_READY, F_OK) == 0) {
-        close(out);
-        return;
-    }
     for (unsigned i = 0; i < ports; i++) {
         uintptr_t record = input + i * 0x48, buffer;
         uint32_t port, status, fields[10];
@@ -407,6 +511,33 @@ static int wait_for_native_enable(void)
     return enabled_file(native_enable);
 }
 
+static int install_jpeg_probe(void)
+{
+    uintptr_t base = 0;
+    dl_iterate_phdr(find_module, &base);
+    if (!base)
+        return 0;
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0 || (page_size & (page_size - 1)))
+        return 0;
+    _Atomic(job_fn) *a = (_Atomic(job_fn) *)(base + JPEG_SLOT);
+    _Atomic(job_fn) *b = (_Atomic(job_fn) *)(base + JPEG_THUNK_SLOT);
+    job_fn stock_primary = (job_fn)(base + JPEG_ENTRY);
+    job_fn stock_secondary = (job_fn)(base + JPEG_THUNK_ENTRY);
+    if (atomic_load(a) != stock_primary || atomic_load(b) != stock_secondary)
+        return 0;
+    void *first_page = (void *)((uintptr_t)a & ~((uintptr_t)page_size - 1));
+    void *last_page = (void *)((uintptr_t)b & ~((uintptr_t)page_size - 1));
+    size_t span = (uintptr_t)last_page - (uintptr_t)first_page + (size_t)page_size;
+    if (mprotect(first_page, span, PROT_READ | PROT_WRITE))
+        return 0;
+    primary = stock_primary;
+    secondary = stock_secondary;
+    atomic_store(a, run_primary);
+    atomic_store(b, run_secondary);
+    return !mprotect(first_page, span, PROT_READ);
+}
+
 static void *install(void *unused)
 {
     (void)unused;
@@ -420,33 +551,20 @@ static void *install(void *unused)
             return NULL;
     }
     const struct timespec pause = {.tv_nsec = 100000000};
-    uintptr_t base = 0;
-    for (unsigned i = 0; i < 90 && !base; i++) {
-        dl_iterate_phdr(find_module, &base);
-        if (!base)
+    void *loaded = NULL;
+    for (unsigned i = 0; i < 90 && !loaded; i++) {
+        /* Seeing a program header does not establish that the loader has
+         * finished relocating its RELRO pages. Wait for a loaded, resolved
+         * handle before restoring those pages to read-only. */
+        loaded = dlopen(camx, RTLD_NOLOAD | RTLD_NOW);
+        if (!loaded)
             nanosleep(&pause, NULL);
     }
-    if (!base)
+    if (!loaded)
         return NULL;
-    long page_size = sysconf(_SC_PAGESIZE);
-    if (page_size <= 0 || (page_size & (page_size - 1)))
-        return NULL;
-    _Atomic(job_fn) *a = (_Atomic(job_fn) *)(base + JPEG_SLOT);
-    _Atomic(job_fn) *b = (_Atomic(job_fn) *)(base + JPEG_THUNK_SLOT);
-    job_fn stock_primary = (job_fn)(base + JPEG_ENTRY);
-    job_fn stock_secondary = (job_fn)(base + JPEG_THUNK_ENTRY);
-    if (atomic_load(a) != stock_primary || atomic_load(b) != stock_secondary)
-        return NULL;
-    void *first_page = (void *)((uintptr_t)a & ~((uintptr_t)page_size - 1));
-    void *last_page = (void *)((uintptr_t)b & ~((uintptr_t)page_size - 1));
-    size_t span = (uintptr_t)last_page - (uintptr_t)first_page + (size_t)page_size;
-    if (mprotect(first_page, span, PROT_READ | PROT_WRITE))
-        return NULL;
-    primary = stock_primary;
-    secondary = stock_secondary;
-    atomic_store(a, run_primary);
-    atomic_store(b, run_secondary);
-    if (mprotect(first_page, span, PROT_READ))
+    int installed = install_jpeg_probe();
+    dlclose(loaded);
+    if (!installed)
         return NULL;
     for (unsigned attempt = 0; available_memory() < 906000 && attempt < 60; ++attempt)
         nanosleep(&pause, NULL);
