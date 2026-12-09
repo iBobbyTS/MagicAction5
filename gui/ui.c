@@ -200,7 +200,8 @@ int ml_ui_prepare(int front_only) {
     RESOLVE(adv_text_class,"__vmt_MenuAdvancedText");
     RESOLVE(group_visible,"CoreGroup__OnSetVisible");
     RESOLVE(pannel_show,"ImageSettingImageSettingPannel_ShowThisPage");
-    RESOLVE(pannel_hide,"ImageSettingImageSettingPannel_HideThisPage");
+    RESOLVE(image_setting_page_class,"__vmt_ImageSettingImageSettingPage");
+    RESOLVE(image_setting_back,"ImageSettingImageSettingPage_onPressBack");
     RESOLVE(touch_hit,"CoreRoot__DriveMultiTouchHitting");
     RESOLVE(touch_move,"CoreRoot__DriveMultiTouchMovement");
     RESOLVE(touch_retarget,"CoreSimpleTouchHandler_OnSetRetargetOffset");
@@ -378,8 +379,14 @@ void ml_ui_tick(void *context,int32_t *changed) {
             else atomic_store(&ml_status.command_result,-7);
         } else if(command==9) {
             void *pannel=find(ew.pannel_class);
-            if(pannel){ew.pannel_hide(pannel);atomic_store(&ml_status.command_result,1);}
-            else atomic_store(&ml_status.command_result,-7);
+            void *page=pannel?pointer_at(pannel,VIEW_PARENT):NULL;
+            if(page && (int_at(pannel,VIEW_FLAGS)&FLAG_VISIBLE)
+               && ew.cast(page,ew.image_setting_page_class)) {
+                /* Close the native page so it returns to liveview. Hiding
+                 * only its child panel leaves the page covering liveview. */
+                ew.image_setting_back(page,pannel);
+                atomic_store(&ml_status.command_result,1);
+            } else atomic_store(&ml_status.command_result,-7);
         } else if(command==11 || command==12) {
             void *aod=find(ew.aod_class);
             if(aod){ew.group_visible(aod,command==11?0:1);

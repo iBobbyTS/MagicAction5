@@ -147,6 +147,11 @@ void ml_request_fps_mode(int integer) {
     ml_wake_command_worker();
 }
 
+void ml_request_photo_hdr(int enabled) {
+    atomic_store(&ml_status.photo_hdr_request,enabled);
+    ml_wake_command_worker();
+}
+
 void ml_request_video_color(int selection) {
     atomic_store(&ml_status.dlog_request,selection);
     ml_wake_command_worker();
@@ -213,7 +218,7 @@ static void *report_worker(void *unused) {
             "\"param\":%d,\"pclicks\":%d,\"shutter\":%d,\"enabled\":%d,\"nextus\":%ld,\"photo\":%d,"
             "\"dlog_ready\":%d,\"dlog_active\":%d,\"dlog_menu\":%d,\"clog2_ready\":%d,\"log_preview\":%d,"
             "\"bracket_hook\":%d,\"bracket\":%d,\"bracket_running\":%d,\"bracket_frames\":%d,\"bracket_result\":%d,\"burst_blocked\":%d,"
-            "\"live_ready\":%d,\"live_photo\":%d,\"live_blocked\":%d,\"native_heif_ready\":%d,\"native_heif\":%d}\n",
+            "\"live_ready\":%d,\"live_photo\":%d,\"live_blocked\":%d,\"native_heif_ready\":%d,\"native_heif\":%d,\"photo_hdr\":%d}\n",
             (long)getpid(),atomic_load(&attached),atomic_load(&ml_status.callback_ticks),
             atomic_load(&ml_status.ew_update_cycle),atomic_load(&ml_status.callback_tid),
             atomic_load(&ml_status.root_ready),atomic_load(&ml_status.panel_visible),
@@ -236,7 +241,8 @@ static void *report_worker(void *unused) {
             atomic_load(&ml_status.live_ready),atomic_load(&ml_status.live_enabled),
             atomic_load(&ml_status.burst_blocked),
             atomic_load(&ml_status.native_heif_ready),
-            atomic_load(&ml_status.native_heif));
+            atomic_load(&ml_status.native_heif),
+            atomic_load(&ml_status.photo_hdr));
         if(n>0 && (size_t)n<sizeof(buffer) && (n!=last_len || memcmp(buffer,last_status,(size_t)n))) {
             if(write_file_atomic(target,buffer,n)==0){memcpy(last_status,buffer,(size_t)n);last_len=n;}
         }
@@ -332,6 +338,11 @@ static void *report_worker(void *unused) {
             snprintf(command,sizeof(command),"photo-format %d",photo_format);
             photo_format_sent=send_daemon(command,1);
         }
+        int hdr=atomic_load(&ml_status.photo_hdr_request);
+        if(hdr>=0 && atomic_load(&ml_status.param_config_ready)) {
+            if(send_daemon(hdr?"photo-hdr 1":"photo-hdr 0",1))
+                atomic_compare_exchange_strong(&ml_status.photo_hdr_request,&hdr,-1);
+        }
         int fps=atomic_load(&ml_status.fps_mode_request);
         if(fps>=0 && atomic_load(&ml_status.param_config_ready)) {
             if(send_daemon(fps?"fps-mode 1":"fps-mode 0",1))
@@ -401,14 +412,16 @@ static void *report_worker(void *unused) {
                 atomic_store(&ml_status.live_warm,live_warm);
                 atomic_store(&ml_status.live_failed,live_failed);
                 atomic_store(&ml_status.burst_blocked,burst_blocked);
-                int native_heif_ready=0,native_heif=0,native_heif_busy=0,photo_format_target=-1;
+                int native_heif_ready=0,native_heif=0,native_heif_busy=0,photo_format_target=-1,photo_hdr=0;
                 parse_status(dbuf,"native_heif_ready",&native_heif_ready);
                 parse_status(dbuf,"native_heif",&native_heif);
                 parse_status(dbuf,"native_heif_busy",&native_heif_busy);
+                parse_status(dbuf,"photo_hdr",&photo_hdr);
                 parse_status(dbuf,"photo_format_target",&photo_format_target);
                 atomic_store(&ml_status.native_heif_ready,native_heif_ready);
                 atomic_store(&ml_status.native_heif,native_heif);
                 atomic_store(&ml_status.native_heif_busy,native_heif_busy);
+                atomic_store(&ml_status.photo_hdr,photo_hdr);
                 atomic_store(&ml_status.photo_format_target,photo_format_target);
                 int fps_ready=0,integer_fps=0;
                 parse_status(dbuf,"fps_ready",&fps_ready);
@@ -438,6 +451,7 @@ static void *report_worker(void *unused) {
                 atomic_store(&ml_status.native_heif_ready,0);
                 atomic_store(&ml_status.native_heif,0);
                 atomic_store(&ml_status.native_heif_busy,0);
+                atomic_store(&ml_status.photo_hdr,0);
                 atomic_store(&ml_status.photo_format_target,-1);
                 atomic_store(&ml_status.fps_ready,0);
                 if(front_display)atomic_store(&ml_status.param_config_ready,0);
@@ -508,6 +522,7 @@ static void attach_extension(void) {
     atomic_store(&ml_status.photo_format_request,-1);
     atomic_store(&ml_status.photo_format_target,-1);
     atomic_store(&ml_status.fps_mode_request,-1);
+    atomic_store(&ml_status.photo_hdr_request,-1);
     if(ml_ui_prepare(front_display)) {atomic_store(&ml_status.error,2);menu_mode=0;return;}
     if(!ml_prepare_fps_labels(front_display))
         fprintf(stderr,"magiclapse-gui: video rate label map unavailable\n");

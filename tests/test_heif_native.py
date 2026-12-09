@@ -8,8 +8,27 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from daemon import heif_service as heif, live_photo_service as live
+from daemon import heif_dng as dng, heif_service as heif, live_photo_service as live
 from daemon import live_photo_pair as pair
+
+
+class LensGainTest(unittest.TestCase):
+    def test_dng_and_hdr_use_the_same_rgb_samples_at_each_grid_point(self):
+        rows, columns, channels = dng.GAIN_POINTS
+        points = rows * columns
+        planes = [tuple(base + point / 256 for point in range(points)) for base in (1, 2, 3)]
+        isp_gain = sum(planes, ())
+        expected = tuple(gain for point in zip(*planes) for gain in point)
+        samples = struct.Struct(f">{points * channels}f")
+        opcode = dng.lens_opcodes((4000, 2256), isp_gain)
+        offset = struct.calcsize(">I4I10I4dI")
+        self.assertEqual(samples.unpack_from(opcode, offset), expected)
+
+        matrix = dng.fractions(10, 1, 0, 0, 0, 1, 0, 0, 0, 1)
+        calibration = {50721: matrix, 50722: matrix, 50714: dng.integers(3, 0, 0, 0, 0)}
+        record = {"awb": (1, 1, 1), "predictive": 1, "adrc": 1}
+        config = dng.hdr_render_settings(calibration, record, isp_gain)
+        self.assertEqual(struct.unpack(f"<{points * channels}f", config[13 * 4:]), expected)
 
 
 class HeifBurstTest(unittest.TestCase):

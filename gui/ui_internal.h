@@ -58,7 +58,8 @@ typedef struct {
     void (*param_native_outline_changed)(void *,void *);
     void (*group_visible)(void *,int32_t);
     void (*pannel_show)(void *);
-    void (*pannel_hide)(void *);
+    void *image_setting_page_class;
+    void (*image_setting_back)(void *,void *);
     int32_t (*touch_hit)(void *,int32_t,int32_t,AcPoint);
     int32_t (*touch_move)(void *,int32_t,AcPoint);
     void (*touch_point[4])(void *,AcPoint);

@@ -25,7 +25,7 @@ if __package__:
     from .control_socket import open_command_socket, receive_command, send_command
     from .heif_service import (DISK_CAPTURE_MEMORY, arm_native_heif, direct_app_geometry, disable_native_heif,
                                exit_direct_heif_preview, memory_available, native_capture_mode,
-                               native_heif_busy, native_heif_ready,
+                               hdr_output_mode, native_heif_busy, native_heif_ready, set_hdr_output_mode,
                                refresh_native_heif_preview, watch_native_heif, write_native_capture_mode)
     from .integer_fps_profiles import RUNTIME as FPS_RUNTIME, integer_mode_selected, select_video_rate_mode
     from .live_photo_service import (ENABLE as LIVE_ENABLE, FAILED as LIVE_FAILED, HEIC_ENCODING,
@@ -41,7 +41,7 @@ else:
     from control_socket import open_command_socket, receive_command, send_command
     from heif_service import (DISK_CAPTURE_MEMORY, arm_native_heif, direct_app_geometry, disable_native_heif,
                               exit_direct_heif_preview, memory_available, native_capture_mode,
-                              native_heif_busy, native_heif_ready,
+                              hdr_output_mode, native_heif_busy, native_heif_ready, set_hdr_output_mode,
                               refresh_native_heif_preview, watch_native_heif, write_native_capture_mode)
     from integer_fps_profiles import RUNTIME as FPS_RUNTIME, integer_mode_selected, select_video_rate_mode
     from live_photo_service import (ENABLE as LIVE_ENABLE, FAILED as LIVE_FAILED, HEIC_ENCODING,
@@ -183,11 +183,16 @@ def run(control_sock):
     live_worker = None
     burst_selection_probed = False
     native_heif = 0
+    hdr_selected = False
+    hdr_retry_at = 0
     native_worker = None
     photo_format_target = -1
     if not (enabled or bracket["bracket_enabled"] or RAW_PREFERENCE.exists()):
         try:
             _, _, _, native_heif = native_capture_mode()
+            if hdr_output_mode() and native_heif == 2:
+                native_heif = hdr_output_mode()
+                hdr_selected = True
         except FileNotFoundError:
             pass
         except (OSError, ValueError) as exc:
@@ -227,6 +232,7 @@ def run(control_sock):
             "live_failed": int(effective_live and LIVE_FAILED.is_file()),
             "native_heif_ready": int(native_heif_ready()), "native_heif": native_heif,
             "native_heif_busy": int(native_heif_busy()),
+            "photo_hdr": int(bool(hdr_output_mode())),
             "photo_format_target": photo_format_target,
             "fps_ready": int((FPS_RUNTIME / "current-usf-candidate.json").is_file()),
             "integer_fps": int(integer_mode_selected()),
@@ -264,6 +270,37 @@ def run(control_sock):
         if native_heif and native_worker is None:
             native_worker = threading.Thread(target=watch_native_heif, args=(log,), daemon=True)
             native_worker.start()
+
+    def select_hdr_capture(target):
+        if not native_heif or native_heif_busy() or not cam.connect() or not cam.photo_idle():
+            raise RuntimeError("HDR 需要空闲的 HEIC 照片模式")
+        old_mode = native_capture_mode()
+        old_hdr = hdr_output_mode()
+        old_storage = cam.picture_storage_format()
+        burst = cam.burst_parameters()
+        if target and burst != (0, 1):
+            raise RuntimeError("连拍时 HDR 不可用")
+        if old_storage not in (1, 2) or old_mode[2] != 2:
+            raise RuntimeError("HDR 需要同帧 RAW 磁盘暂存")
+        storage = 2 if target else native_heif
+        enable_live_photo(False)
+        wait_live_photo_drained()
+        try:
+            prepare_photo_preview(log, DISK_CAPTURE_MEMORY, "HDR HEIC", heic=True)
+            arm_native_heif(cam.picture_format(), storage, live=live_photo)
+            settle(cam, cam.picture_storage_format, cam.set_picture_storage_format, storage)
+            settle(cam, cam.burst_parameters, cam.set_burst_parameters, burst)
+            refresh_native_heif_preview(cam)
+            if target and direct_app_geometry() is None:
+                raise RuntimeError("HDR 未接入照片 RAW 管线")
+            set_hdr_output_mode(native_heif if target else 0)
+        except (OSError, RuntimeError, ValueError):
+            write_native_capture_mode(*old_mode)
+            set_hdr_output_mode(old_hdr)
+            settle(cam, cam.picture_storage_format, cam.set_picture_storage_format, old_storage)
+            settle(cam, cam.burst_parameters, cam.set_burst_parameters, burst)
+            refresh_native_heif_preview(cam)
+            raise
 
     def bracket_progress(shot, paths):
         bracket["bracket_frames"] = shot
@@ -370,6 +407,20 @@ def run(control_sock):
                 sync_live()
                 save_cfg()
             publish(running, frames, interval, "就绪", enabled, profile=profile, profile_at=profile_at)
+        elif cmd in ("photo-hdr 0", "photo-hdr 1"):
+            try:
+                requested = cmd.endswith("1")
+                if running or bracket["bracket_running"] or enabled:
+                    raise RuntimeError("相机拍摄中")
+                if requested != bool(hdr_output_mode()):
+                    select_hdr_capture(requested)
+                hdr_selected = requested
+            except (OSError, RuntimeError, ValueError) as exc:
+                log(f"HDR HEIC: {exc}")
+            finally:
+                cam.close()
+            sync_live()
+            publish(running, frames, interval, "就绪", enabled, profile=profile, profile_at=profile_at)
         elif (cmd in ("photo-heif 0", "photo-heif 1", "photo-heif 2",
                       "photo-format 0", "photo-format 1", "photo-format 2", "photo-format 3", "photo-format 4")
               and not running and not bracket["bracket_enabled"]):
@@ -383,6 +434,7 @@ def run(control_sock):
             else:
                 original_storage = None
                 original_mode = None
+                original_hdr = hdr_output_mode()
                 selection_changed = False
                 if selected is not None:
                     photo_format_target = selected
@@ -402,6 +454,9 @@ def run(control_sock):
                         storage = original_storage
                     if requested:
                         storage = requested
+                    selected_hdr = requested and hdr_selected and live_photo_burst_selection() is False
+                    if selected_hdr:
+                        storage = 2
                     # A change between JPEG and JPEG+RAW rebuilds liveview.
                     # Return preview samples before the stock graph stops.
                     if requested or storage != original_storage or direct_app_geometry() is not None:
@@ -428,6 +483,9 @@ def run(control_sock):
                     if selected is not None and selected != 2:
                         RAW_PREFERENCE.unlink(missing_ok=True)
                     native_heif = requested
+                    set_hdr_output_mode(requested if selected_hdr else 0)
+                    if not requested:
+                        hdr_selected = False
                     sync_heif()
                     save_cfg()
                 except (OSError, RuntimeError, ValueError) as exc:
@@ -439,6 +497,7 @@ def run(control_sock):
                                     disable_native_heif()
                                 else:
                                     write_native_capture_mode(*original_mode)
+                                    set_hdr_output_mode(original_hdr)
                             settle(cam, cam.picture_storage_format, cam.set_picture_storage_format, original_storage)
                             if selection_changed:
                                 refresh_native_heif_preview(cam)
@@ -596,6 +655,18 @@ def run(control_sock):
                         log("shoot fail rc=%s state=%s" % (rc, cam.capture_state()))
                         next_deadline = time.monotonic() + 2.0
         if time.monotonic() - last_status >= (0.25 if running else 0.5):
+            if native_heif and hdr_selected and not running and now >= hdr_retry_at:
+                selection = live_photo_burst_selection()
+                if selection is not None and bool(hdr_output_mode()) != (not selection):
+                    hdr_retry_at = now + 2
+                    if not native_heif_busy():
+                        try:
+                            if cam.connect() and cam.photo_idle():
+                                select_hdr_capture(not selection)
+                        except (OSError, RuntimeError, ValueError) as exc:
+                            log(f"HDR HEIC 切换单拍/连拍: {exc}")
+                        finally:
+                            cam.close()
             sync_live()
             publish(running, frames, interval,
                          "拍摄中" if running else ("已停止" if frames else "就绪"),

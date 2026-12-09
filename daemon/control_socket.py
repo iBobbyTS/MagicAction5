@@ -43,7 +43,7 @@ def receive_command(control_sock, run_dir):
         return "", None
     command = payload.decode("ascii").strip()
     wants_reply = command.startswith(("enable ", "dlog ", "bracket-enable ", "live-enable ",
-                                      "fps-mode ", "photo-heif ", "photo-format ")) or command == "dlog"
+                                      "fps-mode ", "photo-heif ", "photo-format ", "photo-hdr ")) or command == "dlog"
     return command, peer if wants_reply else None
 
 

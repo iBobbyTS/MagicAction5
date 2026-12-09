@@ -174,19 +174,19 @@ static struct {
 } param_ew;
 static ParamStyle param_style;
 static void *param_pannel;
-static ParamCard param_toggle_card,param_interval_card,param_bracket_card,param_live_card,param_fps_card;
+static ParamCard param_toggle_card,param_interval_card,param_bracket_card,param_live_card,param_fps_card,param_hdr_card;
 static const struct {ParamCard *card;const char *title;} param_options[]={
     {&param_toggle_card,"间隔拍摄"},{&param_interval_card,"间隔时间"},
     {&param_bracket_card,"计算摄影"},{&param_live_card,"Live Photo"},
-    {&param_fps_card,"帧率模式"},
+    {&param_fps_card,"帧率模式"},{&param_hdr_card,"HDR"},
 };
-enum {PARAM_FPS_OPTION=1U<<4};
+enum {PARAM_FPS_OPTION=1U<<4,PARAM_HDR_OPTION=1U<<5};
 static ParamCard *param_cards[sizeof(param_options)/sizeof(*param_options)];
 static size_t param_mounted_count;
 static unsigned param_mounted_options;
 static int param_shown=-1, param_iv_shown=-1;
 static int param_bracket_shown=-1, param_live_shown=-1;
-static int param_fps_shown=-1;
+static int param_fps_shown=-1, param_hdr_shown=-1;
 static int param_iv_acked=1;       /* daemon 未确认本地调档时避免显示回跳 */
 static void cycle_interval(void);
 static void refresh_interval_text(void);
@@ -244,7 +244,11 @@ static unsigned desired_options(int photo,int video) {
         return video && atomic_load(&ml_status.fps_ready)?PARAM_FPS_OPTION:0;
     return 3U
         | (atomic_load(&ml_status.bracket_hooked)?4U:0U)
-        | (atomic_load(&ml_status.live_ready)?8U:0U);
+        | (atomic_load(&ml_status.live_ready)?8U:0U)
+        | (atomic_load(&ml_status.native_heif_ready)?PARAM_HDR_OPTION:0U);
+}
+static int hdr_available(void) {
+    return atomic_load(&ml_status.native_heif)>0 && !atomic_load(&ml_status.burst_blocked);
 }
 static ParamCard *param_touch_card(void *self,void *sender) {
     if(!self || !sender)return NULL;
@@ -260,6 +264,7 @@ static void param_enter(void *self,void *sender) {
     ParamCard *card=param_touch_card(self,sender);
     if((card==&param_live_card || card==&param_bracket_card)
        && atomic_load(&ml_status.burst_blocked))return;
+    if(card==&param_hdr_card && (!hdr_available() || atomic_load(&ml_status.native_heif_busy)))return;
     if(card && param_pannel && pointer_at(self,VIEW_PARENT)==param_pannel && touch_tap(sender))
         param_ew.round_color(card->background,*param_ew.pressed);
 }
@@ -292,6 +297,11 @@ static void param_release(void *self,void *sender) {
            || atomic_load(&ml_status.bracket_running))return;
         atomic_fetch_add(&ml_status.param_clicks,1);
         ml_request_live_enable(!atomic_load(&ml_status.live_enabled));
+    } else if(card==&param_hdr_card) {
+        if(!hdr_available() || atomic_load(&ml_status.native_heif_busy)
+           || atomic_load(&ml_status.photo_format_target)>=0)return;
+        atomic_fetch_add(&ml_status.param_clicks,1);
+        ml_request_photo_hdr(!atomic_load(&ml_status.photo_hdr));
     } else if(front_display) {
         /* 前后屏共同读 daemon；不把尚未送达的值当成已生效。 */
         if(atomic_load(&ml_status.shoot_running) || atomic_load(&ml_status.shoot_busy))return;
@@ -403,7 +413,7 @@ static ParamGrid read_param_grid(void *pannel) {
     int i=0;
     for(int budget=32;c && c!=tail && budget;--budget,c=pointer_at(c,VIEW_FRONT)) {
         if(c==param_toggle_card.view || c==param_interval_card.view || c==param_bracket_card.view
-           || c==param_live_card.view || c==param_fps_card.view)continue;
+           || c==param_live_card.view || c==param_fps_card.view || c==param_hdr_card.view)continue;
         int f=int_at(c,VIEW_FLAGS);
         if(f&FLAG_OUTLINE)return (ParamGrid){0};
         if(!(f&FLAG_EMBEDDED))continue;
@@ -455,7 +465,7 @@ void drop_param_cards(int restore_position) {
     param_mounted_count=0;
     param_mounted_options=0;
     param_shown=param_iv_shown=param_bracket_shown=param_live_shown=-1;
-    param_fps_shown=-1;
+    param_fps_shown=param_hdr_shown=-1;
     ew.unlock(p);
 }
 static void sync_param_interval(void) {
@@ -524,6 +534,7 @@ void inspect_interval_cards(void *p,int photo,int video,int32_t *changed) {
                         size_param_card(card,grid,&style);
                         if(card==&param_live_card)param_live_shown=-1;
                         if(card==&param_bracket_card)param_bracket_shown=-1;
+                        if(card==&param_hdr_card)param_hdr_shown=-1;
                     }
                     relayout|=resize;
                 }
@@ -590,6 +601,16 @@ void refresh_param_toggle(int32_t *changed) {
             param_ew.text_string(param_live_card.value,string(labels[value]));
             show_param_availability(&param_live_card,value==4);
             param_live_shown=value;
+            if(changed)*changed=1;
+        }
+    }
+    if(param_hdr_card.value) {
+        int value=hdr_available()?!!atomic_load(&ml_status.photo_hdr):2;
+        if(value!=param_hdr_shown) {
+            static const char *labels[]={"关","开","不可用"};
+            param_ew.text_string(param_hdr_card.value,string(labels[value]));
+            show_param_availability(&param_hdr_card,value==2);
+            param_hdr_shown=value;
             if(changed)*changed=1;
         }
     }

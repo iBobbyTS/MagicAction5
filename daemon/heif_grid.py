@@ -56,19 +56,23 @@ def memory():
         return int(next(row.split()[1] for row in stream if row.startswith("MemAvailable:")))
 
 @contextmanager
-def grid_encoder(width, height, packer, *, chroma_order=None, layout=None):
+def grid_encoder(width, height, packer, *, chroma_order=None, layout=None, bit_depth=8):
     cols, rows = layout or GRID_LAYOUT[width, height]
     w,h=width//cols,height//rows
+    if bit_depth not in (8, 10) or (bit_depth == 10 and chroma_order != "NV12"):
+        raise ValueError("unsupported HEIC encoder input")
+    bytes_per_sample = 2 if bit_depth == 10 else 1
+    pixel_format, profile = ("P010_10LE", "main-10") if bit_depth == 10 else ("NV12", "main")
     fn("gst_init",[P,P],None)(None,None)
     for name in ("libgstcoreelements.so","libgstapp.so","libgstdjicamc2venc.so","libgstvideoparsersbad.so"):
         error=P()
         plugin=fn("gst_plugin_load_file",[B,C.POINTER(P)],P)((ROOT+"gstreamer-1.0/"+name).encode(),C.byref(error))
         assert plugin and not error.value, name
         fn("gst_object_unref",[P],None)(plugin)
-    capstr=f"video/x-raw(memory:GBM),format=NV12,width={w},height={h},framerate=30/1,compression=none"
+    capstr=f"video/x-raw(memory:GBM),format={pixel_format},width={w},height={h},framerate=30/1,compression=none"
     launch=(f'appsrc name=in format=time is-live=true block=false caps="{capstr}" ! '
             'djicamc2venc b-frames=0 idr-interval=0 target-bitrate=24000000 ! '
-            'video/x-h265,profile=main,stream-format=byte-stream,alignment=au ! '
+            f'video/x-h265,profile={profile},stream-format=byte-stream,alignment=au ! '
             'h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au ! '
             'appsink name=out sync=false async=false enable-last-sample=false max-buffers=4')
     error=P()
@@ -80,7 +84,7 @@ def grid_encoder(width, height, packer, *, chroma_order=None, layout=None):
     pool=fn("gst_image_buffer_pool_new",[B],P,qti)(b"GstBufferPoolTypeGbmMemory")
     cfg=fn("gst_buffer_pool_get_config",[P],P)(pool)
     assert source_element and sink and caps and pool and cfg
-    fn("gst_buffer_pool_config_set_params",[P,P,U,U,U],None)(cfg,caps,w*h*3//2,0,3)
+    fn("gst_buffer_pool_config_set_params",[P,P,U,U,U],None)(cfg,caps,w*h*3//2*bytes_per_sample,0,3)
     fn("gst_buffer_pool_config_add_option",[P,B],None)(cfg,b"GstBufferPoolOptionVideoMeta")
     assert fn("gst_buffer_pool_set_config",[P,P])(pool,cfg)
     set_active=fn("gst_buffer_pool_set_active",[P,I])
@@ -123,6 +127,7 @@ def grid_encoder(width, height, packer, *, chroma_order=None, layout=None):
                 return True
             finally:
                 fn("gst_sample_unref",[P],None)(sample)
+        tile_row_bytes = w * bytes_per_sample
         for y in range(rows):
             start_line=y*h
             if next_stripe is not None:
@@ -139,17 +144,17 @@ def grid_encoder(width, height, packer, *, chroma_order=None, layout=None):
                     assert (layout.width,layout.height,layout.planes)==(w,h,2)
                     assert fn("gst_buffer_map",[P,C.POINTER(Map),I])(frame,C.byref(m),2)
                     for line in range(h):
-                        begin=(start_line+line)*width+x*w
+                        begin=((start_line+line)*width+x*w)*bytes_per_sample
                         at=layout.offsets[0]+line*layout.strides[0]
-                        assert at+w<=m.size
-                        C.memmove(m.data+at,planes[0]+begin,w)
+                        assert at+tile_row_bytes<=m.size
+                        C.memmove(m.data+at,planes[0]+begin,tile_row_bytes)
                     for line in range(h//2):
                         at=layout.offsets[1]+line*layout.strides[1]
-                        assert at+w<=m.size
+                        assert at+tile_row_bytes<=m.size
                         if chroma_order:
-                            begin=(start_line//2+line)*width+x*w
+                            begin=((start_line//2+line)*width+x*w)*bytes_per_sample
                             if swap is None:
-                                C.memmove(m.data+at,planes[1]+begin,w)
+                                C.memmove(m.data+at,planes[1]+begin,tile_row_bytes)
                             else:
                                 swap(planes[1]+begin,m.data+at,w)
                         else:
@@ -194,7 +199,7 @@ def grid_encoder(width, height, packer, *, chroma_order=None, layout=None):
         fn("gst_caps_unref",[P],None)(caps)
 
 
-def write_grid(encoded, width, height, output, packer, tiff, rotation, *, layout=None):
+def write_grid(encoded, width, height, output, packer, tiff, rotation, *, layout=None, gain=None):
     cols, rows = layout or GRID_LAYOUT[width, height]
     packer_api = C.CDLL(packer, use_errno=True)
     tile_array=(Tile*len(encoded))(*[Tile(C.addressof(x),len(x)) for x in encoded])
@@ -202,11 +207,81 @@ def write_grid(encoded, width, height, output, packer, tiff, rotation, *, layout
     assert handle
     try:
         table=C.create_string_buffer(tiff) if tiff else None
-        result=fn("ml_heif_write_grid_exif",[P,C.POINTER(Tile),U,U,U,U,U,P,P,Z],I,packer_api)(
-            handle,tile_array,cols,rows,width,height,rotation,None,table,len(tiff))
+        if gain is None:
+            result=fn("ml_heif_write_grid_exif",[P,C.POINTER(Tile),U,U,U,U,U,P,P,Z],I,packer_api)(
+                handle,tile_array,cols,rows,width,height,rotation,None,table,len(tiff))
+        else:
+            tile = Tile(C.addressof(gain),len(gain))
+            result=fn("ml_heif_write_hdr",[P,C.POINTER(Tile),U,U,U,U,U,P,Z,C.POINTER(Tile)],I,packer_api)(
+                handle,tile_array,cols,rows,width,height,rotation,table,len(tiff),C.byref(tile))
         if result:raise OSError(C.get_errno(),"tile HEIF")
     finally:
         assert fn("fclose",[P],I,libc)(handle)==0
+
+
+def encode_raw_hdr(raw, settings, width, height, output, packer, tiff, rotation):
+    _, rows = GRID_LAYOUT[width, height]
+    lines = height // rows
+    samples = width * lines
+    map_width, map_height = width//4, height//4
+    map_samples = map_width*map_height
+    expected = 8192 + width*height*2
+    info = os.fstat(raw)
+    if not stat.S_ISREG(info.st_mode) or info.st_size != expected:
+        raise ValueError("HDR RAW 的大小与照片尺寸不一致")
+    config_type = C.c_float * (13 + 13*17*3)
+    if len(settings) != C.sizeof(config_type):
+        raise ValueError("HDR RAW 校准无效")
+    # Keep the ctypes owner alive until the last stripe has been rendered.
+    params = config_type.from_buffer_copy(settings)
+    config = C.addressof(params)
+    stripe = (C.c_uint16 * (samples*3//2))()
+    gain_plane = (C.c_uint16 * (map_samples*3//2))()
+    stripe_at, gain_at = C.addressof(stripe), C.addressof(gain_plane)
+    api = C.CDLL(packer, use_errno=True)
+    render = fn("ml_heif_render_hdr_stripe",[P,U,U,U,U,P,P,P,C.c_float,P,P,P],I,api)
+    finish = fn("ml_heif_finish_hdr_map",[P,P,U],None,api)
+    start = 0
+    mapping = fn("mmap",[P,Z,I,I,I,C.c_long],P,libc)(None,expected,1,2,raw,0)
+    if mapping == P(-1).value:
+        raise OSError("HDR RAW 缓冲映射失败")
+    try:
+        address = mapping + 8192
+        white = params[12]
+        page_size = os.sysconf("SC_PAGESIZE")
+        discard = fn("madvise",[P,Z,I],I,libc)
+
+        def next_stripe():
+            nonlocal start
+            if memory() < MIN_ENCODING_KIB:
+                raise RuntimeError("HDR RAW 渲染内存不足")
+            if render(address,width,height,start,lines,config,config+13*4,config+9*4,white,
+                      stripe_at,stripe_at+samples*2,gain_at):
+                raise RuntimeError("HDR RAW 分条渲染失败")
+            start += lines
+            # The next stripe only needs the previous row for demosaic.
+            consumed = (8192 + (start-1)*width*2) // page_size * page_size
+            discard(mapping,consumed,4)  # MADV_DONTNEED
+
+        with grid_encoder(width,height,packer,chroma_order="NV12",bit_depth=10) as tiles:
+            base = tiles((stripe_at,stripe_at+samples*2),next_stripe,final=True)
+    finally:
+        fn("munmap",[P,Z],I,libc)(mapping,expected)
+    delta = gain_at+map_samples*2
+    finish(gain_at,delta,map_samples)
+    with grid_encoder(map_width,map_height,packer,chroma_order="NV12",
+                      layout=(1,1),bit_depth=10) as tiles:
+        gain, = tiles((gain_at,delta),final=True)
+    write_grid(base,width,height,output,packer,tiff,rotation,gain=gain)
+    # For HDR, the Exif item precedes the encoded gain map and tmap payload.
+    # Verify its bounded metadata prefix instead of looking at the end of mdat.
+    with open(output,"rb") as encoded:
+        if encoded.read(12)[4:12] != b"ftypheix":
+            raise ValueError("HDR 编码器没有生成 10-bit 主图")
+        encoded.seek(-min(os.fstat(encoded.fileno()).st_size, 4*1024*1024+len(tiff)+66), os.SEEK_END)
+        if bytes(4)+tiff not in encoded.read():
+            raise ValueError("HDR HEIC EXIF 写入校验失败")
+    print("exif-verified", flush=True)
 
 
 def encode(planes,width,height,output,packer,tiff,rotation,next_stripe=None,*,chroma_order=None):
@@ -647,6 +722,18 @@ if __name__=="__main__":
     os.environ["GST_PLUGIN_SYSTEM_PATH_1_0"]=""
     os.environ["GST_PLUGIN_PATH_1_0"]=""
     os.environ["GST_REGISTRY_UPDATE"]="no"
+    if len(sys.argv) in (9, 10) and sys.argv[1] == "--raw-hdr":
+        _, _, raw, config, metadata, out, packer, width, height, *pairing = sys.argv
+        signal.alarm(35)
+        with os.fdopen(os.dup(int(config)), "rb") as settings, os.fdopen(os.dup(int(metadata)), "rb") as exif:
+            tiff, rotation = normalize_exif_tiff(exif.read(65528))
+            if pairing:
+                sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+                from live_photo_pair import live_photo_tiff
+                tiff = live_photo_tiff(str(UUID(pairing[0])).upper(), tiff)
+            encode_raw_hdr(int(raw), settings.read(4096), int(width), int(height), out, packer, tiff, rotation)
+        signal.alarm(0)
+        sys.exit(0)
     source,out,packer,*dimensions=sys.argv[1:]
     semiplanar = source.startswith(("nv12-fd:", "nv21-fd:"))
     if source.startswith("jpeg-fd:") or semiplanar:

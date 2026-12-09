@@ -111,12 +111,20 @@ def encode_tiff(root, exif):
     return b"II*\0" + struct.pack("<I", 8) + encode_ifd(root) + encode_ifd(exif) + values
 
 
+def lens_gain_samples(gain):
+    """Convert the ISP's separate R, G and B planes to RGB at each grid point."""
+    rows, columns, channels = GAIN_POINTS
+    points = rows * columns
+    if len(gain) != points * channels or not all(.1 <= value <= 16 for value in gain):
+        raise ValueError("RAW 缺少同帧镜头增益")
+    return tuple(gain[channel * points + point]
+                 for point in range(points) for channel in range(channels))
+
+
 def lens_opcodes(dimensions, gain):
     width, height = dimensions
     rows, columns, channels = GAIN_POINTS
-    if len(gain) != rows * columns * channels or not all(0.1 <= g <= 16 for g in gain):
-        raise ValueError("DNG 缺少本帧镜头增益")
-    samples = struct.pack(f">{len(gain)}f", *gain)
+    samples = struct.pack(f">{rows*columns*channels}f", *lens_gain_samples(gain))
     geometry = struct.pack(">10I4dI", 0, 0, height, width, 0, channels, 1, 1, rows, columns,
                            1/(rows-1), 1/(columns-1), 0, 0, channels)
     # The original files declare identity rectilinear warp for all three
@@ -151,3 +159,70 @@ def write_header(fd, dimensions, record, exif, calibration, gain):
         raise OSError("DNG 文件头写入不完整")
     os.ftruncate(fd, HEADER_BYTES + payload)
     os.fsync(fd)
+
+
+def hdr_render_settings(calibration, record, gain):
+    """Pack the RAW colour transform and measured lens shading for the HDR worker."""
+    def matrix(tag):
+        return tuple(n / d for n, d in struct.iter_unpack("<ii", calibration[tag][2]))
+
+    def multiply(left, right):
+        columns = len(right) // 3
+        return tuple(sum(left[3*y+k] * right[columns*k+x] for k in range(3))
+                     for y in range(3) for x in range(columns))
+
+    def inverse(m):
+        a, b, c, d, e, f, g, h, i = m
+        adjugate = (e*i-f*h, c*h-b*i, b*f-c*e, f*g-d*i, a*i-c*g, c*d-a*f,
+                    d*h-e*g, b*g-a*h, a*e-b*d)
+        determinant = sum(m[k] * adjugate[k*3] for k in range(3))
+        if abs(determinant) < 1e-6:
+            raise ValueError("HDR RAW 色彩矩阵不可逆")
+        return tuple(value / determinant for value in adjugate)
+
+    awb = record["awb"]
+    if len(awb) != 3 or not all(math.isfinite(v) and 0 < v <= 64 for v in awb):
+        raise ValueError("HDR RAW 白平衡无效")
+    gain = lens_gain_samples(gain)
+    neutral = tuple(awb[1] / v for v in awb)
+    a, d65 = matrix(50721), matrix(50722)
+    xyz_from_camera = inverse(d65)
+    for _ in range(3):
+        xyz = multiply(xyz_from_camera, neutral)
+        total = sum(xyz)
+        if total <= 0 or xyz[1] <= 0:
+            raise ValueError("HDR RAW 白点无效")
+        x, y = xyz[0]/total, xyz[1]/total
+        n = (x-.3320) / max(y-.1858, .001)
+        kelvin = min(6504, max(2856, 449*n**3 + 3525*n*n + 6823.3*n + 5520.33))
+        weight = (1/kelvin - 1/6504) / (1/2856 - 1/6504)
+        xyz_from_camera = inverse(tuple(cold + (warm-cold)*weight for warm, cold in zip(a, d65)))
+    source_white = multiply(xyz_from_camera, neutral)
+    if source_white[1] <= 0:
+        raise ValueError("HDR RAW 白点亮度无效")
+    white = tuple(v/source_white[1] for v in source_white)
+    bradford = (.8951,.2664,-.1614, -.7502,1.7135,.0367, .0389,-.0685,1.0296)
+    src = multiply(bradford, white)
+    dst = multiply(bradford, (.95047,1,1.08883))
+    if min(src) <= 0:
+        raise ValueError("HDR RAW 无法转换白点")
+    adaptation = multiply(inverse(bradford), tuple(bradford[3*y+x]*dst[y]/src[y]
+                                                  for y in range(3) for x in range(3)))
+    srgb = (3.2404542,-1.5371385,-.4985314, -.969266,1.8760108,.041556,
+            .0556434,-.2040259,1.0572252)
+    exposure = record["predictive"] * record["adrc"]
+    if not math.isfinite(exposure) or exposure <= 0:
+        raise ValueError("HDR RAW 基准曝光无效")
+    scale = min(12, max(1.5, 2.5*math.sqrt(exposure))) / source_white[1]
+    transform = multiply(srgb, multiply(adaptation, xyz_from_camera))
+    black_kind, count, black_data = calibration[50714]
+    if black_kind == 5:
+        black = tuple(n/d for n,d in struct.iter_unpack("<II", black_data))
+    elif black_kind in (3, 4):
+        black = struct.unpack("<" + ("H" if black_kind == 3 else "I")*count, black_data)
+    else:
+        raise ValueError("HDR RAW 黑电平格式无效")
+    if len(black) != 4 or any(value < 0 or value >= 16383 for value in black):
+        raise ValueError("HDR RAW 黑电平无效")
+    rgb_black = (black[3], (black[1]+black[2])*.5, black[0])
+    return struct.pack(f"<{13+len(gain)}f", *(v*scale for v in transform), *rgb_black, 16383., *gain)

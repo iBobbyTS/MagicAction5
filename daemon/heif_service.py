@@ -39,6 +39,7 @@ NATIVE = Path("/run/magiclapse-native-heif")
 NATIVE_ENABLE = Path("/data/magiclapse/native-heif.enabled")
 SLOT = NATIVE / "slot.nv12"
 ENABLED = NATIVE / "enabled"
+HDR_OUTPUT = NATIVE / "hdr-output"
 REQUEST = NATIVE / "request.nv12"
 READY = NATIVE / "ready.nv12"
 STAMP = NATIVE / "shutter"
@@ -319,8 +320,30 @@ def prepare_direct_raw_profile():
 
 def disable_native_heif():
     ENABLED.unlink(missing_ok=True)
+    HDR_OUTPUT.unlink(missing_ok=True)
     if not STAMP.exists():
         clear_native_heif_shot()
+
+
+def hdr_output_mode():
+    try:
+        value = HDR_OUTPUT.read_bytes()
+    except FileNotFoundError:
+        return 0
+    return {b"1\n": 1, b"2\n": 2}.get(value, 0)
+
+
+def set_hdr_output_mode(mode):
+    if mode not in (1, 2):
+        HDR_OUTPUT.unlink(missing_ok=True)
+        return
+    fd, staged = tempfile.mkstemp(dir=NATIVE)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            stream.write(f"{mode}\n")
+        os.replace(staged, HDR_OUTPUT)
+    finally:
+        Path(staged).unlink(missing_ok=True)
 
 
 def write_native_capture_mode(width, height, packed, storage):
@@ -770,7 +793,7 @@ def publish_staged_still(stage, folder, name):
 
 def publish_native_still(frame, output, dimensions, metadata, *,
                          pixel_format="NV12", source_jpeg=False, identifier=None, paired_still=None,
-                         finish_raw=None):
+                         finish_raw=None, hdr_source=None):
     """Publish a YUV still using capture-result TIFF or EXIF from a factory JPEG."""
     if pixel_format not in ("NV12", "NV21"):
         raise ValueError("HEIC 的 YUV 像素格式不受支持")
@@ -794,13 +817,33 @@ def publish_native_still(frame, output, dimensions, metadata, *,
                          str(stage), str(PACKER), str(width), str(height), f"{descriptor}:{reference}"]
             if identifier is not None:
                 arguments.append(identifier)
+            timeout = 20
+            descriptors = (raw, reference)
+            hdr_input = None
             try:
+                if hdr_source is not None:
+                    source_path, hdr_settings = hdr_source
+                    with open(Path(directory) / "settings", "xb") as config:
+                        config.write(hdr_settings)
+                    hdr_input = os.open(source_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                    settings = os.open(Path(directory) / "settings", os.O_RDONLY | os.O_CLOEXEC)
+                    descriptors = (hdr_input, settings, reference)
+                    arguments = [sys.executable, "-I", "-B", str(WORKER), "--raw-hdr",
+                                 str(hdr_input), str(settings), str(reference), str(stage),
+                                 str(PACKER), str(width), str(height)]
+                    if identifier is not None:
+                        arguments.append(identifier)
+                    timeout = 38
                 if memory_available() < ENCODE_MEMORY:
                     raise RuntimeError("相机尚未归还 HEIC 编码所需内存")
                 result = subprocess.run(arguments,
-                                        pass_fds=(raw, reference), timeout=20, stdin=subprocess.DEVNULL,
+                                        pass_fds=descriptors, timeout=timeout, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             finally:
+                if hdr_input is not None:
+                    os.close(hdr_input)
+                if hdr_source is not None and len(descriptors) == 3:
+                    os.close(descriptors[1])
                 # Bayer is written by the camera app while the encoder runs.
                 # Preserve its DNG even if the encoder exits with an error.
                 if finish_raw is not None:
@@ -811,7 +854,8 @@ def publish_native_still(frame, output, dimensions, metadata, *,
             if "exif-verified" not in result.stdout.splitlines():
                 raise ValueError("HEIC EXIF 未通过写入校验")
             with stage.open("rb") as stream:
-                if stream.read(12)[4:12] not in (b"ftypheic", b"ftypmif1"):
+                brands = (b"ftypheix",) if hdr_source else (b"ftypheic", b"ftypmif1")
+                if stream.read(12)[4:12] not in brands:
                     raise ValueError("硬件编码未生成有效 HEIC")
                 os.fsync(stream.fileno())
             if paired_still is not None:
@@ -939,13 +983,14 @@ def wait_for_live_spool(wall):
 
 
 def publish_live_heic(frame, output, dimensions, metadata, timing, *,
-                      pixel_format="NV12", source_jpeg=False):
+                      pixel_format="NV12", source_jpeg=False, hdr_source=None):
     identifier = str(uuid.uuid4()).upper()
     with stage_live_photo(output, HEIC_READY, timing) as (pair, movie):
         write_paired_movie(movie, pair / (output.stem + ".MOV"), identifier, *timing[:2], VISIBLE_NS)
         destination = publish_native_still(frame, output, dimensions, metadata,
                                            pixel_format=pixel_format, source_jpeg=source_jpeg,
-                                           identifier=identifier, paired_still=pair / output.name)
+                                           identifier=identifier, paired_still=pair / output.name,
+                                           hdr_source=hdr_source)
     return destination
 
 
@@ -1006,12 +1051,25 @@ def publish_direct_dng(output, dimensions, record, exif_fields, raw_result):
             os.close(folder)
 
 
-def publish_direct_heic(frame, output, dimensions, record, live_timing, *, raw_result=None, raw_deadline=None):
+def publish_direct_heic(frame, output, dimensions, record, live_timing, *,
+                        raw_result=None, raw_deadline=None, hdr_mode=0):
     fields = capture_exif_fields(record)
     exif = frame.parent / "capture.tiff"
     with exif.open("xb") as stream:
         stream.write(heif_dng.encode_tiff({}, fields))
-    if raw_result is not None:
+    hdr_source = None
+    if hdr_mode:
+        if raw_result is None:
+            if raw_deadline is None:
+                raise RuntimeError("HDR HEIC 缺少同一次曝光的 RAW")
+            raw_result = wait_for_direct_raw(record, dimensions, raw_deadline)
+            raw_deadline = None
+        dng = output.with_suffix(".DNG") if hdr_mode == 2 else frame.parent / "render.DNG"
+        calibration = heif_dng.parse_calibration(direct_receipt(DIRECT_RAW_PROFILE, 4096))
+        settings = heif_dng.hdr_render_settings(calibration, record, raw_result[1])
+        publish_direct_dng(dng, dimensions, record, fields, raw_result)
+        hdr_source = dng, settings
+    elif raw_result is not None:
         publish_direct_dng(output.with_suffix(".DNG"), dimensions, record, fields, raw_result)
 
     def finish_raw():
@@ -1020,9 +1078,11 @@ def publish_direct_heic(frame, output, dimensions, record, live_timing, *, raw_r
 
     if live_timing is None:
         destination = publish_native_still(frame, output, dimensions, exif, pixel_format="NV21",
-                                           finish_raw=finish_raw if raw_deadline is not None else None)
+                                           finish_raw=finish_raw if raw_deadline is not None else None,
+                                           hdr_source=hdr_source)
     else:
-        destination = publish_live_heic(frame, output, dimensions, exif, live_timing, pixel_format="NV21")
+        destination = publish_live_heic(frame, output, dimensions, exif, live_timing, pixel_format="NV21",
+                                        hdr_source=hdr_source)
     return destination
 
 
@@ -1341,6 +1401,7 @@ def watch_native_heif(log):
                             else:
                                 direct_result = None
                     if ready and (direct_result or (not direct and complete)):
+                        hdr_mode = hdr_output_mode()
                         live_timing = wait_for_live_spool(live_wall) if live_wall is not None else None
                         if live_wall is not None and live_timing is None:
                             log("HEIC Live Photo: 动态缓冲未完成，保存 HEIC 静帧")
@@ -1357,7 +1418,10 @@ def watch_native_heif(log):
                                         destination = publish_direct_heic(frame, output, captured_dimensions,
                                                                           direct_result[1], live_timing,
                                                                           raw_result=raw_result,
-                                                                          raw_deadline=raw_deadline)
+                                                                          raw_deadline=raw_deadline,
+                                                                          hdr_mode=hdr_mode)
+                                    elif hdr_mode:
+                                        raise RuntimeError("HDR HEIC 需要同帧 RAW 直出")
                                     elif live_timing is None:
                                         destination = encode_native_still(frame, shots[0], captured_dimensions)
                                     else:

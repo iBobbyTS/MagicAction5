@@ -211,6 +211,9 @@ int ml_heif_direct_burst_admit(void *camera, bool live_suspended)
         return -EAGAIN;
     if (settings.count == 1 && !settings.duration)
         return 0;
+    /* Wait for the daemon to switch the internal still graph back from RAW. */
+    if (!access(ML_HEIF_NATIVE_DIR "hdr-output", F_OK))
+        return -EAGAIN;
     bool raw;
     uint64_t now = clock_ns(CLOCK_MONOTONIC);
     if (!now || settings.count < 2 || settings.count > ML_HEIF_BURST_MAX ||

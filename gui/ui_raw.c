@@ -42,6 +42,12 @@ static int pending_photo_format(void) {
     return shared>=0?shared:atomic_load(&ml_status.photo_format_request);
 }
 
+static int plain_heif_carrier(int format) {
+    /* HDR obtains one internal RAW even when the user only saves HEIC. */
+    return format==FORMAT_JPEG || (format==FORMAT_JPEG_RAW &&
+        (atomic_load(&ml_status.photo_hdr) || atomic_load(&ml_status.photo_hdr_request)==1));
+}
+
 static void paint_raw_format(int selected,int32_t *changed);
 
 static void raw_format_update(void *button) {
@@ -250,11 +256,12 @@ static void raw_format_release(void *self,void *sender) {
         if(atomic_load(&ml_status.native_heif_ready) && atomic_load(&ml_status.param_config_ready)) {
             int current;
             int heif=atomic_load(&ml_status.native_heif);
-            if(heif==1 && format==FORMAT_JPEG) current=1;
+            if(heif==1 && plain_heif_carrier(format)) current=1;
             else if(heif==2 && format==FORMAT_JPEG_RAW) current=4;
             else if(format==FORMAT_JPEG && state==0) current=0;
             else current=(state==1 || raw_preference_saved())?2:3;
-            if(!atomic_load(&ml_status.native_heif_busy) && pending_photo_format()<0) {
+            if(!atomic_load(&ml_status.native_heif_busy) && pending_photo_format()<0
+               && atomic_load(&ml_status.photo_hdr_request)<0) {
                 int next=(current+1)%5;
                 ml_request_photo_format(next);
                 paint_raw_format(photo_format_overlays[next],NULL);
@@ -364,7 +371,7 @@ void inspect_raw_format(void *p,int visible,int32_t *changed) {
     int heif=atomic_load(&ml_status.native_heif);
     int overlay=selected==1 && raw_native;
     if(atomic_load(&ml_status.native_heif_ready) && supported) {
-        if(heif==1 && format_ew.get_int(option)==FORMAT_JPEG)overlay=2;
+        if(heif==1 && plain_heif_carrier(format_ew.get_int(option)))overlay=2;
         if(heif==2 && raw_native)overlay=3;
         int pending=pending_photo_format();
         if(pending>=0 && pending<5)overlay=photo_format_overlays[pending];
