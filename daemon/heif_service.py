@@ -24,14 +24,14 @@ if __package__:
     from .live_photo_service import (HEIC_ENCODING, HEIC_READY, LOADED, STOCK_NAME, VISIBLE_NS,
                                      pause_for_heic, spool_header, stage_live_photo)
     from .live_photo_pair import write_paired_movie
-    from .photo_bracket import ShotFiles, health, media_folders
+    from .photo_bracket import ShotFiles, health, media_folders, wait_for_photo_preview
 else:
     import heif_dng
     from camera_control import Camera, picture_geometry
     from live_photo_service import (HEIC_ENCODING, HEIC_READY, LOADED, STOCK_NAME, VISIBLE_NS,
                                     pause_for_heic, spool_header, stage_live_photo)
     from live_photo_pair import write_paired_movie
-    from photo_bracket import ShotFiles, health, media_folders
+    from photo_bracket import ShotFiles, health, media_folders, wait_for_photo_preview
 
 WORKER = Path("/data/magiclapse/heif_grid.py")
 PACKER = Path("/data/magiclapse/libmagiclapse_heif.so")
@@ -534,7 +534,7 @@ def qmmf_anonymous_ranges(smaps, *, include_small=False):
             [(start, end) for _, start, end in sorted(small_arenas, reverse=True)])
 
 
-def pageout_qmmf_anonymous(minimum, still_idle):
+def pageout_qmmf_anonymous(minimum, still_idle, *, refine=False):
     if memory_available() >= minimum:
         return
     swaps = Path("/proc/swaps").read_text().splitlines()[1:]
@@ -543,7 +543,7 @@ def pageout_qmmf_anonymous(minimum, still_idle):
     with open("/proc/meminfo") as memory:
         swap_free = next(int(row.split()[1]) for row in memory if row.startswith("SwapFree:"))
     budget = min(PAGEOUT_LIMIT, (swap_free - PAGEOUT_RESERVE) * 1024)
-    if budget < PAGEOUT_BATCH:
+    if budget < (4 * 1024**2 if refine else PAGEOUT_BATCH):
         raise RuntimeError("相机压缩交换余量不足")
     if os.uname().machine != "aarch64":
         raise RuntimeError("当前平台无法释放相机匿名页")
@@ -556,46 +556,69 @@ def pageout_qmmf_anonymous(minimum, still_idle):
     try:
         if os.readlink(proc / "exe") != "/usr/bin/qmmf-server":
             raise RuntimeError("拍照缓冲服务已变更")
-        ranges = qmmf_anonymous_ranges((proc / "smaps").read_text(),
-                                       include_small=minimum >= LARGE_DIRECT_RAW_MEMORY)
         page_size = os.sysconf("SC_PAGESIZE")
         target = minimum + PAGEOUT_HEADROOM
         syscall = _libc.syscall
         syscall.restype = ctypes.c_long
-        deadline = time.monotonic() + 4
+        deadline = time.monotonic() + (6.5 if refine else 4)
         with (proc / "pagemap").open("rb", buffering=0) as pages:
-            for start, end in ranges:
-                for base in range(start, end, PAGEOUT_BATCH):
-                    available = memory_available()
-                    if available >= target:
-                        return
-                    if budget < PAGEOUT_BATCH or time.monotonic() >= deadline:
-                        if available >= minimum:
+            # Splitting the remaining arenas finds resident pages in regions
+            # that were too sparse at the first pass's 16 MiB granularity.
+            passes = (PAGEOUT_BATCH, 4 * 1024**2, 1024**2) if refine else (PAGEOUT_BATCH,)
+            for batch in passes:
+                initial = memory_available()
+                skipped = False
+                if batch != PAGEOUT_BATCH:
+                    with open("/proc/meminfo") as memory:
+                        swap_free = next(int(row.split()[1]) for row in memory if row.startswith("SwapFree:"))
+                    budget = min(budget, (swap_free - PAGEOUT_RESERVE) * 1024)
+                ranges = qmmf_anonymous_ranges((proc / "smaps").read_text(),
+                                               include_small=minimum >= LARGE_DIRECT_RAW_MEMORY)
+                for start, end in ranges:
+                    for base in range(start, end, batch):
+                        available = memory_available()
+                        if available >= target:
                             return
-                        raise RuntimeError("相机尚未归还 HEIC 所需内存")
-                    if available < PAGEOUT_FLOOR or not still_idle():
-                        raise RuntimeError("相机状态不适合继续释放匿名页")
-                    length = min(PAGEOUT_BATCH, end - base)
-                    entries = os.pread(pages.fileno(), length // page_size * 8, base // page_size * 8)
-                    resident = sum(entry >> 63 for entry, in struct.iter_unpack("<Q", entries)) * page_size
-                    if resident < length // 4:
-                        continue
-                    region = MemoryRange(base, length)
-                    # AArch64 process_madvise(2), MADV_PAGEOUT. Only unlocked
-                    # private anonymous pages can move to the existing zram swap.
-                    result = syscall(ctypes.c_long(440), ctypes.c_int(pidfd), ctypes.byref(region),
-                                     ctypes.c_size_t(1), ctypes.c_int(21), ctypes.c_uint(0))
-                    if result != length:
-                        raise OSError(ctypes.get_errno() if result < 0 else errno.EIO, "相机匿名页回收失败")
-                    budget -= resident
-                    time.sleep(0.03)
+                        if (not refine and budget < PAGEOUT_BATCH) or time.monotonic() >= deadline:
+                            if available >= minimum:
+                                return
+                            raise RuntimeError("相机尚未归还 HEIC 所需内存")
+                        if available < PAGEOUT_FLOOR or (not refine and not still_idle()):
+                            raise RuntimeError("相机状态不适合继续释放匿名页")
+                        length = min(batch, end - base)
+                        entries = os.pread(pages.fileno(), length // page_size * 8, base // page_size * 8)
+                        resident = sum(entry >> 63 for entry, in struct.iter_unpack("<Q", entries)) * page_size
+                        if resident < length // 4 or resident > budget:
+                            continue
+                        if refine and not still_idle():
+                            raise RuntimeError("相机状态不适合继续释放匿名页")
+                        region = MemoryRange(base, length)
+                        # AArch64 process_madvise(2), MADV_PAGEOUT on verified
+                        # unlocked private anonymous pages in qmmf-server.
+                        result = syscall(ctypes.c_long(440), ctypes.c_int(pidfd), ctypes.byref(region),
+                                         ctypes.c_size_t(1), ctypes.c_int(21), ctypes.c_uint(0))
+                        if result != length:
+                            error = ctypes.get_errno() if result < 0 else errno.EIO
+                            if not refine or (error != errno.ENOMEM and not 0 < result < length):
+                                raise OSError(error, "相机匿名页回收失败")
+                            # A resident range can partially disappear while
+                            # the native preview graph changes. Conservatively
+                            # charge it and keep scanning eligible ranges.
+                            skipped = True
+                        budget -= resident
+                        time.sleep(0.03)
+                available = memory_available()
+                if available >= minimum:
+                    return
+                if (available <= initial and not skipped) or budget < page_size:
+                    break
         if memory_available() < minimum:
             raise RuntimeError("相机尚未归还 HEIC 所需内存")
     finally:
         os.close(pidfd)
 
 
-def release_native_photo_memory(dimensions, storage, minimum=DISK_CAPTURE_MEMORY):
+def release_native_photo_memory(dimensions, storage, minimum=DISK_CAPTURE_MEMORY, *, refine=False):
     camera = Camera()
     fd = os.open(REBUILD_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
@@ -613,7 +636,8 @@ def release_native_photo_memory(dimensions, storage, minimum=DISK_CAPTURE_MEMORY
         if DIMENSIONS.get(geometry) != dimensions or camera.picture_storage_format() != storage:
             raise RuntimeError("照片格式已变更")
         pageout_qmmf_anonymous(minimum, lambda: camera.photo_idle() and
-                         camera.picture_format() == original and camera.picture_storage_format() == storage)
+                         camera.picture_format() == original and camera.picture_storage_format() == storage,
+                         refine=refine)
     finally:
         camera.close()
         os.close(fd)
@@ -1219,6 +1243,12 @@ def spill_burst_raw_pair(args, spec, work, wall):
                 "--spill-compact-nv21": burst_nv21_directory(wall)}
     with (work / "capture-spill.log").open("w+b") as trace:
         def failure(message):
+            try:
+                capture_error = REJECT.read_text().strip()
+            except FileNotFoundError:
+                capture_error = ""
+            if capture_error:
+                return RuntimeError(f"{message} ({capture_error})")
             size = os.fstat(trace.fileno()).st_size
             output = os.pread(trace.fileno(), 2048, max(size - 2048, 0)).decode(errors="replace").splitlines()
             return RuntimeError(f"{message}: {output[-1]}" if output else message)
@@ -1420,9 +1450,18 @@ def recover_burst_headroom(mode, log):
                 and not STAMP.exists() and memory_available() < minimum):
             return
         try:
+            refine = count == 9 and (width == 7296 or (width == 8000 and mode[3] == 2))
             if width > 4000 and mode[3] == 2 and count >= 6:
-                recycle_large_burst_pool((width, height), mode[3])
-            release_native_photo_memory((width, height), mode[3], minimum)
+                try:
+                    recycle_large_burst_pool((width, height), mode[3])
+                except (RuntimeError, OSError) as error:
+                    if not refine or direct_app_geometry() != (width, height):
+                        raise
+                    # A rejected rebuild need not discard this shutter if
+                    # the same graph is still producing fresh preview frames.
+                    wait_for_photo_preview(int(direct_receipt(LOADED, 32)))
+                    log(f"HEIC 连拍继续回收匿名页 ({error})")
+            release_native_photo_memory((width, height), mode[3], minimum, refine=refine)
         except (RuntimeError, OSError) as error:
             log(f"HEIC 连拍准备内存: {error}")
     finally:

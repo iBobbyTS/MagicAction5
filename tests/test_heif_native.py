@@ -1,3 +1,6 @@
+import ctypes
+import errno
+import io
 import json
 import os
 from contextlib import contextmanager
@@ -32,6 +35,47 @@ class LensGainTest(unittest.TestCase):
 
 
 class HeifBurstTest(unittest.TestCase):
+    def test_pure_l43_nine_shot_uses_refined_reclaim(self):
+        with tempfile.TemporaryDirectory() as folder:
+            request = Path(folder) / "burst.headroom"
+            request.write_bytes(heif.BURST_MEMORY_REQUEST.pack(7296, 5472, 1_248_936, 9))
+            request.chmod(0o600)
+            with (patch.object(heif, "BURST_HEADROOM", request),
+                  patch.object(heif, "STAMP", Path(folder) / "shutter"),
+                  patch.object(heif, "memory_available", return_value=1_105_000),
+                  patch.object(heif, "recycle_large_burst_pool") as recycle,
+                  patch.object(heif, "release_native_photo_memory") as reclaim):
+                heif.recover_burst_headroom((7296, 5472, 2, 1), Mock())
+            recycle.assert_not_called()
+            reclaim.assert_called_once_with((7296, 5472), 1, 1_248_936, refine=True)
+            self.assertFalse(request.exists())
+
+    def test_nine_shot_reclaim_requires_fresh_preview_after_rejected_rebuild(self):
+        for fresh in (True, False):
+            with self.subTest(fresh=fresh), tempfile.TemporaryDirectory() as folder:
+                request = Path(folder) / "burst.headroom"
+                request.write_bytes(heif.BURST_MEMORY_REQUEST.pack(8000, 4512, 1_380_000, 9))
+                request.chmod(0o600)
+                loaded = Path(folder) / "live.pid"
+                loaded.write_bytes(b"42")
+                loaded.chmod(0o600)
+                preview_error = None if fresh else RuntimeError("照片取景尚未连续出帧")
+                with (patch.object(heif, "BURST_HEADROOM", request),
+                      patch.object(heif, "LOADED", loaded),
+                      patch.object(heif, "STAMP", Path(folder) / "shutter"),
+                      patch.object(heif, "memory_available", return_value=1_300_000),
+                      patch.object(heif, "direct_app_geometry", return_value=(8000, 4512)),
+                      patch.object(heif, "recycle_large_burst_pool", side_effect=RuntimeError("重建未接受")),
+                      patch.object(heif, "wait_for_photo_preview", side_effect=preview_error) as wait,
+                      patch.object(heif, "release_native_photo_memory") as reclaim):
+                    heif.recover_burst_headroom((8000, 4512, 2, 2), Mock())
+                wait.assert_called_once_with(42)
+                if fresh:
+                    reclaim.assert_called_once_with((8000, 4512), 2, 1_380_000, refine=True)
+                else:
+                    reclaim.assert_not_called()
+                self.assertFalse(request.exists())
+
     def test_failed_publication_releases_only_a_proven_native_drain(self):
         for returned in (True, False):
             with self.subTest(returned=returned), tempfile.TemporaryDirectory() as folder:
@@ -385,6 +429,49 @@ class HeifDirectCaptureTest(unittest.TestCase):
 
 
 class HeifMemoryReleaseTest(unittest.TestCase):
+    def test_refined_reclaim_keeps_scanning_after_one_unavailable_range(self):
+        for refine in (True, False):
+            with self.subTest(refine=refine):
+                available = 1_250_000
+
+                def read_proc(path):
+                    if path == Path("/proc/swaps"):
+                        return "Filename Type Size Used Priority\n/dev/zram0 partition 1 0 0\n"
+                    return "42" if path.name == "producer.pid" else ""
+
+                def advise(*args):
+                    nonlocal available
+                    if syscall.call_count == 1:
+                        ctypes.set_errno(errno.ENOMEM)
+                        return -1
+                    available = 1_435_000
+                    return heif.PAGEOUT_BATCH
+
+                syscall = Mock(side_effect=advise)
+                batch = heif.PAGEOUT_BATCH
+                pages = io.BytesIO()
+                pages.fileno = lambda: 6
+                with (patch.object(Path, "read_text", autospec=True, side_effect=read_proc),
+                      patch.object(Path, "open", return_value=pages),
+                      patch.object(heif, "open", create=True,
+                                   side_effect=lambda *_: io.StringIO("SwapFree: 800000 kB\n")),
+                      patch.object(heif, "memory_available", side_effect=lambda: available),
+                      patch.object(heif, "qmmf_anonymous_ranges", return_value=[(batch, 3 * batch)]),
+                      patch.object(heif, "_libc", Mock(syscall=syscall)),
+                      patch.object(heif.os, "uname", return_value=Mock(machine="aarch64")),
+                      patch.object(heif.os, "readlink", return_value="/usr/bin/qmmf-server"),
+                      patch.object(heif.os, "pidfd_open", create=True, return_value=5),
+                      patch.object(heif.os, "close"),
+                      patch.object(heif.os, "sysconf", return_value=4096),
+                      patch.object(heif.os, "pread", side_effect=lambda fd, n, off: struct.pack("<Q", 1 << 63) * (n // 8)),
+                      patch.object(heif.time, "sleep")):
+                    if refine:
+                        heif.pageout_qmmf_anonymous(1_410_000, lambda: True, refine=True)
+                    else:
+                        with self.assertRaisesRegex(OSError, "相机匿名页回收失败"):
+                            heif.pageout_qmmf_anonymous(1_410_000, lambda: True)
+                self.assertEqual(syscall.call_count, 2 if refine else 1)
+
     def setUp(self):
         mount = patch.object(heif, "disk_mount_id", return_value=100)
         self.mock_mount_id = mount.start()
@@ -428,15 +515,18 @@ class HeifMemoryReleaseTest(unittest.TestCase):
                 original = struct.pack("<III", geometry[1], 0, geometry[0]) + bytes(20)
                 camera.picture_format.return_value = original
 
-                def reclaim(target, still_idle):
+                refine = geometry == (4, 0)
+
+                def reclaim(target, still_idle, *, refine):
                     self.assertEqual(target, minimum)
+                    self.assertEqual(refine, geometry == (4, 0))
                     self.assertTrue(still_idle())
                     camera.picture_storage_format.return_value = 1
                     self.assertFalse(still_idle())
 
                 with (patch.object(heif, "Camera", return_value=camera),
                       patch.object(heif, "pageout_qmmf_anonymous", side_effect=reclaim) as release):
-                    heif.release_native_photo_memory(dimensions, 2, minimum)
+                    heif.release_native_photo_memory(dimensions, 2, minimum, refine=refine)
                 release.assert_called_once()
                 camera.set_picture_format.assert_not_called()
                 camera.set_picture_storage_format.assert_not_called()

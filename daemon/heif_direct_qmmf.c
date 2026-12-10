@@ -223,7 +223,7 @@ static bool allocation_installed(const struct camera_stills *stills)
     return ml_heif_qmmf_allocator_matches(pointer_at(table, 0x10));
 }
 
-static bool trim_stills(void *owner, const struct camera_stills *expected)
+static bool trim_stills(void *owner, const struct camera_stills *expected, bool independent)
 {
     /* The caller owns a live CameraContext. The adaptor serializes stream
      * removal with this lock. Validate both streams and check the request
@@ -244,12 +244,16 @@ static bool trim_stills(void *owner, const struct camera_stills *expected)
         struct camera_stills current;
         if (read_stills((uintptr_t)owner, &current) &&
             current.yuv.object == expected->yuv.object && current.raw.object == expected->raw.object &&
-            still_idle(&current.yuv) && still_idle(&current.raw) &&
-            !active((void *)(device + 0x580), (void *)current.yuv.object) &&
-            !active((void *)(device + 0x580), (void *)current.raw.object)) {
-            int yuv = current.yuv.allocated ? trim((void *)current.yuv.object) : 0;
-            int raw = current.raw.allocated ? trim((void *)current.raw.object) : 0;
-            released = !yuv && !raw;
+            (independent || (still_idle(&current.yuv) && still_idle(&current.raw)))) {
+            bool yuv_idle = still_idle(&current.yuv) &&
+                            !active((void *)(device + 0x580), (void *)current.yuv.object);
+            bool raw_idle = still_idle(&current.raw) &&
+                            !active((void *)(device + 0x580), (void *)current.raw.object);
+            if (independent || (yuv_idle && raw_idle)) {
+                int yuv = yuv_idle && current.yuv.allocated ? trim((void *)current.yuv.object) : 0;
+                int raw = raw_idle && current.raw.allocated ? trim((void *)current.raw.object) : 0;
+                released = yuv_idle && raw_idle && !yuv && !raw;
+            }
         }
         pthread_mutex_unlock(lock);
     }
@@ -265,7 +269,11 @@ static void reclaim_stills(void *owner)
     bool grouped = active && ml_heif_burst_plan_read(&plan);
     pthread_mutex_lock(&shot_lock);
     bool current = grouped && burst_shot.owner == owner && burst_shot.plan.wall_ns == plan.wall_ns;
-    bool pressure = current && !burst_shot.inflight && plan.storage == 2 && plan.width > 4000 &&
+    // L 4:3 can hold a RAW request after the preceding NV21 buffer returned.
+    // The stock per-stream guards let either pool be freed independently.
+    bool independent = current && plan.storage == 2 && plan.width == 7296 && plan.count == 9 &&
+                       !burst_shot.return_failed;
+    bool pressure = current && (independent || !burst_shot.inflight) && plan.storage == 2 && plan.width > 4000 &&
                     plan.count >= 6 && ml_heif_burst_memory_available() < 1050000u;
     bool burst = current && (burst_shot.trim_due || pressure);
     bool single = active && !grouped && shot.trim_due && shot.owner == owner;
@@ -277,7 +285,7 @@ static void reclaim_stills(void *owner)
         shot.trim_due = false;
     }
     pthread_mutex_unlock(&shot_lock);
-    if ((burst || single) && !trim_stills(owner, &expected)) {
+    if ((burst || single) && !trim_stills(owner, &expected, independent)) {
         pthread_mutex_lock(&shot_lock);
         if (burst && burst_shot.plan.wall_ns == plan.wall_ns && burst_shot.owner == owner &&
             burst_shot.streams.raw.object == expected.raw.object)
@@ -532,7 +540,7 @@ int ml_heif_capture(void *owner, unsigned type, unsigned count,
     pthread_mutex_unlock(&shot_lock);
 
     if (stills.layout->width > 4000)
-        trim_stills(owner, &stills);
+        trim_stills(owner, &stills, false);
     struct native_callback wrapped = *callback;
     wrapped.invoke = receive_picture;
     submitting = &stills;

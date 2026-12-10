@@ -74,11 +74,11 @@ static pthread_mutex_t stage_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static uint64_t queue_space(const struct ml_heif_burst_plan *plan)
 {
-    // Only the encoder removes staged files. Serializing writers also counts
-    // their full reservation before more bytes can enter tmpfs.
+    // The caller serializes NV21 writers. The spill worker can only reduce
+    // this charge by punching out copied pages or unlinking completed files.
     DIR *directory = opendir(ML_HEIF_BURST_DIR);
     if (!directory)
-        return false;
+        return 0;
     uint64_t used = 0;
     struct dirent *entry;
     while ((entry = readdir(directory))) {
@@ -91,7 +91,7 @@ static uint64_t queue_space(const struct ml_heif_burst_plan *plan)
             used += (uint64_t)info.st_blocks * 512;
         else if (errno != ENOENT) {
             closedir(directory);
-            return false;
+            return 0;
         }
     }
     closedir(directory);
@@ -108,8 +108,8 @@ static unsigned headroom_kib(const struct ml_heif_burst_plan *plan)
         // largest packed slots and the encoder's bounded working buffers.
         unsigned saved = (previous_queue - queue_bytes(plan)) / 1024;
         unsigned available = (plan->count == 9 ? 1470000u : 1400000u) - saved + 8192;
-        if (plan->count == 9 && plan->width == 7296 && available < 1420000u)
-            return 1420000u;  // L 4:3 also needs room for the heavier Bayer backlog.
+        if (plan->count == 9 && plan->width == 7296 && available < 1410000u)
+            return 1410000u;  // Reserve for the heavier Bayer backlog after per-stream reclaim.
         return available;
     }
     if (ml_heif_burst_compact_nv21(plan))
@@ -156,7 +156,9 @@ bool ml_heif_burst_wait_for_memory(const struct ml_heif_burst_plan *plan)
         unlink(temporary);
     }
     const struct timespec pause = {.tv_nsec = 40000000};
-    const unsigned attempts = compact_large_raw(plan) ? 150 :
+    const unsigned attempts = plan->count == 9 &&
+                              (plan->width == 7296 || (compact_large_raw(plan) && plan->width == 8000)) ? 200 :
+                              compact_large_raw(plan) ? 150 :
                               ml_heif_burst_compact_nv21(plan) ? 100 :
                               queue_slots(plan) < plan->count ? 60 : 32;
     for (unsigned i = 0; i < attempts; ++i) {
@@ -277,7 +279,8 @@ int ml_heif_burst_stage(int source, const struct ml_heif_direct_frame *frame,
         struct dma_buf_sync sync = {.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
         if (!ioctl(source, DMA_BUF_IOCTL_SYNC, &sync)) {
             if (compact) {
-                status = ml_heif_stage_compact_nv21(fd, pixels, layout, space, ml_heif_burst_memory_available);
+                status = ml_heif_stage_compact_nv21(fd, pixels, layout, plan, space, queue_space,
+                                                    ml_heif_burst_memory_available);
             } else {
                 status = copy_plane(fd, pixels, layout->width, stride, layout->height);
                 if (!status)

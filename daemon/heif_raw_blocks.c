@@ -35,7 +35,9 @@ static int open_zstd(struct zstd *codec)
 }
 
 int ml_heif_stage_compact_nv21(int fd, const unsigned char *pixels,
-                               const struct ml_heif_direct_layout *layout, size_t limit,
+                               const struct ml_heif_direct_layout *layout,
+                               const struct ml_heif_burst_plan *plan, size_t limit,
+                               uint64_t (*queue_space)(const struct ml_heif_burst_plan *),
                                unsigned (*available)(void))
 {
     if (layout->stride != layout->width)
@@ -76,6 +78,8 @@ int ml_heif_stage_compact_nv21(int fd, const unsigned char *pixels,
             break;
         }
         uint32_t count = (uint32_t)compressed;
+        if (plan->width == 8000 && plan->count == 9 && sizeof(count) + compressed > limit)
+            limit = queue_space(plan);
         if (sizeof(count) + compressed > limit) {
             result = -ENOSPC;
             break;
