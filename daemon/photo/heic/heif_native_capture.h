@@ -31,10 +31,10 @@
 #define ML_HEIF_DIRECT_METADATA_LIMIT (96 * 1024)
 #define ML_HEIF_DIRECT_GAIN_LIMIT (768 * 1024)
 #ifndef ML_HEIF_NATIVE_DISK_FRAME
-#define ML_HEIF_NATIVE_DISK_FRAME "/mnt/media_rw/emulated/.ml-native-snapshot/frame.nv12"
+#define ML_HEIF_NATIVE_DISK_FRAME "/mnt/media_rw/emulated/.magicaction5-photo-spool/frame.nv12"
 #endif
 #ifndef ML_HEIF_DIRECT_RAW
-#define ML_HEIF_DIRECT_RAW "/mnt/media_rw/emulated/.ml-native-snapshot/direct.raw16"
+#define ML_HEIF_DIRECT_RAW "/mnt/media_rw/emulated/.magicaction5-photo-spool/direct.raw16"
 #endif
 
 int ml_heif_shutter_ready(void);

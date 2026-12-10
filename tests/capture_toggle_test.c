@@ -1,7 +1,7 @@
 /* Exercise the real parameter and shutter callbacks with EW rendering stubs. */
 #include "../gui/ui.c"
 #include "../gui/ui_interval.c"
-#include "../gui/ui_raw.c"
+#include "../gui/ui_photo_format.c"
 #include "../gui/ui_video_color.c"
 #include <assert.h>
 #include <sys/wait.h>
@@ -873,7 +873,7 @@ static void test_raw_format_cycle(void) {
     char path[256];
     snprintf(path,sizeof(path),"%s/selected",raw_gate_dir);
     assert(access(path,F_OK)!=0);
-    inspect_raw_format(p,1,NULL);
+    inspect_photo_format(p,1,NULL);
     assert(format_button==b && raw_gate_fd<0);
     AcPoint at={10,10};
     send_touch(native,0xb0,at,at,1,0);
@@ -891,9 +891,9 @@ static void test_raw_format_cycle(void) {
     int gate=open(path,O_RDONLY);
     assert(gate>=0 && flock(gate,LOCK_SH|LOCK_NB)!=0);
     /* Closing/reopening the panel must not change the user's selection. */
-    inspect_raw_format(p,0,NULL);
+    inspect_photo_format(p,0,NULL);
     assert(!format_button && raw_gate_fd>=0);
-    inspect_raw_format(p,1,NULL);
+    inspect_photo_format(p,1,NULL);
     assert(format_button==b && !strcmp(pointer_at(b,0xaa0+0x4b8),"RAW"));
     send_touch(native,0xb0,at,at,1,0);
     assert(stock_format==2 && native_presses==2 && raw_gate_fd<0 && access(path,F_OK)!=0);
@@ -905,7 +905,7 @@ static void test_raw_format_cycle(void) {
     assert(raw_gate_fd>=0 && stock_format==3);
     assert(raw_preference_saved());
     normal_photo=0;
-    inspect_raw_format(p,0,NULL);
+    inspect_photo_format(p,0,NULL);
     assert(!format_button && raw_gate_fd<0 && access(path,F_OK)!=0);
     assert(!strcmp(pointer_at(b,0xaa0+0x4b8),"JPEG+RAW"));
     AcSlot release;
@@ -920,23 +920,23 @@ static void test_raw_format_cycle(void) {
        both ready. Restoring the lease must not require an open format card. */
     close(raw_rear_lease);raw_rear_lease=-1;
     normal_photo=1;
-    inspect_raw_format(p,0,NULL);
+    inspect_photo_format(p,0,NULL);
     assert(raw_gate_fd<0 && raw_preference_saved());
     compactor=mock_compactor();
     stock_format=2;
-    inspect_raw_format(p,0,NULL);
+    inspect_photo_format(p,0,NULL);
     assert(raw_gate_fd<0 && raw_preference_saved());
     stock_format=3;
-    inspect_raw_format(p,0,NULL);
+    inspect_photo_format(p,0,NULL);
     assert(raw_gate_fd>=0 && !format_button);
-    inspect_raw_format(p,1,NULL);
+    inspect_photo_format(p,1,NULL);
     assert(!strcmp(pointer_at(b,0xaa0+0x4b8),"RAW"));
     send_touch(native,0xb0,at,at,1,0);
     assert(!raw_preference_saved() && raw_gate_fd<0 && stock_format==2);
     close(compactor);
 }
 
-static void scan_format(void) {inspect_raw_format(fixture_pannel,1,NULL);}
+static void scan_format(void) {inspect_photo_format(fixture_pannel,1,NULL);}
 static void tap_format(ParamCard card) {
     AcPoint at={20,20};
     send_touch(card,0xb0,at,at,1,0);
@@ -974,14 +974,14 @@ static void test_native_photo_format_cycle(int front) {
                before the shared lease can be installed on the rear display. */
             assert(!strcmp(format_text(card),"RAW"));
             stock_format=3;
-            raw_format_update(card.view);
+            photo_format_update(card.view);
             assert(!strcmp(format_text(card),"RAW"));
             atomic_store(&ml_status.photo_format_target,2);
             atomic_store(&ml_status.photo_format_request,-1);
-            raw_format_update(card.view);
+            photo_format_update(card.view);
             assert(!strcmp(format_text(card),"RAW"));
             void *unrelated=pointer_at(fixture_pannel,PARAM_NATIVE_BTNS);
-            raw_format_update(unrelated);
+            photo_format_update(unrelated);
             assert(!strcmp(pointer_at(unrelated,DTBTN_VALUE+ADV_TEXT_FORMAT_STRING),"JPEG+RAW"));
             atomic_store(&ml_status.photo_format_target,-1);
         }

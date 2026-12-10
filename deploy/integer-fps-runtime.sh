@@ -10,7 +10,7 @@ profiles="$root/integer_fps_profiles.py"
 run=/run/magicaction5-fps
 qmmf=/etc/systemd/system/qmmf-server.service.d/94-magic-action5-integer-fps.conf
 camera=/etc/systemd/system/dji_camera3.service.d/97-magic-action5-integer-fps.conf
-live=/etc/systemd/system/dji_camera3.service.d/96-magic-action5-live-photo.conf
+live=/etc/systemd/system/dji_camera3.service.d/96-magic-action5-photo-app.conf
 marker='# MagicAction5 integer fps'
 timer=magicaction5-integer-fps-restore
 
@@ -47,7 +47,7 @@ if [ "$mode" = recover ] || [ "$mode" = rollback ]; then
         # before starting even if the format restore failed.
         status=$restore_status
         rm -f "$qmmf" "$camera" "$run/timing-intent" "$run/project-integer-rate" || status=$?
-        sh "$root/dlog-runtime.sh" fps-compose || status=$?
+        sh "$root/video-log-runtime.sh" fps-compose || status=$?
         start_apps || status=$?
         if [ "$status" -ne 0 ]; then
             echo 'Integer FPS rollback incomplete; camera service restart attempted' >&2
@@ -89,8 +89,8 @@ fi
 for payload in "$sensor" "$video" "$profiles" "$live"; do
     test -f "$payload" && test ! -L "$payload"
 done
-grep -qFx '# MagicAction5 Live Photo' "$live"
-sh "$root/dlog-runtime.sh" preflight
+grep -qFx '# MagicAction5 photo app' "$live"
+sh "$root/video-log-runtime.sh" preflight
 timeout 5 /usr/bin/python3 -I -B "$root/camera_control.py" --check-idle
 for entry in \
     da7713234f19353054fd9faede2fa9feb211a99564ba4352d796d538cf9c859f:/usr/lib/libdcam_camera_service_server.so \
@@ -146,7 +146,7 @@ fi
 
 write_overrides
 rm -f "$run/timing-intent" "$run/project-integer-rate"
-sh "$root/dlog-runtime.sh" fps-compose
+sh "$root/video-log-runtime.sh" fps-compose
 start_apps
 for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
     if mapped qmmf-server.service "$sensor" && mapped dji_camera3.service "$video" &&

@@ -1,4 +1,4 @@
-/* The AC204 CamX build is hash-checked by dlog-runtime.sh. */
+/* The AC204 CamX build is hash-checked by video-log-runtime.sh. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>

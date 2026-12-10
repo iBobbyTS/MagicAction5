@@ -1,17 +1,16 @@
 #!/bin/sh
 # Run on AC204. The rear GUI recreates the runtime override after a normal start.
 set -eu
-conf=/run/systemd/system/qmmf-server.service.d/95-magic-action5-dlog.conf
-legacy=/run/systemd/system/dji_camera3.service.d/95-magic-action5-dlog.conf
+conf=/run/systemd/system/qmmf-server.service.d/95-magic-action5-video-log.conf
 lib=/data/magicaction5/libmagicaction5_video_log_native.so
 fps_sensor="/data/magicaction5/libmagicaction5_qmmf_capture.so"
 fps_conf=/etc/systemd/system/qmmf-server.service.d/94-magic-action5-integer-fps.conf
-runtime=/run/magicaction5-dlog
-enabled=/data/magicaction5/dlog.enabled
+runtime=/run/magicaction5-video-log
+enabled=/data/magicaction5/video-log.enabled
 mode=${1:-start}
 brightness=/sys/class/backlight/panel0-backlight/brightness
 retire=/sys/class/drm/sde-crtc-0/retire_frame_event
-attempted=/run/magicaction5-dlog-attempted
+attempted=/run/magicaction5-video-log-attempted
 
 check_firmware() {
     [ "$(getprop ro.product.name)" = qcs8550_ac204 ]
@@ -20,6 +19,23 @@ check_firmware() {
         021e076ef1e721926f8e3873f5b390ec43dc18e9078e776fb9ff880cf9d9f9cc:/usr/lib/camera/com.qti.tuned.ofilm_ov50h40.bin; do
         result=$(sha256sum "${entry#*:}")
         [ "${result%% *}" = "${entry%%:*}" ]
+    done
+}
+
+check_layout() {
+    for base in /etc/systemd/system /run/systemd/system; do
+        for unit in qmmf-server.service dji_camera3.service; do
+            for override in "$base/$unit.d/"*-magic-action5-*.conf; do
+                [ -e "$override" ] || [ -L "$override" ] || continue
+                case "$override" in
+                    "$conf"|"$fps_conf"|/etc/systemd/system/dji_camera3.service.d/96-magic-action5-photo-app.conf|\
+                    /etc/systemd/system/dji_camera3.service.d/97-magic-action5-integer-fps.conf) ;;
+                    *)
+                        printf 'Unrecognized MagicAction5 drop-in: %s\nUse the installed version to roll back before deploying.\n' "$override" >&2
+                        return 1 ;;
+                esac
+            done
+        done
     done
 }
 
@@ -124,7 +140,13 @@ await_boot_viewfinder() {
 
 if [ "$mode" = preflight ]; then
     check_firmware
+    check_layout
     check_resources
+    exit 0
+fi
+
+if [ "$mode" = check-layout ]; then
+    check_layout
     exit 0
 fi
 
@@ -138,7 +160,7 @@ if [ "$mode" = preview-recover ]; then
     expected=${2:-}
     case "$expected" in ''|*[!0-9]*) exit 2 ;; esac
     [ "$expected" -gt 1 ]
-    exec 9>/run/magicaction5-dlog.lock
+    exec 9>/run/magicaction5-video-log.lock
     flock -xn 9
     check_firmware
     [ "$(systemctl show -P MainPID dji_camera3.service)" = "$expected" ]
@@ -164,7 +186,7 @@ if [ "$mode" = boot ]; then
     await_boot_viewfinder
 fi
 
-exec 9>/run/magicaction5-dlog.lock
+exec 9>/run/magicaction5-video-log.lock
 if [ "$mode" = rollback ] || [ "$mode" = recover ]; then
     flock -x 9
 else
@@ -173,7 +195,7 @@ fi
 
 remove_override() {
     if [ -f "$1" ]; then
-        grep -qFx '# MagicAction5 D-Log' "$1"
+        grep -qFx '# MagicAction5 video log' "$1"
         rm -f "$1"
     fi
 }
@@ -186,9 +208,9 @@ write_override() {
         preload="$fps_sensor:$preload"
     fi
     cat > "$conf" <<UNIT
-# MagicAction5 D-Log
+# MagicAction5 video log
 [Service]
-RuntimeDirectory=magicaction5-dlog
+RuntimeDirectory=magicaction5-video-log
 RuntimeDirectoryMode=0700
 Environment="LD_PRELOAD=$preload"
 UNIT
@@ -196,7 +218,7 @@ UNIT
 
 if [ "$mode" = fps-compose ]; then
     if [ -f "$conf" ]; then
-        grep -qFx '# MagicAction5 D-Log' "$conf"
+        grep -qFx '# MagicAction5 video log' "$conf"
         write_override
     fi
     exit 0
@@ -204,18 +226,13 @@ fi
 
 if [ "$mode" = rollback ] || [ "$mode" = recover ]; then
     if [ "$mode" = recover ]; then rm -f "$enabled"; fi
-    rm -f "$runtime/ready" "$runtime/clog2-ready" "$runtime/armed" "$runtime/pending"
+    rm -f "$runtime/ready" "$runtime/clog2-ready" "$runtime/armed"
     if [ -f "$conf" ]; then
         remove_override "$conf"
-        remove_override "$legacy"
         systemctl daemon-reload
         timeout 12 systemctl stop dji_camera3.service
         timeout 15 systemctl restart qmmf-server.service
         timeout 15 systemctl start dji_camera3.service
-    elif [ -f "$legacy" ]; then
-        remove_override "$legacy"
-        systemctl daemon-reload
-        timeout 15 systemctl restart dji_camera3.service
     fi
     exit 0
 fi
@@ -278,18 +295,17 @@ if ready; then
     fi
     exit 0
 fi
-[ ! -e "$runtime/armed" ] && [ ! -e "$runtime/pending" ]
+[ ! -e "$runtime/armed" ]
 camera_idle
-if [ -e "$conf" ]; then grep -qFx '# MagicAction5 D-Log' "$conf"; fi
-if [ -e "$legacy" ]; then grep -qFx '# MagicAction5 D-Log' "$legacy"; fi
+if [ -e "$conf" ]; then grep -qFx '# MagicAction5 video log' "$conf"; fi
 if [ "$mode" = boot ]; then
     [ "$(cat "$brightness")" -gt 0 ]
     mkdir "$attempted"
 fi
 mkdir -p "$(dirname "$conf")"
-systemd-run --quiet --unit=magicaction5-dlog-restore --on-active=105s --timer-property=AccuracySec=1s \
-    /bin/sh /data/magicaction5/dlog-runtime.sh recover
-systemctl is-active --quiet magicaction5-dlog-restore.timer
+systemd-run --quiet --unit=magicaction5-video-log-restore --on-active=105s --timer-property=AccuracySec=1s \
+    /bin/sh /data/magicaction5/video-log-runtime.sh recover
+systemctl is-active --quiet magicaction5-video-log-restore.timer
 timeout 12 systemctl stop dji_camera3.service
 timeout 15 systemctl stop qmmf-server.service
 if ! wait_for_released_camera_buffers; then
@@ -297,25 +313,24 @@ if ! wait_for_released_camera_buffers; then
     # original units. Re-read them before starting the existing modules.
     if [ "$mode" = boot ]; then systemctl daemon-reload; fi
     start_camera_apps
-    systemctl stop magicaction5-dlog-restore.timer
+    systemctl stop magicaction5-video-log-restore.timer
     exit 1
 fi
 rm -f "$runtime/ready" "$runtime/clog2-ready"
 write_override
-remove_override "$legacy"
 systemctl daemon-reload
 start_camera_apps
 for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
     if ready; then
         if ready_stays_live; then
-            systemctl stop magicaction5-dlog-restore.timer
+            systemctl stop magicaction5-video-log-restore.timer
             exit 0
         fi
         break
     fi
     sleep 1
 done
-systemctl stop magicaction5-dlog-restore.timer
+systemctl stop magicaction5-video-log-restore.timer
 flock -u 9
-systemctl start magicaction5-dlog-restore.service
+systemctl start magicaction5-video-log-restore.service
 exit 1

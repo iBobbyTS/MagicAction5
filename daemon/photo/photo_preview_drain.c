@@ -170,7 +170,7 @@ static bool recover_photo_preview(int dir, unsigned pid)
     snprintf(expected, sizeof(expected), "%u", pid);
     snprintf(unit, sizeof(unit), "--unit=magicaction5-preview-recover-%u", pid);
     char *args[] = {"timeout", "-k", "1", "2", "/usr/bin/systemd-run", "--quiet", "--no-block",
-                    unit, "/bin/sh", "/data/magicaction5/dlog-runtime.sh", "preview-recover", expected, NULL};
+                    unit, "/bin/sh", "/data/magicaction5/video-log-runtime.sh", "preview-recover", expected, NULL};
     char *env[] = {"PATH=/bin:/usr/bin", NULL};
     pid_t child;
     if (posix_spawn(&child, "/usr/bin/timeout", NULL, NULL, args, env))

@@ -242,7 +242,7 @@ int ml_ui_prepare(int front_only) {
     }
     prepare_parameter_options();
     prepare_video_color_list();
-    prepare_raw_format();
+    prepare_photo_format();
     prepare_param_style();
     return 0;
 }
@@ -276,7 +276,7 @@ static void inspect_param(int32_t *changed) {
         }
     }
     int photo=visible && is_normal_photo(),video=visible && profile>=0;
-    inspect_raw_format(p,photo,changed);
+    inspect_photo_format(p,photo,changed);
     atomic_store(&ml_status.photo_mode,photo);
     inspect_interval_cards(p,photo,video,changed);
 }

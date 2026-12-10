@@ -161,7 +161,7 @@ void ml_request_video_color(int selection) {
 static int send_daemon(const char *command,int wait_for_ack) {
     int fd=socket(AF_UNIX,SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
     if(fd<0)return 0;
-    struct sockaddr_un server={.sun_family=AF_UNIX,.sun_path=ML_DAEMON_DIR "/enable.sock"};
+    struct sockaddr_un server={.sun_family=AF_UNIX,.sun_path=ML_DAEMON_DIR "/command.sock"};
     int sent=0;
     struct sockaddr_un local={.sun_family=AF_UNIX};
     if((!wait_for_ack || !bind(fd,(struct sockaddr *)&local,sizeof(local.sun_family))) &&
@@ -216,7 +216,7 @@ static void *report_worker(void *unused) {
             "\"native_items\":%d,\"w\":%d,\"h\":%d,\"control\":%d,\"touch_hits\":%d,\"cmd_result\":%d,"
             "\"error\":%d,\"running\":%d,\"frames\":%d,\"interval\":%d,\"interval_idx\":%d,"
             "\"param\":%d,\"pclicks\":%d,\"shutter\":%d,\"enabled\":%d,\"nextus\":%ld,\"photo\":%d,"
-            "\"dlog_ready\":%d,\"dlog_active\":%d,\"dlog_menu\":%d,\"clog2_ready\":%d,\"log_preview\":%d,"
+            "\"video_log_ready\":%d,\"video_color_active\":%d,\"video_color_menu\":%d,\"clog2_ready\":%d,\"log_preview\":%d,"
             "\"bracket_hook\":%d,\"bracket\":%d,\"bracket_running\":%d,\"bracket_frames\":%d,\"bracket_result\":%d,\"burst_blocked\":%d,"
             "\"live_ready\":%d,\"live_photo\":%d,\"live_blocked\":%d,\"native_heif_ready\":%d,\"native_heif\":%d,\"photo_hdr\":%d}\n",
             (long)getpid(),atomic_load(&attached),atomic_load(&ml_status.callback_ticks),
@@ -292,14 +292,14 @@ static void *report_worker(void *unused) {
         int ready=access(ML_LOG_RUNTIME "ready",R_OK)==0;
         if(!front_display) {
             if(!video_color_boot_requested && !ready && atomic_load(&ml_status.root_ready) &&
-               access("/data/magicaction5/dlog.enabled",F_OK)==0 &&
-               access("/run/magicaction5-dlog-attempted",F_OK)!=0) {
+               access("/data/magicaction5/video-log.enabled",F_OK)==0 &&
+               access("/run/magicaction5-video-log-attempted",F_OK)!=0) {
                 char brightness[24];
                 if(read_small("/sys/class/backlight/panel0-backlight/brightness",brightness,sizeof(brightness))>0 &&
                    atoi(brightness)>0) {
                     video_color_boot_requested=1;
-                    (void)system("systemd-run --quiet --no-block --unit=magicaction5-dlog-boot "
-                                 "/bin/sh /data/magicaction5/dlog-runtime.sh boot");
+                    (void)system("systemd-run --quiet --no-block --unit=magicaction5-video-log-boot "
+                                 "/bin/sh /data/magicaction5/video-log-runtime.sh boot");
                 }
             }
         }
@@ -365,9 +365,9 @@ static void *report_worker(void *unused) {
         int selection=atomic_load(&ml_status.video_color_request);
         if(selection && ready) {
             char command[24];
-            if(selection==ML_COLOR_DLOG)snprintf(command,sizeof(command),"dlog on");
-            else if(selection==ML_COLOR_CLOG2)snprintf(command,sizeof(command),"dlog clog2");
-            else snprintf(command,sizeof(command),"dlog %d",-selection-1);
+            if(selection==ML_COLOR_DLOG)snprintf(command,sizeof(command),"video-color dlog");
+            else if(selection==ML_COLOR_CLOG2)snprintf(command,sizeof(command),"video-color clog2");
+            else snprintf(command,sizeof(command),"video-color %d",-selection-1);
             if(send_daemon(command,1)) {
                 /* The ACK follows the marker update. A missing reply still
                    falls back to reading the current marker and periodic polling. */
@@ -375,13 +375,13 @@ static void *report_worker(void *unused) {
                 atomic_compare_exchange_strong(&ml_status.video_color_request,&selection,0);
             }
         } else if(!front_display) {
-            int saved=access("/data/magicaction5/dlog-selection.json",R_OK)==0;
+            int saved=access("/data/magicaction5/video-color-selection.json",R_OK)==0;
             if(!ready || !atomic_load(&ml_status.video_color_eligible) || (active!=ML_COLOR_STOCK)==saved) {
                 video_color_restore_requested=0;
             } else if(!video_color_restore_requested) {
                 char brightness[24];
                 if(read_small("/sys/class/backlight/panel0-backlight/brightness",brightness,sizeof(brightness))>0 &&
-                   atoi(brightness)>0 && send_daemon("dlog restore",0))
+                   atoi(brightness)>0 && send_daemon("video-color restore",0))
                     video_color_restore_requested=1;
             }
         }

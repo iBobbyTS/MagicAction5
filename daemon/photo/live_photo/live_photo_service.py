@@ -117,7 +117,7 @@ def stage_live_photo(source, spool, timing):
     result = container / label
     if result.exists() or result.is_symlink():
         raise FileExistsError(result)
-    with tempfile.TemporaryDirectory(prefix=".ml-", dir=container) as temporary:
+    with tempfile.TemporaryDirectory(prefix=".magicaction5-live-photo-", dir=container) as temporary:
         scratch = Path(temporary)
         movie = scratch / "source.mov"
         completed = subprocess.run([str(MUX), str(spool), str(movie)], check=True,

@@ -51,7 +51,7 @@ DIRECT_METADATA = NATIVE / "direct-metadata.jsonl"
 DIRECT_APP = NATIVE / "direct-app"
 DIRECT_REFRESH = NATIVE / "direct-refresh"
 DIRECT_FRAME_LAYOUT = struct.Struct("<QII")
-DISK_FRAME = Path("/mnt/media_rw/emulated/.ml-native-snapshot/frame.nv12")
+DISK_FRAME = Path("/mnt/media_rw/emulated/.magicaction5-photo-spool/frame.nv12")
 DIRECT_RAW = DISK_FRAME.with_name("direct.raw16")
 DIRECT_RAW_FRAME = NATIVE / "direct-raw.frame"
 DIRECT_GAIN = NATIVE / "direct-gain.bin"
@@ -844,7 +844,7 @@ def publish_native_still(frame, output, dimensions, metadata, *,
         if not stat.S_ISREG(original.st_mode) or not original.st_size:
             raise ValueError("HEIC 拍摄元数据尚未写完")
         descriptor = "exif-fd" if source_jpeg else "tiff-fd"
-        with tempfile.TemporaryDirectory(prefix=".ml-heic-", dir=output.parent) as directory:
+        with tempfile.TemporaryDirectory(prefix=".magicaction5-heic-", dir=output.parent) as directory:
             stage = Path(directory) / "still.HEIC"
             arguments = [sys.executable, "-I", "-B", str(WORKER), f"{pixel_format.lower()}-fd:{raw}",
                          str(stage), str(PACKER), str(width), str(height), f"{descriptor}:{reference}"]
@@ -939,7 +939,7 @@ def unpack_native_frame(native, destination, expected):
 
 def stage_native_frame(source, dimensions, packed):
     directory = tempfile.TemporaryDirectory(
-        prefix=".ml-heic-frame-", dir=DISK_FRAME.parent if packed == 2 else source.parent)
+        prefix=".magicaction5-heic-frame-", dir=DISK_FRAME.parent if packed == 2 else source.parent)
     try:
         frame = Path(directory.name) / "frame.nv12"
         fd = os.open(READY, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -1086,7 +1086,7 @@ def publish_direct_dng(output, dimensions, record, exif_fields, raw_result):
             if disk_mount_id(folder) == mount:
                 publish_staged_still(DIRECT_RAW, folder, output.name)
             else:
-                with tempfile.TemporaryDirectory(prefix=".ml-dng-", dir=output.parent) as temporary:
+                with tempfile.TemporaryDirectory(prefix=".magicaction5-dng-", dir=output.parent) as temporary:
                     stage = Path(temporary) / "still.DNG"
                     with stage.open("xb") as stream:
                         shutil.copyfileobj(raw, stream, length=256 * 1024)
@@ -1209,7 +1209,7 @@ def save_direct_burst(mode, started, log):
     spec = [str(PACKER), str(width), str(height), str(count)]
     if storage == 2:
         spec.append("raw")
-    with tempfile.TemporaryDirectory(prefix=".ml-burst-", dir=DISK_FRAME.parent) as work:
+    with tempfile.TemporaryDirectory(prefix=".magicaction5-burst-", dir=DISK_FRAME.parent) as work:
         scratch = Path(work)
         compact = storage == 2 and ((width > 4000 and count >= 6) or (width <= 4000 and count == 30))
         if compact:
@@ -1340,7 +1340,7 @@ def publish_direct_burst(args, spec, scratch, frames, log, *, raw, dimensions):
             raise ValueError("HEIC 连拍目标文件已存在或目录发生变化")
         with frame.with_suffix(".tiff").open("xb") as exif:
             exif.write(capture_result_tiff(record))
-    with tempfile.TemporaryDirectory(prefix=".ml-heic-", dir=parent) as destination:
+    with tempfile.TemporaryDirectory(prefix=".magicaction5-heic-", dir=parent) as destination:
         run_burst_worker(args + ["--pack-burst-tiles", str(scratch), destination, *spec], scratch)
         stage = Path(destination)
         if raw is not None:

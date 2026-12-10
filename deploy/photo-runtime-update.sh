@@ -8,7 +8,7 @@ lib="$root/libmagicaction5_photo_app.so"
 candidate=$lib.candidate
 sensor="$root/libmagicaction5_qmmf_capture.so"
 replace_sensor=${1:-0}
-timer=magicaction5-live-update-restore
+timer=magicaction5-photo-runtime-update-restore
 check_idle() {
     timeout 4 /usr/bin/python3 -I -B "$root/camera_control.py" --check-idle
 }
@@ -16,7 +16,7 @@ buffers_ready() {
     available=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)
     contiguous=$(awk '/^CmaFree:/ { print $2 }' /proc/meminfo)
     [ "$available" -ge 1700000 ] &&
-        { [ "$contiguous" -ge 131072 ] || /bin/sh "$root/dlog-runtime.sh" camera-dma-released; }
+        { [ "$contiguous" -ge 131072 ] || /bin/sh "$root/video-log-runtime.sh" camera-dma-released; }
 }
 start_apps() {
     timeout 15 systemctl start "$recorder"
@@ -81,7 +81,7 @@ if [ "$replace_sensor" = 1 ]; then
     cp "$sensor" "$sensor_backup"
     chmod 755 "$sensor_backup"
 fi
-backup=$(mktemp "$root/.live-photo-restore.XXXXXX")
+backup=$(mktemp "$root/.photo-app-restore.XXXXXX")
 cp "$lib" "$backup"
 chmod 755 "$backup"
 systemd-run --quiet --unit="$timer" --on-active=95s --timer-property=AccuracySec=1s \

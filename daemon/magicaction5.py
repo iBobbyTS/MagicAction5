@@ -1,11 +1,9 @@
 #!/usr/bin/python3
 """Serialize camera commands and schedule interval captures.
 
-/run/magicaction5/enable.sock carries one ASCII command per datagram. The socket
-name, the b"0"/b"1" enable requests and the legacy cmd file are retained for
-older GUIs and diagnostics. A bound enable sender receives b"ack" after status
-has been published or the request declined. While idle, the worker keeps no
-Binder connection, so it does not interfere with power-off.
+/run/magicaction5/command.sock carries one ASCII command per datagram. The GUI
+receives b"ack" after a setting is processed, then reads the resulting state.
+While idle, the worker closes its Binder connection to allow power-off.
 """
 import json
 import os
@@ -90,8 +88,13 @@ def main():
 def run(control_sock):
     cfg = {"interval": 5, "enabled": 0, "computational_photo": 0, "live_photo": 0}
     try:
-        cfg.update(json.load(open(CFG_DIR + "/config.json")))
-    except Exception:
+        with open(CFG_DIR + "/config.json") as stream:
+            stored = json.load(stream)
+        if isinstance(stored, dict):
+            for key in cfg:
+                if key in stored:
+                    cfg[key] = stored[key]
+    except (OSError, ValueError):
         pass
     interval = cfg["interval"]
     photo = PhotoSession(cfg, log)
@@ -115,9 +118,7 @@ def run(control_sock):
     def save_cfg():
         cfg["interval"], cfg["enabled"] = interval, int(photo.interval_enabled)
         cfg["computational_photo"] = int(photo.bracket_requested)
-        cfg.pop("bracket_enabled", None)
         cfg["live_photo"] = int(photo.live_requested)
-        cfg.pop("heif", None)
         with open(CFG_DIR + "/config.json.tmp", "w") as f:
             json.dump(cfg, f)
         os.replace(CFG_DIR + "/config.json.tmp", CFG_DIR + "/config.json")
@@ -191,7 +192,7 @@ def run(control_sock):
     fps_sync_deadline = fps_sync_retry = 0.0
     while True:
         now = time.monotonic()
-        cmd, reply_peer = receive_command(control_sock, RUN)
+        cmd, reply_peer = receive_command(control_sock)
         if cmd.startswith("interval "):
             try:
                 v = int(cmd.split()[1])
@@ -200,17 +201,13 @@ def run(control_sock):
                     save_cfg()
             except ValueError:
                 pass
-        elif (cmd in ("enable", "enable 1", "bracket-enable 1", "live-enable 0", "live-enable 1")
+        elif (cmd in ("enable 1", "bracket-enable 1", "live-enable 0", "live-enable 1")
               and native_heif_busy()):
             log("HEIC: 上一张照片还在写入")
         # GUI 状态轮询有延迟；运行中的配置变更由 daemon 最终拒绝。
-        elif cmd.startswith("enable") and not running:
+        elif cmd in ("enable 0", "enable 1") and not running:
             try:
-                chosen = int(cmd.split()[1]) != 0
-            except (ValueError, IndexError):
-                chosen = not photo.interval_enabled
-            try:
-                photo.set_interval(cam, chosen)
+                photo.set_interval(cam, cmd.endswith("1"))
                 state["enabled"] = photo.interval_enabled
                 save_cfg()
             except (OSError, RuntimeError, ValueError) as exc:
@@ -255,16 +252,14 @@ def run(control_sock):
                 cam.close()
                 sync_live()
             publish(running, frames, interval, "就绪", photo.interval_enabled, profile=profile, profile_at=profile_at)
-        elif (cmd in ("photo-heif 0", "photo-heif 1", "photo-heif 2",
-                      "photo-format 0", "photo-format 1", "photo-format 2", "photo-format 3", "photo-format 4")
+        elif (cmd in ("photo-format 0", "photo-format 1", "photo-format 2", "photo-format 3", "photo-format 4")
               and not running and not photo.bracket_requested):
-            selected = int(cmd[-1]) if cmd.startswith("photo-format ") else None
-            requested = int(cmd[-1]) if selected is None else {1: 1, 4: 2}.get(selected, 0)
+            selected = int(cmd[-1])
             try:
-                if selected is not None and not native_heif_busy():
+                if not native_heif_busy():
                     photo_format_target = selected
                     publish(running, frames, interval, "就绪", photo.interval_enabled, profile=profile, profile_at=profile_at)
-                photo.set_format(cam, selected, requested)
+                photo.set_format(cam, selected)
                 sync_heif()
                 save_cfg()
             except (OSError, RuntimeError, ValueError) as exc:
@@ -319,11 +314,10 @@ def run(control_sock):
                 fps_sync_retry, fps_sync_deadline = now + 0.35, now + 3.0
             except (ValueError, IndexError):
                 pass
-        elif (cmd == "dlog" or cmd.startswith("dlog ")) and not running:
+        elif cmd.startswith("video-color ") and not running:
             try:
                 if cam.connect():
-                    selection = cmd[5:] if cmd.startswith("dlog ") else "toggle"
-                    select_video_color(cam, selection, CFG_DIR)
+                    select_video_color(cam, cmd.split(" ", 1)[1], CFG_DIR)
             except (OSError, ValueError, RuntimeError) as exc:
                 log("%s: %s" % (cmd, exc))
             finally:

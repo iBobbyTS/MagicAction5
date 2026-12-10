@@ -16,7 +16,7 @@ color=../daemon/video/color
 rate=../daemon/video/frame_rate
 
 "$ZIG" cc -target aarch64-linux-gnu.2.35 -O2 -fPIC -fvisibility=hidden -shared \
-    -o libmagicaction5_gui.so plugin.c ui.c ui_interval.c ui_bracket.c ui_raw.c ui_video_color.c ui_video_fps.c ui_log_preview.c sha256.c -ldl
+    -o libmagicaction5_gui.so plugin.c ui.c ui_interval.c ui_bracket.c ui_photo_format.c ui_video_color.c ui_video_fps.c ui_log_preview.c sha256.c -ldl
 echo "built: $(pwd)/libmagicaction5_gui.so"
 "$ZIG" cc -target aarch64-linux-gnu.2.35 -O3 -fPIC -shared \
     -o ../daemon/libmagicaction5_video_log_native.so "$color/video_log_native.c" -ldl -lm -pthread

@@ -48,9 +48,9 @@ static int plain_heif_carrier(int format) {
         (atomic_load(&ml_status.photo_hdr) || atomic_load(&ml_status.photo_hdr_request)==1));
 }
 
-static void paint_raw_format(int selected,int32_t *changed);
+static void paint_photo_format(int selected,int32_t *changed);
 
-static void raw_format_update(void *button) {
+static void photo_format_update(void *button) {
     parameter_ew.update(button);
     if(button!=format_button)return;
     /* The stock observer invalidates the card on a carrier change. Repaint
@@ -59,10 +59,10 @@ static void raw_format_update(void *button) {
     int pending=pending_photo_format();
     if(atomic_load(&ml_status.native_heif_ready) && pending>=0 && pending<5)
         overlay=photo_format_overlays[pending];
-    if(overlay)paint_raw_format(overlay,NULL);
+    if(overlay)paint_photo_format(overlay,NULL);
 }
 
-static void prepare_raw_format_update(void) {
+static void prepare_photo_format_update(void) {
     /* The front and rear executable fingerprints have already been verified.
        The two Embedded Wizard class tables use the same UpdateViewState slot. */
     long page_size=sysconf(_SC_PAGESIZE);
@@ -72,14 +72,14 @@ static void prepare_raw_format_update(void) {
     uintptr_t address=(uintptr_t)slot;
     void *page=(void *)(address-address%(uintptr_t)page_size);
     if(mprotect(page,(size_t)page_size,PROT_READ|PROT_WRITE))return;
-    *slot=raw_format_update;
+    *slot=photo_format_update;
     if(mprotect(page,(size_t)page_size,PROT_READ)) {
         *slot=parameter_ew.update;
         (void)mprotect(page,(size_t)page_size,PROT_READ);
     }
 }
 
-void prepare_raw_format(void) {
+void prepare_photo_format(void) {
 #define FORMAT_SYMBOL(field,name) do {void *p=dlsym(RTLD_DEFAULT,name); if(!p)return; memcpy(&format_ew.field,&p,sizeof(p));} while(0)
     FORMAT_SYMBOL(variant_string,"EwGetVariantOfString");
     FORMAT_SYMBOL(raw_label,"Stringssid_image_photo_format_raw");
@@ -90,7 +90,7 @@ void prepare_raw_format(void) {
     FORMAT_SYMBOL(pressed,"ImageSettingDynamicTextBtn_OnSetPressed");
 #undef FORMAT_SYMBOL
     format_ew.ready=parameter_ew.ready;
-    if(format_ew.ready)prepare_raw_format_update();
+    if(format_ew.ready)prepare_photo_format_update();
 }
 static void *photo_format_option(void) {
     if(!format_ew.ready)return NULL;
@@ -203,7 +203,7 @@ void disarm_raw_format(void) {
     /* Even if unlink or the mutex fails, releasing the owner invalidates the gate. */
     forget_raw_owner();
 }
-static void paint_raw_format(int selected,int32_t *changed) {
+static void paint_photo_format(int selected,int32_t *changed) {
     if(!format_button)return;
     if(selected) {
         void *view=(char *)format_button+DTBTN_VALUE;
@@ -223,14 +223,14 @@ static void paint_raw_format(int selected,int32_t *changed) {
         if(changed)*changed=1;
     }
 }
-static void raw_format_release(void *self,void *sender) {
+static void photo_format_release(void *self,void *sender) {
     if(self!=format_button || !self)return;
     const char *button=self;
     void *option=photo_format_option();
     if(!is_normal_photo() || pointer_at(self,VIEW_PARENT)!=format_panel
        || pointer_at(self,DTBTN_CHOICE)!=option || !supported_format(option) || int_at(self,FORMAT_BEHAVIOR)) {
         disarm_raw_format();
-        paint_raw_format(0,NULL);
+        paint_photo_format(0,NULL);
         format_ew.release(self,sender);
         return;
     }
@@ -245,7 +245,7 @@ static void raw_format_release(void *self,void *sender) {
     int dir=raw_directory();
     if(dir<0) {
         disarm_raw_format();
-        paint_raw_format(0,NULL);
+        paint_photo_format(0,NULL);
         format_ew.release(self,sender);
         return;
     }
@@ -264,7 +264,7 @@ static void raw_format_release(void *self,void *sender) {
                && atomic_load(&ml_status.photo_hdr_request)<0) {
                 int next=(current+1)%5;
                 ml_request_photo_format(next);
-                paint_raw_format(photo_format_overlays[next],NULL);
+                paint_photo_format(photo_format_overlays[next],NULL);
             }
             close(guard);
             close(dir);
@@ -276,19 +276,19 @@ static void raw_format_release(void *self,void *sender) {
             /* Revoke first, even when this screen didn't create the gate. */
             if(forget_raw_preference() && !unlinkat(dir,"selected",0)) {
                 forget_raw_owner();
-                paint_raw_format(0,NULL);
+                paint_photo_format(0,NULL);
                 native_release=(format==FORMAT_JPEG_RAW);
             }
         } else if(state==0 && !format_shows_raw) {
             if(format==FORMAT_JPEG_RAW && raw_peer_ready(dir) && raw_compactor_online(dir)
                && format_ew.variant_string(format_ew.raw_label) && arm_raw_format(dir)) {
-                if(remember_raw_format())paint_raw_format(1,NULL);
+                if(remember_raw_format())paint_photo_format(1,NULL);
                 else {
                     (void)unlinkat(dir,"selected",0);
                     forget_raw_owner();
                 }
             } else native_release=forget_raw_preference();
-        } else if(state==0)paint_raw_format(0,NULL); /* A tap on a stale RAW label cannot re-arm. */
+        } else if(state==0)paint_photo_format(0,NULL); /* A tap on a stale RAW label cannot re-arm. */
         if(native_release)format_ew.release(self,sender);
         close(guard);
     }
@@ -300,15 +300,15 @@ void unhook_format_button(void) {
     void *slot_address=(char *)format_button+FORMAT_TOUCH+TOUCH_RELEASE_SLOT;
     AcSlot slot;
     memcpy(&slot,slot_address,sizeof(slot));
-    if(slot.object==format_button && slot.method==raw_format_release) {
+    if(slot.object==format_button && slot.method==photo_format_release) {
         slot.method=format_ew.release;
         memcpy(slot_address,&slot,sizeof(slot));
     }
-    paint_raw_format(0,NULL);
+    paint_photo_format(0,NULL);
     ew.unlock(format_button);
     format_button=format_panel=NULL;
 }
-void inspect_raw_format(void *p,int visible,int32_t *changed) {
+void inspect_photo_format(void *p,int visible,int32_t *changed) {
     if(!format_ew.ready)return;
     int photo=visible || is_normal_photo();
     void *option=photo?photo_format_option():NULL,*candidate=NULL;
@@ -364,7 +364,7 @@ void inspect_raw_format(void *p,int visible,int32_t *changed) {
         if(slot.object==candidate && slot.method==format_ew.release) {
             ew.lock(candidate);
             format_button=candidate;format_panel=p;
-            slot.method=raw_format_release;
+            slot.method=photo_format_release;
             memcpy(slot_address,&slot,sizeof(slot));
         }
     }
@@ -376,5 +376,5 @@ void inspect_raw_format(void *p,int visible,int32_t *changed) {
         int pending=pending_photo_format();
         if(pending>=0 && pending<5)overlay=photo_format_overlays[pending];
     }
-    paint_raw_format(overlay,changed);
+    paint_photo_format(overlay,changed);
 }

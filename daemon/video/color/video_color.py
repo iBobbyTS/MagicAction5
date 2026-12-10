@@ -3,12 +3,9 @@ import json
 import os
 import tempfile
 
-if __package__:
-    from ..frame_rate.integer_fps_profiles import integer_mode_selected, video_rate_variant
-else:
-    from integer_fps_profiles import integer_mode_selected, video_rate_variant
+from ..frame_rate.integer_fps_profiles import integer_mode_selected, video_rate_variant
 
-VIDEO_LOG_RUNTIME = "/run/magicaction5-dlog"
+VIDEO_LOG_RUNTIME = "/run/magicaction5-video-log"
 LOG_CARRIER_FORMAT = bytes.fromhex("1006000000")
 LOG_CARRIER = (61, LOG_CARRIER_FORMAT)
 _LOG_CARRIER_FORMATS = (LOG_CARRIER_FORMAT, video_rate_variant(LOG_CARRIER_FORMAT, True))
@@ -21,13 +18,9 @@ def read_video_color_selection(path):
             value = json.load(f)
     except FileNotFoundError:
         return None
-    if isinstance(value, list) and len(value) == 2:
-        profile = "on"
-        color, format_hex = value
-    elif isinstance(value, list) and len(value) == 3 and value[0] == "clog2":
-        profile, color, format_hex = value
-    else:
+    if not isinstance(value, list) or len(value) != 3 or value[0] not in ("dlog", "clog2"):
         raise ValueError("Invalid saved video color")
+    profile, color, format_hex = value
     if type(color) is not int or color not in STOCK_VIDEO_COLORS or not isinstance(format_hex, str):
         raise ValueError("Invalid saved video color")
     video_format = bytes.fromhex(format_hex)
@@ -46,8 +39,7 @@ def save_video_color_selection(path, selection):
     with tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(path), delete=False) as f:
         staged = f.name
         try:
-            value = selection[1:] if selection[0] == "on" else selection
-            json.dump(value, f, separators=(",", ":"))
+            json.dump(selection, f, separators=(",", ":"))
             f.flush()
             os.fsync(f.fileno())
             os.replace(staged, path)
@@ -59,18 +51,16 @@ def save_video_color_selection(path, selection):
 def select_video_color(camera, selection, config_dir):
     ready = os.path.join(VIDEO_LOG_RUNTIME, "ready")
     armed = os.path.join(VIDEO_LOG_RUNTIME, "armed")
-    saved_path = os.path.join(config_dir, "dlog-selection.json")
+    saved_path = os.path.join(config_dir, "video-color-selection.json")
     with open(ready) as f:
         pid = int(f.read().strip())
     if pid <= 1 or os.readlink(f"/proc/{pid}/exe") != "/usr/bin/qmmf-server":
-        raise RuntimeError("D-Log recorder unavailable")
+        raise RuntimeError("Video Log recorder unavailable")
     before = camera.video_settings()
     previous = read_video_color_selection(armed)
     saved = read_video_color_selection(saved_path)
     integer = integer_mode_selected()
     active = previous is not None and before[0] == LOG_CARRIER[0] and before[1] in _LOG_CARRIER_FORMATS
-    if selection == "toggle":  # 已安装旧版 GUI 仍可使用
-        selection = str(previous[1]) if active else "on"
     if selection == "restore":
         if active or saved is None:
             return
@@ -79,7 +69,7 @@ def select_video_color(camera, selection, config_dir):
     else:
         restore = previous[1:] if active else (before[0], before[1].hex())
 
-    if selection in ("on", "clog2"):
+    if selection in ("dlog", "clog2"):
         after = (LOG_CARRIER[0], video_rate_variant(LOG_CARRIER[1], integer))
         desired = (selection, *restore)
         if selection == "clog2" and not os.path.isfile(os.path.join(VIDEO_LOG_RUNTIME, "clog2-ready")):

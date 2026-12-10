@@ -182,7 +182,8 @@ reload_rear_gui() {
 echo "== 1/5 build GUI and recording color profiles"
 ( cd ../gui && ./build.sh )
 if [ "$MODE" = --photo-runtime-only ]; then
-    adb -s "$SER" shell 'test -f /data/magicaction5/libmagicaction5_photo_app.so &&
+    adb -s "$SER" shell 'test -S /run/magicaction5/command.sock &&
+        test -f /data/magicaction5/libmagicaction5_photo_app.so &&
         systemctl is-active --quiet magicaction5.service' || {
         echo 'Run a full MagicAction5 deployment before using a partial update' >&2
         exit 1
@@ -192,13 +193,14 @@ if [ "$MODE" = --photo-runtime-only ]; then
     install_capture_daemon
     install_payload ../daemon/libmagicaction5_heif.so /data/magicaction5/libmagicaction5_heif.so 755
     install_payload ../daemon/magicaction5-live-mux /data/magicaction5/magicaction5-live-mux 755
-    install_payload video-log-runtime.sh /data/magicaction5/dlog-runtime.sh
+    install_payload video-log-runtime.sh /data/magicaction5/video-log-runtime.sh
     update_photo_runtime
     adb -s "$SER" shell 'systemctl try-restart magicaction5-preview.service magicaction5.service'
     exit 0
 fi
 if [ "$MODE" = --rear-gui-only ]; then
-    adb -s "$SER" shell 'grep -qF "\"control\": 1" /run/magicaction5/status.json' || {
+    adb -s "$SER" shell 'test -S /run/magicaction5/command.sock &&
+        grep -qF "\"control\": 1" /run/magicaction5/status.json' || {
         echo 'Run a full deployment once to install the shared command socket' >&2
         exit 1
     }
@@ -232,7 +234,7 @@ adb -s "$SER" shell -T '/usr/bin/python3 -I -B - --check-device' < ../daemon/pho
 gui_config check
 video_log_hash=$(shasum -a 256 ../daemon/libmagicaction5_video_log_native.so | cut -d' ' -f1)
 if ! adb -s "$SER" shell "sha256sum /data/magicaction5/libmagicaction5_video_log_native.so 2>/dev/null | grep -q '^$video_log_hash '"; then
-    adb -s "$SER" shell 'test ! -e /run/magicaction5-dlog/armed && test ! -e /run/magicaction5-dlog/pending' || {
+    adb -s "$SER" shell 'test ! -e /run/magicaction5-video-log/armed' || {
         echo 'Select a stock color before replacing the loaded recording color library' >&2
         exit 1
     }
@@ -257,8 +259,8 @@ fi
 install_payload ../daemon/libmagicaction5_qmmf_capture.so "$qmmf_capture" 755
 install_payload ../daemon/libmagicaction5_integer_video.so /data/magicaction5/libmagicaction5_integer_video.so 755
 install_payload ../daemon/libmagicaction5_video_log_native.so /data/magicaction5/libmagicaction5_video_log_native.so 755
-install_payload video-log-runtime.sh /data/magicaction5/dlog-runtime.sh
-install_payload photo-app-runtime.sh /data/magicaction5/live-photo-runtime.sh
+install_payload video-log-runtime.sh /data/magicaction5/video-log-runtime.sh
+install_payload photo-app-runtime.sh /data/magicaction5/photo-app-runtime.sh
 install_payload integer-fps-runtime.sh /data/magicaction5/integer-fps-runtime.sh
 install_payload ../daemon/magicaction5.service /etc/systemd/system/magicaction5.service
 install_payload ../daemon/magicaction5-preview.service /etc/systemd/system/magicaction5-preview.service
@@ -271,8 +273,8 @@ adb -s "$SER" shell 'systemctl daemon-reload &&
 adb -s "$SER" shell 'set -e; umask 077; p=/data/magicaction5/preview-compaction.enabled;
     test ! -L "$p"; if [ -e "$p" ]; then test -f "$p"; else : > "$p"; fi;
     systemctl restart magicaction5-preview.service; systemctl is-active --quiet magicaction5-preview.service'
-adb -s "$SER" shell "sh /data/magicaction5/dlog-runtime.sh $video_log_start_mode"
-adb -s "$SER" shell 'sh /data/magicaction5/live-photo-runtime.sh start'
+adb -s "$SER" shell "sh /data/magicaction5/video-log-runtime.sh $video_log_start_mode"
+adb -s "$SER" shell 'sh /data/magicaction5/photo-app-runtime.sh start'
 adb -s "$SER" shell 'sh /data/magicaction5/integer-fps-runtime.sh start'
 adb -s "$SER" shell 'set -e
     p=/data/magicaction5/native-heif.enabled
@@ -297,7 +299,7 @@ adb -s "$SER" shell 'set -e
     echo "Native HEIC did not become ready" >&2
     exit 1'
 adb -s "$SER" shell 'set -e;
-    umask 077; p=/data/magicaction5/dlog.enabled;
+    umask 077; p=/data/magicaction5/video-log.enabled;
     test ! -L "$p"; if [ -e "$p" ]; then test -f "$p"; else : > "$p"; fi'
 
 echo "== 5/5 reload both displays"

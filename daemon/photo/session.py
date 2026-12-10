@@ -173,21 +173,16 @@ class PhotoSession:
                 raise RuntimeError("HDR 未接入照片 RAW 管线")
             set_hdr_output_mode(self.heic if enabled else 0)
 
-    def set_format(self, camera, selected, requested):
+    def set_format(self, camera, selected):
         if native_heif_busy():
             raise RuntimeError("上一张照片还在写入")
-        if requested == 0 and selected is None and direct_app_geometry() is None:
-            disable_native_heif()
-            self.heic = 0
-            return
+        requested = {1: 1, 4: 2}.get(selected, 0)
         if self.interval_enabled:
             raise RuntimeError("HEIC 需要空闲的普通照片模式")
         if requested and not native_heif_ready():
             raise RuntimeError("HEIC 未压缩取帧模块未就绪")
-        with self.change_pipeline(camera) as (previous, _):
-            storage = previous if selected is None else (2 if selected in (2, 3) else 1)
-            if requested:
-                storage = requested
+        with self.change_pipeline(camera):
+            storage = requested or (2 if selected in (2, 3) else 1)
             single = self.single_shot()
             selected_hdr = requested and self.hdr_requested and single
             if selected_hdr:
@@ -206,7 +201,7 @@ class PhotoSession:
                     settle(camera, camera.picture_storage_format, camera.set_picture_storage_format, storage)
             refresh_native_heif_preview(camera)
             set_hdr_output_mode(requested if selected_hdr else 0)
-            if selected is not None and selected != 2:
+            if selected != 2:
                 RAW_PREFERENCE.unlink(missing_ok=True)
 
         self.heic = requested

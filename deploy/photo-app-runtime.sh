@@ -4,11 +4,11 @@ set -eu
 mode=${1:-start}
 unit=dji_camera3.service
 dir=/etc/systemd/system/$unit.d
-conf=$dir/96-magic-action5-live-photo.conf
-marker='# MagicAction5 Live Photo'
+conf=$dir/96-magic-action5-photo-app.conf
+marker='# MagicAction5 photo app'
 lib="/data/magicaction5/libmagicaction5_photo_app.so"
 runtime=/run/magicaction5-photo
-timer=magicaction5-live-photo-restore
+timer=magicaction5-photo-app-restore
 original=libdcam_hook.so:libqcom_adapter.so:libdcam_prod_hook.so
 
 test "$(getprop ro.product.name)" = qcs8550_ac204
@@ -42,7 +42,7 @@ if [ -e "$conf" ]; then
     grep -qFx "$marker" "$conf"
     if ready; then exit 0; fi
 fi
-sh /data/magicaction5/dlog-runtime.sh preflight
+sh /data/magicaction5/video-log-runtime.sh preflight
 timeout 5 /usr/bin/python3 -I -B /data/magicaction5/camera_control.py --check-idle
 test ! -e "$runtime/live.frames.tmp"
 pid=$(systemctl show -P MainPID "$unit")
@@ -54,7 +54,7 @@ esac
 mkdir -p "$dir"
 test ! -L "$dir" && test ! -L "$conf"
 systemd-run --quiet --unit="$timer" --on-active=55s --timer-property=AccuracySec=1s \
-    /bin/sh /data/magicaction5/live-photo-runtime.sh rollback
+    /bin/sh /data/magicaction5/photo-app-runtime.sh rollback
 systemctl is-active --quiet "$timer.timer"
 cat > "$conf.tmp" <<UNIT
 $marker
@@ -75,5 +75,5 @@ for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
     sleep 1
 done
 systemctl stop "$timer.timer"
-sh /data/magicaction5/live-photo-runtime.sh rollback
+sh /data/magicaction5/photo-app-runtime.sh rollback
 exit 1

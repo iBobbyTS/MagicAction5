@@ -213,7 +213,7 @@ class HeifJpegCleanupTest(unittest.TestCase):
                         self.assertEqual(jpeg.read_bytes(), b"original")
                         self.assertFalse(jpeg.with_suffix(".HEIC").exists())
                 self.assertEqual(raw.read_bytes(), b"raw")
-                self.assertFalse((root / ".ml-heic-carriers").exists())
+                self.assertFalse(any(path.is_dir() for path in root.iterdir()))
 
     def test_publishes_yuv_and_direct_tiff_without_a_jpeg_file(self):
         for pixel_format, verified in (("NV12", True), ("NV21", False), ("NV21", True)):

@@ -15,8 +15,8 @@
 #define ML_HEIF_BURST_HEADROOM ML_HEIF_NATIVE_DIR "burst.headroom"
 #define ML_HEIF_BURST_MAX 30
 #define ML_HEIF_BURST_RAW_DONE ML_HEIF_BURST_DIR "/raw.done"
-#define ML_HEIF_BURST_NV21_DIR "/mnt/media_rw/emulated/.ml-native-snapshot/.nv21-burst-"
-#define ML_HEIF_BURST_RAW_DIR "/mnt/media_rw/emulated/.ml-native-snapshot/.raw-burst-"
+#define ML_HEIF_BURST_NV21_DIR "/mnt/media_rw/emulated/.magicaction5-photo-spool/.nv21-burst-"
+#define ML_HEIF_BURST_RAW_DIR "/mnt/media_rw/emulated/.magicaction5-photo-spool/.raw-burst-"
 
 struct ml_heif_burst_plan {
     uint64_t wall_ns;

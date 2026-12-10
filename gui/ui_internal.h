@@ -116,8 +116,8 @@ void interval_debug_scan(int alive);
 void hide_panel(void);
 void interval_debug_tick(int command,int *dump_pending,int32_t *changed);
 
-void prepare_raw_format(void);
-void inspect_raw_format(void *p,int visible,int32_t *changed);
+void prepare_photo_format(void);
+void inspect_photo_format(void *p,int visible,int32_t *changed);
 void disarm_raw_format(void);
 void unhook_format_button(void);
 

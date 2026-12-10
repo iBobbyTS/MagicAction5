@@ -19,13 +19,20 @@ class EndOfInput(BaseException):
 
 
 class VideoColorTest(unittest.TestCase):
+    def test_rejects_unnamed_saved_log_profile(self):
+        with tempfile.TemporaryDirectory() as root:
+            saved = Path(root) / "video-color-selection.json"
+            saved.write_text('[61,"1006000000"]')
+            with self.assertRaisesRegex(ValueError, "Invalid saved video color"):
+                vc.read_video_color_selection(saved)
+
     def test_explicit_dlog_and_stock_selections(self):
         for current, saved, selection, expected, armed in (
-            ((61, vc.LOG_CARRIER_FORMAT), None, "on", vc.LOG_CARRIER, [61, "1006000000"]),
-            ((60, vc.LOG_CARRIER_FORMAT), [63, "0a06000000"], "on", vc.LOG_CARRIER, [60, "1006000000"]),
-            (vc.LOG_CARRIER, [61, "0a06000000"], "on", vc.LOG_CARRIER, [61, "0a06000000"]),
-            (vc.LOG_CARRIER, [61, "0a06000000"], "60", (60, bytes.fromhex("0a06000000")), None),
-            (vc.LOG_CARRIER, [60, "0a06000000"], "61", (61, bytes.fromhex("0a06000000")), None),
+            ((61, vc.LOG_CARRIER_FORMAT), None, "dlog", vc.LOG_CARRIER, ["dlog", 61, "1006000000"]),
+            ((60, vc.LOG_CARRIER_FORMAT), ["dlog", 63, "0a06000000"], "dlog", vc.LOG_CARRIER, ["dlog", 60, "1006000000"]),
+            (vc.LOG_CARRIER, ["dlog", 61, "0a06000000"], "dlog", vc.LOG_CARRIER, ["dlog", 61, "0a06000000"]),
+            (vc.LOG_CARRIER, ["dlog", 61, "0a06000000"], "60", (60, bytes.fromhex("0a06000000")), None),
+            (vc.LOG_CARRIER, ["dlog", 60, "0a06000000"], "61", (61, bytes.fromhex("0a06000000")), None),
         ):
             with self.subTest(current=current, saved=saved, selection=selection), tempfile.TemporaryDirectory() as root:
                 runtime = Path(root)
@@ -52,17 +59,16 @@ class VideoColorTest(unittest.TestCase):
                 else:
                     camera.set_video_settings.assert_called_once_with(*expected)
                 self.assertEqual(json.loads(armed_file.read_text()) if armed_file.exists() else None, armed)
-                saved_file = runtime / "dlog-selection.json"
+                saved_file = runtime / "video-color-selection.json"
                 self.assertEqual(json.loads(saved_file.read_text()) if saved_file.exists() else None, armed)
-                self.assertFalse((runtime / "pending").exists())
 
     def test_restore_after_runtime_directory_is_recreated(self):
         with tempfile.TemporaryDirectory() as root:
             runtime = Path(root) / "run"
             runtime.mkdir()
             (runtime / "ready").write_text("123")
-            saved = [60, "1003000000"]
-            (Path(root) / "dlog-selection.json").write_text(json.dumps(saved))
+            saved = ["dlog", 60, "1003000000"]
+            (Path(root) / "video-color-selection.json").write_text(json.dumps(saved))
             camera = ml.Camera()
             camera.video_settings = Mock(return_value=vc.LOG_CARRIER)
             camera.set_video_settings = Mock()
@@ -102,18 +108,18 @@ class VideoColorTest(unittest.TestCase):
                 camera.set_video_settings.reset_mock()
                 camera.video_settings.return_value = vc.LOG_CARRIER
                 available = 700_000
-                vc.select_video_color(camera, "on", root)
+                vc.select_video_color(camera, "dlog", root)
                 camera.set_video_settings.assert_not_called()
-                self.assertEqual(vc.read_video_color_selection(runtime / "armed")[0], "on")
+                self.assertEqual(vc.read_video_color_selection(runtime / "armed")[0], "dlog")
 
-    def test_clog2_round_trip_retains_original_format_and_dlog_compatibility(self):
+    def test_clog2_round_trip_retains_original_format_and_switches_between_log_profiles(self):
         with tempfile.TemporaryDirectory() as root:
             runtime = Path(root) / "run"
             runtime.mkdir()
             (runtime / "ready").write_text("123")
             capability = runtime / "clog2-ready"
             armed = runtime / "armed"
-            saved = Path(root) / "dlog-selection.json"
+            saved = Path(root) / "video-color-selection.json"
             stock = (60, bytes.fromhex("0a06000000"))
             current = stock
             camera = Mock()
@@ -146,8 +152,8 @@ class VideoColorTest(unittest.TestCase):
                 armed.unlink()
                 vc.select_video_color(camera, "restore", root)
                 self.assertEqual(armed.read_bytes(), saved.read_bytes())
-                vc.select_video_color(camera, "on", root)
-                self.assertEqual(json.loads(saved.read_text()), [60, "0a06000000"])
+                vc.select_video_color(camera, "dlog", root)
+                self.assertEqual(json.loads(saved.read_text()), ["dlog", 60, "0a06000000"])
                 vc.select_video_color(camera, "clog2", root)
                 self.assertEqual(json.loads(saved.read_text()), ["clog2", 60, "0a06000000"])
                 camera.set_video_settings.assert_called_once_with(*vc.LOG_CARRIER)
@@ -164,8 +170,8 @@ class VideoColorTest(unittest.TestCase):
             (runtime / "ready").write_text("123")
             (runtime / "clog2-ready").touch()
             armed = runtime / "armed"
-            saved = Path(root) / "dlog-selection.json"
-            original = b'[61,"1006000000"]'
+            saved = Path(root) / "video-color-selection.json"
+            original = b'["dlog",61,"1006000000"]'
             armed.write_bytes(original)
             saved.write_bytes(original)
             camera = Mock()
@@ -463,11 +469,11 @@ class CaptureToggleTest(unittest.TestCase):
                 camera.return_value.device = None
                 client.bind(str(path / "client"))
                 client.settimeout(2)
-                server = str(path / "r" / "enable.sock")
+                server = str(path / "r" / "command.sock")
                 worker = executor.submit(run_daemon)
                 try:
                     self.assertTrue(waiting.wait(2))
-                    for value, command in ((b"1", b"enable 1"), (b"0", b"0")):
+                    for value, command in ((b"1", b"enable 1"), (b"0", b"enable 0")):
                         client.sendto(command, server)
                         self.assertEqual(client.recv(16), b"ack")
                         cfg = json.loads((path / "c" / "config.json").read_text())
@@ -513,7 +519,7 @@ class CaptureToggleTest(unittest.TestCase):
                 else:
                     send.assert_called_once_with(ml.RUN, expected)
 
-    def test_screen_and_shutter_commands_share_fifo(self):
+    def test_screen_and_shutter_share_command_socket_without_reading_old_file(self):
         with (tempfile.TemporaryDirectory() as root,
               socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as server,
               socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as front,
@@ -526,18 +532,42 @@ class CaptureToggleTest(unittest.TestCase):
             (Path(root) / "cmd").write_text("profile")
             front.sendto(b"interval 20", endpoint)
             control.send_command(root, "startdelay")
-            rear.sendto(b"dlog on", endpoint)
+            rear.sendto(b"video-color dlog", endpoint)
             control.send_command(root, "stop")
-            self.assertEqual([control.receive_command(server, root) for _ in range(6)],
-                             [("interval 20", None), ("startdelay", None), ("dlog on", rear_address),
-                              ("stop", None), ("profile", None), ("", None)])
+            self.assertEqual([control.receive_command(server) for _ in range(5)],
+                             [("interval 20", None), ("startdelay", None), ("video-color dlog", rear_address),
+                              ("stop", None), ("", None)])
+            self.assertEqual((Path(root) / "cmd").read_text(), "profile")
+
+    def test_removed_commands_do_not_change_camera_settings(self):
+        commands = ((command, None) for command in (
+            "0", "1", "enable", "dlog", "dlog on", "dlog clog2", "photo-heif 2",
+        ))
+        with (
+            patch.object(ml, "Camera") as camera,
+            patch.object(ml, "receive_command", side_effect=chain(commands, [EndOfInput])),
+            patch.object(ml, "select_video_color") as select_color,
+            patch.object(photo_session.PhotoSession, "set_interval") as set_interval,
+            patch.object(photo_session.PhotoSession, "set_format") as set_format,
+            patch.object(ml, "write_status"),
+            patch.object(ml, "log"),
+            patch.object(ml.threading, "Thread"),
+            patch.object(ml.select, "select"),
+        ):
+            camera.return_value.device = None
+            with self.assertRaises(EndOfInput):
+                ml.run(Mock())
+            select_color.assert_not_called()
+            set_interval.assert_not_called()
+            set_format.assert_not_called()
+            camera.return_value.connect.assert_not_called()
 
     def test_video_color_ack_follows_apply_and_camera_close(self):
         for error in (None, RuntimeError("Camera busy")):
             with (
                 self.subTest(rejected=bool(error)),
                 patch.object(ml, "Camera") as camera,
-                patch.object(ml, "receive_command", side_effect=[("dlog clog2", "rear"), EndOfInput]),
+                patch.object(ml, "receive_command", side_effect=[("video-color clog2", "rear"), EndOfInput]),
                 patch.object(ml, "select_video_color", side_effect=error) as select_color,
                 patch.object(ml, "write_status"),
                 patch.object(ml, "log"),
