@@ -54,7 +54,7 @@ static bool integer_format(const char *value, size_t length)
             return false;
         numerator |= (uint32_t)(16 * high + low) << (8 * i);
     }
-    return numerator % 1000 == 0 && ml_integer_fps(numerator / 1000);
+    return numerator % 1000 == 0 && ml_integer_format(decode_byte(value), numerator / 1000);
 }
 
 static void remove_alias_keys(char *key)
@@ -85,10 +85,10 @@ static bool integer_capability(const char *item)
     if (!ml_integer_geometry(decode_byte(item)))
         return false;
     switch (decode_byte(item + 2)) {
-#define ML_FPS_ENUM(hz, full, stock, fraction, exact, sensor, selector) case exact:
+#define ML_FPS_ENUM(hz, full, stock, fraction, exact, sensor, selector) \
+    case exact: return ml_integer_format(decode_byte(item), hz);
         ML_FPS_RATES(ML_FPS_ENUM)
 #undef ML_FPS_ENUM
-        return true;
     default:
         return false;
     }

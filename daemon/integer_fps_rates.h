@@ -4,13 +4,16 @@
 /* AC204 Normal Video: rate, group suffixes, format enums,
  * sensor table index and the observed DjiPickSensorMode selector.
  * The selector includes a stock profile flag byte as well as the index. */
+#define ML_FPS_240_EXACT_ENUM 12
 #define ML_FPS_RATES(X) \
     X(24, 2400, 2397, 1, 13, 17, 0x1511) \
     X(30, 3000, 2997, 3, 14, 15, 0x130f) \
     X(48, 4800, 4795, 4, 15, 14, 0x150e) \
     X(60, 6000, 5994, 6, 16, 12, 0x130c) \
-    X(120, 12000, 11988, 7, 24, 27, 0x041b)
+    X(120, 12000, 11988, 7, 24, 27, 0x041b) \
+    X(240, 24000, 23976, 8, ML_FPS_240_EXACT_ENUM, 2, 0x0402)
 
+#define ML_FPS_1080P 0x0a
 #define ML_FPS_120_4_3_SELECTOR 0x0400
 
 /* Resolution enum, factory stream group prefix, full-height sensor readout. */
@@ -43,6 +46,12 @@ static inline int ml_integer_fps(unsigned hz)
     default:
         return 0;
     }
+}
+
+static inline int ml_integer_format(unsigned resolution, unsigned hz)
+{
+    return ml_integer_geometry(resolution) && ml_integer_fps(hz) &&
+           (hz != 240 || resolution == ML_FPS_1080P);
 }
 
 static inline unsigned ml_sensor_selector(unsigned hz)

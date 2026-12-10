@@ -99,12 +99,13 @@ struct sensor_timing {
  * value in the 24 and 48 fps modes. Use even VTS values for these candidates. */
 #define TIMING(hts, vts, rate) {{hts, (vts) * 4}, rate, {(hts) >> 8, (hts) & 255, (vts) >> 8, (vts) & 255}}
 #define TUNE(hts, vts) TIMING(hts, vts, 300000000.0 / ((hts) * (vts) * 4))
-static const struct sensor_timing rates[121] = {
+static const struct sensor_timing rates[] = {
     [24] = {17, TIMING(1394, 2244, 23.97594), TUNE(1394, 2242)},
     [30] = {15, TIMING(1398, 1790, 29.97099), TUNE(1392, 1796)},
     [48] = {14, TIMING(1394, 1122, 47.95188), TUNE(1390, 1124)},
     [60] = {12, TIMING(1409, 888, 59.94283), TUNE(1392, 898)},
     [120] = {27, TIMING(692, 904, 119.89104), TUNE(692, 903)},
+    [240] = {2, TIMING(692, 452, 240.0), TUNE(707, 442)},
 };
 #undef TUNE
 #undef TIMING

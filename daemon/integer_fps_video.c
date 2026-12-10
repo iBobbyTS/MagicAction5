@@ -3,12 +3,14 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -88,6 +90,94 @@ static const char project_rate[] = "/run/magiclapse-fps/project-integer-rate";
 static const char rate_preference[] = "/data/magiclapse/integer-fps.selected";
 static const char camera_server[] = "/usr/lib/libdcam_camera_service_server.so";
 
+static pthread_mutex_t exact_240_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool exact_240_available;
+
+/* The frozen AC204 has no exact 240 enum. Its unused P180 row is shared by
+ * the format setter, getter and status notifications. Keep the stock P240
+ * row for 240000/1001 and use the spare row only in 1080p Normal Video. */
+static bool install_exact_240(void)
+{
+    void *symbol = dlsym(RTLD_NEXT, "cam_event_handler_set_video_format");
+    Dl_info image;
+    if (!symbol || !dladdr(symbol, &image) || strcmp(image.dli_fname, camera_server) ||
+        (uintptr_t)symbol - (uintptr_t)image.dli_fbase != 0xa1270)
+        return false;
+    static const uint32_t stock[] = {ML_FPS_240_EXACT_ENUM, 180000, 1001};
+    uint32_t *row = (void *)((uintptr_t)image.dli_fbase + 0x219338 + ML_FPS_240_EXACT_ENUM * sizeof(stock));
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0 || memcmp(row, stock, sizeof(stock)))
+        return false;
+    uintptr_t page = (uintptr_t)row & ~((uintptr_t)page_size - 1);
+    if ((uintptr_t)row - page + sizeof(stock) > (uintptr_t)page_size ||
+        mprotect((void *)page, (size_t)page_size, PROT_READ | PROT_WRITE))
+        return false;
+    row[1] = 240000;
+    row[2] = 1000;
+    if (mprotect((void *)page, (size_t)page_size, PROT_READ | PROT_EXEC) == 0)
+        return true;
+    memcpy(row, stock, sizeof(stock));
+    (void)mprotect((void *)page, (size_t)page_size, PROT_READ | PROT_EXEC);
+    return false;
+}
+
+static bool prepare_exact_240(void)
+{
+    pthread_mutex_lock(&exact_240_lock);
+    if (!exact_240_available)
+        exact_240_available = install_exact_240();
+    bool available = exact_240_available;
+    pthread_mutex_unlock(&exact_240_lock);
+    return available;
+}
+
+/* On service startup USM restores the rational before the first Binder
+ * set_video_format. Initialize before publishing that format to the displays. */
+__attribute__((visibility("default")))
+int cam_event_handler_camdev_notify_handler(void *device, void *camera, uint32_t event,
+                                           const uint8_t *payload, uint32_t length)
+{
+    int (*original)(void *, void *, uint32_t, const uint8_t *, uint32_t) =
+        dlsym(RTLD_NEXT, "cam_event_handler_camdev_notify_handler");
+    if (!original)
+        return -ENOSYS;
+    static const uint8_t exact[] = {ML_FPS_1080P, 0x80, 0xa9, 0x03, 0, 0xe8, 0x03, 0, 0};
+    if (length == 26 && payload && !memcmp(payload, exact, sizeof(exact)) && !prepare_exact_240())
+        return -EINVAL;
+    return original(device, camera, event, payload, length);
+}
+
+/* The DUSS status protocol only has the nominal P240 label. Keep the actual
+ * rational in the camera, sensor and muxer, and translate the status label. */
+__attribute__((visibility("default")))
+uint8_t camduss_proxy_get_fps_enum_from_rational(void *proxy, const void *rational)
+{
+    uint8_t (*original)(void *, const void *) =
+        dlsym(RTLD_NEXT, "camduss_proxy_get_fps_enum_from_rational");
+    if (!original)
+        return UINT8_MAX;
+    static const uint32_t exact[] = {240000, 1000};
+    static const uint32_t stock[] = {240000, 1001};
+    if (rational && !memcmp(rational, exact, sizeof(exact)))
+        rational = stock;
+    return original(proxy, rational);
+}
+
+/* Native recording storage translates the graph's hundredths back to a rational. */
+__attribute__((visibility("default")))
+void camdev_get_rational_fps_from_dcam_fps(unsigned rate, uint32_t *numerator, uint32_t *denominator)
+{
+    if (rate == 24000 && numerator && denominator && prepare_exact_240()) {
+        *numerator = 240000;
+        *denominator = 1000;
+        return;
+    }
+    void (*original)(unsigned, uint32_t *, uint32_t *) =
+        dlsym(RTLD_NEXT, "camdev_get_rational_fps_from_dcam_fps");
+    if (original)
+        original(rate, numerator, denominator);
+}
+
 static const struct {
     unsigned hz, selector;
     const char *exact, *stock, *intent;
@@ -129,25 +219,32 @@ int cam_event_handler_set_video_format(void *camera, const uint8_t *format)
         return -1001;
     Dl_info caller = {0};
     const uintptr_t pc = (uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0));
-    struct stat policy;
     if (!camera || !format || !ml_integer_geometry(format[0]) ||
         !dladdr((const void *)pc, &caller) || !caller.dli_fname ||
-        strcmp(caller.dli_fname, camera_server) || pc - (uintptr_t)caller.dli_fbase != 0x1522c0 ||
-        lstat(rate_preference, &policy) || !S_ISREG(policy.st_mode) || policy.st_uid != 0 ||
-        (policy.st_mode & 0777) != 0600 || policy.st_size)
+        strcmp(caller.dli_fname, camera_server) || pc - (uintptr_t)caller.dli_fbase != 0x1522c0)
         return original(camera, format);
 
-    unsigned selected = 0;
+    bool exact_240 = format[1] == ML_FPS_240_EXACT_ENUM;
+    unsigned selected = 0, hz = 0;
     switch (format[1]) {
-#define ML_FPS_ENUM(hz, full, stock, fraction, exact, sensor, selector) case fraction: selected = exact; break;
+    case ML_FPS_240_EXACT_ENUM: hz = 240; break;
+#define ML_FPS_ENUM(rate, full, stock, fraction, exact, sensor, selector) \
+    case fraction: selected = exact; hz = rate; break;
         ML_FPS_RATES(ML_FPS_ENUM)
 #undef ML_FPS_ENUM
     default:
         return original(camera, format);
     }
+    struct stat policy;
+    if (!exact_240 && (lstat(rate_preference, &policy) || !S_ISREG(policy.st_mode) ||
+                       policy.st_uid != 0 || (policy.st_mode & 0777) != 0600 || policy.st_size))
+        return original(camera, format);
     int (*get_mode)(void *, int *) = dlsym(RTLD_NEXT, "cam_event_handler_get_mode_profile");
     int mode = -1;
-    if (!get_mode || get_mode(camera, &mode) || mode != 1)
+    if (!ml_integer_format(format[0], hz) || !get_mode || get_mode(camera, &mode) || mode != 1 ||
+        (hz == 240 && !prepare_exact_240()))
+        return exact_240 ? -EINVAL : original(camera, format);
+    if (exact_240)
         return original(camera, format);
     uint8_t request[5];
     memcpy(request, format, sizeof(request));

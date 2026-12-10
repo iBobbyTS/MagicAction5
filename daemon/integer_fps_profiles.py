@@ -29,7 +29,7 @@ GST_DIGEST = "d449fe3993368b9d533681bc3ed42f0beba492dbb4e86fc040e804a4c8fc7769"
 SETTINGS_DIGEST = "6e460f80e71bc64b1406a76b8350e8efa8b21bc5ad131921e68980b7b07b4c53"
 # fps, stock group suffix, stock enum, exact enum, formal sensor mode.
 RATES = ((24, 2397, 1, 13, 17), (30, 2997, 3, 14, 15), (48, 4795, 4, 15, 14),
-         (60, 5994, 6, 16, 12), (120, 11988, 7, 24, 27))
+         (60, 5994, 6, 16, 12), (120, 11988, 7, 24, 27), (240, 23976, 8, 12, 2))
 VIDEO_GEOMETRIES = {
     0x0A: ("1920x1080", False),
     0x10: ("3840x2160", False),
@@ -39,10 +39,14 @@ VIDEO_GEOMETRIES = {
 }
 
 
+def video_rates(resolution):
+    return tuple(row for row in RATES if row[0] != 240 or resolution == 0x0A)
+
+
 def video_rate_variant(value, integer):
     if len(value) != 5 or value[0] not in VIDEO_GEOMETRIES:
         return value
-    for _, _, fraction, exact, _ in RATES:
+    for _, _, fraction, exact, _ in video_rates(value[0]):
         if value[1] in (fraction, exact):
             return value[:1] + bytes([exact if integer else fraction]) + value[2:]
     return value
@@ -105,10 +109,10 @@ def stream_profiles(settings):
     profiles = settings["stream_profile"]
     groups = profiles["video_stream_groups"]
     switches = profiles["stream_group_switch_map"]
-    if len(groups) != 149 or len(switches) + len(RATES) * len(VIDEO_GEOMETRIES) > 150:
+    if len(groups) != 149 or len(switches) + sum(len(video_rates(res)) for res in VIDEO_GEOMETRIES) > 150:
         raise ValueError("unexpected factory stream group limits")
-    for size, full_height in VIDEO_GEOMETRIES.values():
-        for hz, fractional, _, _, sensor_mode in RATES:
+    for resolution, (size, full_height) in VIDEO_GEOMETRIES.items():
+        for hz, fractional, _, _, sensor_mode in video_rates(resolution):
             source = f"video_{size}_{fractional}"
             name = f"video_{size}_{100 * hz}"
             group, = (item for item in groups if item["group_id"] == source)
@@ -181,7 +185,8 @@ def restore_selected_integer_rate(settings):
     video = normal_video_camera(settings)["v_format"]
     encoded, attributes = video["cur_node"].split(";", 1)
     rate = format_rational(encoded)
-    if rate and rate[0] in VIDEO_GEOMETRIES and rate[2] == 1001 and any(rate[1] == hz * 1000 for hz, *_ in RATES):
+    if (rate and rate[0] in VIDEO_GEOMETRIES and rate[2] == 1001
+            and any(rate[1] == hz * 1000 for hz, *_ in video_rates(rate[0]))):
         fmt = bytearray.fromhex(encoded)
         struct.pack_into("<I", fmt, 5, 1000)
         if struct.unpack_from("<II", fmt, 18) == (rate[1], 1001):
@@ -192,7 +197,7 @@ def restore_selected_integer_rate(settings):
 def add_video_formats(settings):
     camera = normal_video_camera(settings)
     for resolution in VIDEO_GEOMETRIES:
-        for hz, _, _, _, _ in RATES:
+        for hz, _, _, _, _ in video_rates(resolution):
             fractional = (resolution, hz * 1000, 1001)
             exact = (resolution, hz * 1000, 1000)
             matches = 0
@@ -206,6 +211,8 @@ def add_video_formats(settings):
                 if exact not in formats:
                     template = bytearray.fromhex(keys[formats.index(fractional)])
                     struct.pack_into("<I", template, 5, 1000)
+                    if struct.unpack_from("<II", template, 18) == (hz * 1000, 1001):
+                        struct.pack_into("<I", template, 22, 1000)
                     keys.append(template.hex())
                     node["node_key"] = ",".join(keys) + ";" + attributes
             if matches != 1:
@@ -219,7 +226,7 @@ def add_video_formats(settings):
         raise ValueError("unexpected video format capability length")
     rows = list(struct.iter_unpack("<3B", cap[7:]))
     for resolution in VIDEO_GEOMETRIES:
-        for _, _, fraction_enum, exact_enum, _ in RATES:
+        for _, _, fraction_enum, exact_enum, _ in video_rates(resolution):
             _, _, flags = next(row for row in rows if row[:2] == (resolution, fraction_enum))
             if not any(row[:2] == (resolution, exact_enum) for row in rows):
                 rows.append((resolution, exact_enum, flags))
@@ -231,7 +238,8 @@ def add_video_formats(settings):
 def remove_video_formats(settings):
     camera = normal_video_camera(settings)
     video = camera["v_format"]
-    exact = {(resolution, rate * 1000, 1000) for resolution in VIDEO_GEOMETRIES for rate, *_ in RATES}
+    exact = {(resolution, rate * 1000, 1000)
+             for resolution in VIDEO_GEOMETRIES for rate, *_ in video_rates(resolution)}
     current, remainder = video["cur_node"].split(";", 1)
     if format_rational(current) in exact:
         fmt = bytearray.fromhex(current)
@@ -255,7 +263,8 @@ def remove_video_formats(settings):
     length, count = struct.unpack_from("<HB", raw, 4)
     if length != 1 + 3 * count or len(raw) != 7 + 3 * count:
         raise ValueError("unexpected video format capability length")
-    exact_rows = {(resolution, enum) for resolution in VIDEO_GEOMETRIES for _, _, _, enum, _ in RATES}
+    exact_rows = {(resolution, enum)
+                  for resolution in VIDEO_GEOMETRIES for _, _, _, enum, _ in video_rates(resolution)}
     kept = [row for row in struct.iter_unpack("<3B", raw[7:]) if row[:2] not in exact_rows]
     if len(kept) != count:
         data = b"".join(struct.pack("<3B", *row) for row in kept)

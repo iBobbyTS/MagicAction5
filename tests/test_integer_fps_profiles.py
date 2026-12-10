@@ -15,9 +15,9 @@ def factory_settings():
     nodes = []
     current = fractional_format(0x67, 120) + ";"
     for resolution in fps.VIDEO_GEOMETRIES:
-        alternatives = [fractional_format(resolution, rate) for rate, *_ in fps.RATES]
+        alternatives = [fractional_format(resolution, rate) for rate, *_ in fps.video_rates(resolution)]
         nodes.append({"node_key": ",".join(alternatives) + ";name=factory;"})
-        for _, _, fraction, _, _ in fps.RATES:
+        for _, _, fraction, _, _ in fps.video_rates(resolution):
             capabilities.extend((resolution, fraction, 0))
     capability = b"\x02\x00\x00\x01" + struct.pack(
         "<HB", 1 + len(capabilities), len(capabilities) // 3) + capabilities
@@ -39,7 +39,7 @@ class IntegerVideoFormatTest(unittest.TestCase):
             for key in node["node_key"].split(";", 1)[0].split(",")
         }
         for resolution in fps.VIDEO_GEOMETRIES:
-            for rate, _, fraction, exact, _ in fps.RATES:
+            for rate, _, fraction, exact, _ in fps.video_rates(resolution):
                 self.assertIn((resolution, rate * 1000, 1000), formats)
                 self.assertIn((resolution, exact, 0), capabilities)
                 selected = bytes([resolution, fraction, 1, 2, 3])
@@ -49,4 +49,19 @@ class IntegerVideoFormatTest(unittest.TestCase):
         fps.restore_selected_integer_rate(candidate)
         current = camera["v_format"]["cur_node"].split(";", 1)[0]
         self.assertEqual(fps.format_rational(current), (0x67, 120000, 1000))
+        self.assertEqual(fps.remove_video_formats(candidate), factory)
+
+    def test_240_fps_only_aliases_1080p(self):
+        factory = factory_settings()
+        camera = fps.normal_video_camera(factory)
+        camera["v_format"]["cur_node"] = fractional_format(0x0A, 240) + ";"
+        candidate = fps.add_video_formats(copy.deepcopy(factory))
+        camera = fps.normal_video_camera(candidate)
+        fps.restore_selected_integer_rate(candidate)
+        current = bytes.fromhex(camera["v_format"]["cur_node"].split(";")[0])
+        self.assertEqual(struct.unpack_from("<BII", current), (0x0A, 240000, 1000))
+        self.assertEqual(struct.unpack_from("<II", current, 18), (240000, 1000))
+        for resolution in (0x10, 0x2D, 0x5F, 0x67):
+            requested = bytes([resolution, 8, 0, 0, 0])
+            self.assertEqual(fps.video_rate_variant(requested, True), requested)
         self.assertEqual(fps.remove_video_formats(candidate), factory)
