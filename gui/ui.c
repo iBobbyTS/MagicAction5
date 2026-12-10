@@ -1,6 +1,7 @@
 /* Shared native UI bindings, tree lifecycle and diagnostic controls. */
 #define _GNU_SOURCE
 #include "ui_internal.h"
+#include "../daemon/integer_fps_rates.h"
 #include <dlfcn.h>
 #include <stdio.h>
 #include <string.h>
@@ -8,6 +9,17 @@
 EwApi ew;
 EwParameterApi parameter_ew;
 int front_display;
+static struct {
+    int profile;
+    const char *predicate;
+    uint8_t (*active)(void *);
+} video_profiles[] = {
+    {ML_FPS_NIGHT, "ArchwayCamera_IsLowLightVideo", NULL},
+    {ML_FPS_TRACK, "ArchwayCamera_IsSmartTracking", NULL},
+    {ML_FPS_SLOW, "ArchwayCamera_IsSlowMotion", NULL},
+    {ML_FPS_HYPERLAPSE, "ArchwayCamera_IsHyperlapse", NULL},
+    {ML_FPS_TIMELAPSE, "ArchwayCamera_IsTimelapse", NULL},
+};
 
 static int resume_after_deploy(void) {
     struct {
@@ -71,6 +83,12 @@ int is_normal_photo(void) {
 }
 int is_normal_video(void) {
     return ew.is_normal_video && ew.is_normal_video(NULL);
+}
+int fps_video_profile(void) {
+    for(size_t i=0;i<sizeof(video_profiles)/sizeof(*video_profiles);++i)
+        if(video_profiles[i].active && video_profiles[i].active(NULL))
+            return video_profiles[i].profile;
+    return is_normal_video()?1:-1;
 }
 int touch_tap(const unsigned char *touch) {
     /* 原厂移交会对旧 handler 发一次取消式释放，即使触点还在卡片内。 */
@@ -214,6 +232,10 @@ int ml_ui_prepare(int front_only) {
     memcpy(&ew.is_normal_photo,&symbol,sizeof(symbol));
     symbol=dlsym(RTLD_DEFAULT,"ArchwayCamera_IsNormalVideo");
     memcpy(&ew.is_normal_video,&symbol,sizeof(symbol));
+    for(size_t i=0;i<sizeof(video_profiles)/sizeof(*video_profiles);++i) {
+        symbol=dlsym(RTLD_DEFAULT,video_profiles[i].predicate);
+        memcpy(&video_profiles[i].active,&symbol,sizeof(symbol));
+    }
     if(front_display) {
         ew.front_page_class=dlsym(RTLD_DEFAULT,"__vmt_LiveviewLiveviewPage");
         ew.front_param_icon_class=dlsym(RTLD_DEFAULT,"__vmt_LiveviewImageSettingIcon");
@@ -244,7 +266,16 @@ static void inspect_param(int32_t *changed) {
     void *p=find(ew.pannel_class);
     update_dlog_color_card(p,changed);
     int visible=p && (int_at(p,VIEW_FLAGS)&FLAG_VISIBLE);
-    int photo=visible && is_normal_photo(),video=visible && is_normal_video();
+    int profile=fps_video_profile();
+    static int prior_profile=-1;
+    if(profile!=prior_profile && atomic_load(&ml_status.fps_ready)) {
+        prior_profile=profile;
+        if(profile>=0) {
+            atomic_store(&ml_status.fps_profile_request,profile);
+            ml_wake_command_worker();
+        }
+    }
+    int photo=visible && is_normal_photo(),video=visible && profile>=0;
     inspect_raw_format(p,photo,changed);
     atomic_store(&ml_status.photo_mode,photo);
     inspect_interval_cards(p,photo,video,changed);

@@ -43,9 +43,9 @@ static int decode_byte(const char *text)
     return high < 0 || low < 0 ? -1 : 16 * high + low;
 }
 
-static bool integer_format(const char *value, size_t length)
+static bool integer_format(const char *value, size_t length, int mode)
 {
-    if (length != 52 || !ml_integer_geometry(decode_byte(value)) || memcmp(value + 10, "e8030000", 8))
+    if (length != 52 || memcmp(value + 10, "e8030000", 8))
         return false;
     uint32_t numerator = 0;
     for (unsigned i = 0; i < 4; i++) {
@@ -54,10 +54,10 @@ static bool integer_format(const char *value, size_t length)
             return false;
         numerator |= (uint32_t)(16 * high + low) << (8 * i);
     }
-    return numerator % 1000 == 0 && ml_integer_format(decode_byte(value), numerator / 1000);
+    return numerator % 1000 == 0 && ml_fps_mode_format(mode, decode_byte(value), numerator / 1000);
 }
 
-static void remove_alias_keys(char *key)
+static void remove_alias_keys(char *key, int mode)
 {
     char *write = key;
     const char *read = key;
@@ -66,7 +66,7 @@ static void remove_alias_keys(char *key)
         if (!delimiter)
             return;
         size_t length = (size_t)(delimiter - read);
-        if (!integer_format(read, length)) {
+        if (!integer_format(read, length, mode)) {
             if (write != key)
                 *write++ = ',';
             memmove(write, read, length);
@@ -80,13 +80,11 @@ static void remove_alias_keys(char *key)
     }
 }
 
-static bool integer_capability(const char *item)
+static bool integer_capability(const char *item, int mode)
 {
-    if (!ml_integer_geometry(decode_byte(item)))
-        return false;
     switch (decode_byte(item + 2)) {
 #define ML_FPS_ENUM(hz, full, stock, fraction, exact, sensor, selector) \
-    case exact: return ml_integer_format(decode_byte(item), hz);
+    case exact: return ml_fps_mode_format(mode, decode_byte(item), hz);
         ML_FPS_RATES(ML_FPS_ENUM)
 #undef ML_FPS_ENUM
     default:
@@ -101,7 +99,7 @@ static void hex_byte(char *where, unsigned byte)
     where[1] = digits[byte & 15];
 }
 
-static void remove_capabilities(char *cap)
+static void remove_capabilities(char *cap, int mode)
 {
     if (!cap || strlen(cap) < 14 || strncmp(cap, "02000001", 8) != 0)
         return;
@@ -114,7 +112,7 @@ static void remove_capabilities(char *cap)
     unsigned kept = 0;
     for (unsigned i = 0; i < count; i++) {
         char *item = cap + 14 + 6 * i;
-        if (!integer_capability(item)) {
+        if (!integer_capability(item, mode)) {
             memmove(cap + 14 + 6 * kept, item, 6);
             kept++;
         }
@@ -128,9 +126,10 @@ static void remove_capabilities(char *cap)
     }
 }
 
-static void keep_factory_video_settings(GetItem get, struct json *root)
+static void keep_factory_video_settings(GetItem get, struct json *root, const char *id)
 {
-    struct json *video = find_node(get, get(root, "topmode"), "01");
+    int mode = decode_byte(id);
+    struct json *video = find_node(get, get(root, "topmode"), id);
     struct json *default_slot = video ? find_node(get, get(video, "custom_id"), "00") : NULL;
     struct json *cam = default_slot ? find_node(get, get(default_slot, "camdev"), "00") : NULL;
     struct json *format = cam ? get(cam, "v_format") : NULL;
@@ -139,20 +138,22 @@ static void keep_factory_video_settings(GetItem get, struct json *root)
 
     struct json *current = get(format, "cur_node");
     char *selected = current ? current->value : NULL;
-    if (selected && integer_format(selected, strcspn(selected, ";"))) {
+    if (selected && integer_format(selected, strcspn(selected, ";"), mode)) {
         memcpy(selected + 10, "e9030000", 8);
-        if (!memcmp(selected + 36, selected + 2, 8) && !memcmp(selected + 44, "e8030000", 8))
+        if ((!memcmp(selected + 36, selected + 2, 8) ||
+             (mode == ML_FPS_SLOW && !memcmp(selected + 36, "30750000", 8))) &&
+            !memcmp(selected + 44, "e8030000", 8))
             memcpy(selected + 44, "e9030000", 8);
     }
     struct json *nodes = get(format, "nodes");
     for (struct json *node = nodes ? nodes->child : NULL; node; node = node->next) {
         struct json *key = get(node, "node_key");
         if (key && key->value)
-            remove_alias_keys(key->value);
+            remove_alias_keys(key->value, mode);
     }
     struct json *capability = get(cam, "camcap_video_format");
     if (capability)
-        remove_capabilities(capability->value);
+        remove_capabilities(capability->value, mode);
 }
 
 __attribute__((visibility("default")))
@@ -178,7 +179,9 @@ char *usf_json_print(const struct json *root)
     struct json *clone = duplicate(root, 1);
     if (!clone)
         return original(root);
-    keep_factory_video_settings(get, clone);
+    static const char *const modes[] = {"01", "28", "34", "00", "02", "0a"};
+    for (unsigned i = 0; i < sizeof(modes) / sizeof(*modes); ++i)
+        keep_factory_video_settings(get, clone, modes[i]);
     char *result = original(clone);
     discard(clone);
     return result;

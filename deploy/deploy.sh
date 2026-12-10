@@ -194,8 +194,17 @@ adb -s "$SER" shell 'test ! -e /run/magiclapse-native-heif/shutter' || {
     echo 'Wait for the current HEIC photo to finish writing' >&2
     exit 1
 }
-adb -s "$SER" shell 'test "$(cat /sys/class/backlight/panel0-backlight/brightness)" -gt 0' || {
-    echo 'Wake the rear display before deploying on an idle camera' >&2
+adb -s "$SER" shell '
+    rear=$(cat /sys/class/backlight/panel0-backlight/brightness)
+    test "$rear" -gt 0 && exit 0
+    test "$(cat /sys/devices/platform/soc/soc:bootmode/bootmode)" = 0 &&
+    test "$(cat /sys/class/backlight/panel1-backlight/brightness)" -gt 0 &&
+    before=$(cat /sys/class/drm/sde-crtc-1/retire_frame_event) &&
+    sleep 1 &&
+    after=$(cat /sys/class/drm/sde-crtc-1/retire_frame_event) &&
+    case "$before:$after" in RETIRE_FRAME_TIME=*:RETIRE_FRAME_TIME=*) test "$before" != "$after";; *) false;; esac
+' || {
+    echo 'Wake a display before deploying on an idle camera' >&2
     exit 1
 }
 adb -s "$SER" shell -T 'timeout 4 /usr/bin/python3 -I -B - --check-idle' < ../daemon/camera_control.py

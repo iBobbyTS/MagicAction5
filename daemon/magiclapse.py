@@ -312,6 +312,8 @@ def run(control_sock):
     publish(False, 0, interval, "就绪", enabled, 0.0, profile)   # 清残留：重启后立即归零
     state = {"enabled": enabled, "running": False}
     threading.Thread(target=key_monitor, args=(state,), daemon=True).start()
+    fps_sync_profile = -1
+    fps_sync_deadline = fps_sync_retry = 0.0
     while True:
         now = time.monotonic()
         cmd, reply_peer = receive_command(control_sock, RUN)
@@ -548,6 +550,12 @@ def run(control_sock):
             finally:
                 cam.close()
             publish(running, frames, interval, "就绪", enabled, profile=profile, profile_at=profile_at)
+        elif cmd.startswith("fps-sync ") and not running:
+            try:
+                fps_sync_profile = int(cmd.split()[1])
+                fps_sync_retry, fps_sync_deadline = now + 0.35, now + 3.0
+            except (ValueError, IndexError):
+                pass
         elif (cmd == "dlog" or cmd.startswith("dlog ")) and not running:
             try:
                 if cam.connect():
@@ -621,6 +629,16 @@ def run(control_sock):
                 control_sock.sendto(b"ack", reply_peer)
             except OSError:
                 pass  # GUI 可能已超时关闭自己的 socket，常规状态轮询仍有效
+        if not running and not cam.device and fps_sync_retry <= now < fps_sync_deadline:
+            fps_sync_retry = now + 0.5
+            try:
+                if cam.connect() and cam.profile() == fps_sync_profile:
+                    select_video_rate_mode(cam, integer_mode_selected())
+                    fps_sync_deadline = 0.0
+            except (OSError, ValueError, RuntimeError):
+                pass  # 原厂还在切模式时，等取景稳定后重试。
+            finally:
+                cam.close()
         # 档位轮询仅在有连接时进行（拍摄期间）；空闲零连接，不在此处 connect
         if cam.device and now - last_profile_poll >= 0.5:
             last_profile_poll = now

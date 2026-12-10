@@ -28,6 +28,26 @@ static const char candidate_usf[] = "/run/magiclapse-fps/default-usf-candidate.j
 static const char candidate_current[] = "/run/magiclapse-fps/current-usf-candidate.json";
 static const char required_usf_caller[] = "libdcam_usm_v2.so";
 
+__attribute__((visibility("default"), noinline))
+int plugins_init(const char *filename)
+{
+    int (*original)(const char *) = dlsym(RTLD_NEXT, "plugins_init");
+    if (!original)
+        return -ENOSYS;
+    Dl_info caller = {0};
+    const void *address = __builtin_extract_return_addr(__builtin_return_address(0));
+    static const char candidate[] = "/run/magiclapse-fps/plugins-candidate.conf";
+    struct stat info;
+    if (filename && !strcmp(filename, "/system/etc/plugins.conf") &&
+        dladdr(address, &caller) && caller.dli_fname &&
+        !strcmp(caller.dli_fname, "/usr/bin/dji_camera3") &&
+        (uintptr_t)address - (uintptr_t)caller.dli_fbase == 0xd29c &&
+        !lstat(candidate, &info) && S_ISREG(info.st_mode) && info.st_uid == 0 &&
+        (info.st_mode & 0777) == 0600 && info.st_size > 0 && info.st_size < 128 * 1024)
+        return original(candidate);
+    return original(filename);
+}
+
 __attribute__((visibility("default")))
 int open(const char *filename, int flags, ...)
 {
@@ -89,6 +109,13 @@ int open(const char *filename, int flags, ...)
 static const char project_rate[] = "/run/magiclapse-fps/project-integer-rate";
 static const char rate_preference[] = "/data/magiclapse/integer-fps.selected";
 static const char camera_server[] = "/usr/lib/libdcam_camera_service_server.so";
+
+static bool prefer_integer_rate(void)
+{
+    struct stat policy;
+    return !lstat(rate_preference, &policy) && S_ISREG(policy.st_mode) &&
+           policy.st_uid == 0 && (policy.st_mode & 0777) == 0600 && !policy.st_size;
+}
 
 static pthread_mutex_t exact_240_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool exact_240_available;
@@ -195,6 +222,7 @@ static const struct {
 #define ML_FPS_GEOMETRY(code, prefix, full_height) {prefix, full_height},
     ML_FPS_GEOMETRIES(ML_FPS_GEOMETRY)
 #undef ML_FPS_GEOMETRY
+    {"video_1080x1920_", 0}, {"video_1512x2688_", 0},
 };
 
 static const char *group_rate(const char *name, int *full_height)
@@ -209,8 +237,7 @@ static const char *group_rate(const char *name, int *full_height)
     return NULL;
 }
 
-/* Route a regular on-camera format selection through the chosen rate family.
- * Only the pinned server call and the existing Normal Video formats apply. */
+/* Route on-camera format selections within the supported stock profiles. */
 __attribute__((visibility("default"), noinline))
 int cam_event_handler_set_video_format(void *camera, const uint8_t *format)
 {
@@ -219,7 +246,7 @@ int cam_event_handler_set_video_format(void *camera, const uint8_t *format)
         return -1001;
     Dl_info caller = {0};
     const uintptr_t pc = (uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0));
-    if (!camera || !format || !ml_integer_geometry(format[0]) ||
+    if (!camera || !format ||
         !dladdr((const void *)pc, &caller) || !caller.dli_fname ||
         strcmp(caller.dli_fname, camera_server) || pc - (uintptr_t)caller.dli_fbase != 0x1522c0)
         return original(camera, format);
@@ -235,13 +262,11 @@ int cam_event_handler_set_video_format(void *camera, const uint8_t *format)
     default:
         return original(camera, format);
     }
-    struct stat policy;
-    if (!exact_240 && (lstat(rate_preference, &policy) || !S_ISREG(policy.st_mode) ||
-                       policy.st_uid != 0 || (policy.st_mode & 0777) != 0600 || policy.st_size))
+    if (!exact_240 && !prefer_integer_rate())
         return original(camera, format);
     int (*get_mode)(void *, int *) = dlsym(RTLD_NEXT, "cam_event_handler_get_mode_profile");
     int mode = -1;
-    if (!ml_integer_format(format[0], hz) || !get_mode || get_mode(camera, &mode) || mode != 1 ||
+    if (!get_mode || get_mode(camera, &mode) || !ml_fps_mode_format(mode, format[0], hz) ||
         (hz == 240 && !prepare_exact_240()))
         return exact_240 ? -EINVAL : original(camera, format);
     if (exact_240)
@@ -303,7 +328,7 @@ static const char hint[] = "/run/magiclapse-fps/timing-intent";
 static const char graph_trace[] = "/run/magiclapse-fps/graph.trace";
 static const char trace_enable[] = "/run/magiclapse-fps/trace.enabled";
 
-static void trace_graph(const char *group, uint32_t selector, const char *rate)
+static void trace_graph(const char *group, const char *requested, uint32_t selector, const char *rate)
 {
     if (access(trace_enable, F_OK))
         return;
@@ -312,7 +337,7 @@ static void trace_graph(const char *group, uint32_t selector, const char *rate)
         return;
     struct stat info;
     if (!fstat(fd, &info) && S_ISREG(info.st_mode) && info.st_uid == 0 && info.st_size < 16384)
-        dprintf(fd, "group=%s selector=0x%x intent=%.*s\n", group, selector,
+        dprintf(fd, "group=%s requested=%s selector=0x%x intent=%.*s\n", group, requested, selector,
                 rate ? (int)strcspn(rate, "\n") : 0, rate ? rate : "");
     close(fd);
 }
@@ -355,6 +380,13 @@ static int project_matches(const char *expected)
     close(fd);
     size_t length = strlen(expected);
     return size == (ssize_t)length && !memcmp(rate, expected, length);
+}
+
+static bool known_record_suffix(const char *suffix)
+{
+    return !*suffix || !strcmp(suffix, "_viull") || !strcmp(suffix, "_smart-track") ||
+           !strcmp(suffix, "_lowlight") || !strcmp(suffix, "_slowmotion") ||
+           !strcmp(suffix, "_hyperlapse");
 }
 
 static int read_local(uintptr_t source, void *dest, size_t size)
@@ -403,6 +435,7 @@ int gst_frwk_set_property(void *element, const void *property)
     uintptr_t setter = 0, update[2] = {0}, name = 0, value = 0;
     uint32_t tag = 0, selector = 0;
     char group[64] = {0};
+    char requested[64] = {0};
     const char *mode = NULL;
     /* The pinned wrapper's caller stores its parent FP and signed link register. */
     const uintptr_t low_va = (UINT64_C(1) << 39) - 1;
@@ -413,24 +446,48 @@ int gst_frwk_set_property(void *element, const void *property)
         read_local(name, group, sizeof(group) - 1) &&
         read_local((uintptr_t)property, &tag, sizeof(tag)) && tag == 0x2c &&
         read_local((uintptr_t)property + 8, &value, sizeof(value)) && read_local(value, &selector, sizeof(selector))) {
+        /* At 0xc620 the first argument is the live stream group and the
+         * second a stock table row. The group keeps its unaliased request. */
+        uintptr_t live_group = 0, requested_name = 0;
+        if (read_local(update[0] - 8, &live_group, sizeof(live_group)) && live_group &&
+            read_local(live_group + 0x1a8, &requested_name, sizeof(requested_name))) {
+            (void)read_local(requested_name, requested, sizeof(requested) - 1);
+        }
         int full_height;
         const char *rate = group_rate(group, &full_height);
+        int requested_full_height;
+        const char *requested_rate = group_rate(requested, &requested_full_height);
         if (rate) {
+            size_t digits = strcspn(rate, "_");
+            const char *suffix = rate + digits;
+            bool night = !strcmp(suffix, "_lowlight");
+            bool slow = !strcmp(suffix, "_slowmotion");
             for (size_t i = 0; i < sizeof(video_rates) / sizeof(*video_rates); i++) {
-                unsigned expected = full_height && video_rates[i].hz == 120 ?
-                                    ML_FPS_120_4_3_SELECTOR : video_rates[i].selector;
+                if (!known_record_suffix(suffix))
+                    break;
+                unsigned expected = video_rates[i].selector;
+                if (video_rates[i].hz == 120 && (full_height || slow))
+                    expected = ML_FPS_120_4_3_SELECTOR;
+                if (night)
+                    expected = ml_night_sensor_selector(video_rates[i].hz);
                 if (selector != expected)
                     continue;
-                size_t stock_length = strlen(video_rates[i].stock);
-                bool stock = !strncmp(rate, video_rates[i].stock, stock_length) &&
-                             (!rate[stock_length] || !strcmp(rate + stock_length, "_viull"));
-                if (!strcmp(rate, video_rates[i].exact) ||
-                    (stock && project_matches(video_rates[i].intent)))
+                bool stock = digits == strlen(video_rates[i].stock) &&
+                             !memcmp(rate, video_rates[i].stock, digits);
+                bool exact = digits == strlen(video_rates[i].exact) &&
+                             !memcmp(rate, video_rates[i].exact, digits);
+                size_t requested_digits = requested_rate ? strcspn(requested_rate, "_") : 0;
+                bool exact_request = requested_digits == strlen(video_rates[i].exact) &&
+                                     requested_rate - requested == rate - group &&
+                                     !memcmp(requested, group, (size_t)(rate - group)) &&
+                                     !memcmp(requested_rate, video_rates[i].exact, requested_digits);
+                if (exact || (stock && (exact_request ||
+                              (prefer_integer_rate() && project_matches(video_rates[i].intent)))))
                     mode = video_rates[i].intent;
                 break;
             }
         }
-        trace_graph(group, selector, mode);
+        trace_graph(group, requested, selector, mode);
     }
     publish_hint(mode);
     return original(element, property);

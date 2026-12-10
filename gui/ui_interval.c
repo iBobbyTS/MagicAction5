@@ -277,7 +277,7 @@ static void param_release(void *self,void *sender) {
        || pointer_at(self,VIEW_PARENT)!=param_pannel || !touch_tap(sender))return;
     if(front_display && !atomic_load(&ml_status.param_config_ready))return;
     if(card==&param_fps_card) {
-        if(is_normal_video() && atomic_load(&ml_status.fps_ready)) {
+        if(fps_video_profile()>=0 && atomic_load(&ml_status.fps_ready)) {
             atomic_fetch_add(&ml_status.param_clicks,1);
             ml_request_fps_mode(!atomic_load(&ml_status.integer_fps));
         }
@@ -405,7 +405,7 @@ static int create_param_card(ParamCard *card,const char *title,ParamGrid grid,co
 static ParamGrid read_param_grid(void *pannel) {
     void *outline=param_part(pannel,PARAM_OUTLINE),*tail=param_part(pannel,PARAM_TAIL);
     int n=int_at(pannel,PARAM_NATIVE_COUNT);
-    if(n<1 || n>(is_normal_video()?8:4) || !ew.cast(outline,ew.outline_class) || !ew.cast(tail,ew.param_tail_class)
+    if(n<1 || n>(fps_video_profile()>=0?8:4) || !ew.cast(outline,ew.outline_class) || !ew.cast(tail,ew.param_tail_class)
        || pointer_at(outline,VIEW_PARENT)!=pannel || pointer_at(tail,VIEW_PARENT)!=pannel)
         return (ParamGrid){0};
     /* 对照原厂数组与 Outline 实际扫描的兄弟链；不接受另一组布局或瞬态重建。 */
@@ -440,7 +440,7 @@ static int param_cards_in_order(void *pannel) {
 static void param_outline_changed(void *self,void *sender) {
     /* 仅在原厂的 Outline 观察者内临时扩展计数。该回调只做布局失效和
        UpdatePosition（算滚动下界），不遍历按钮数组；其余原厂逻辑看到原计数。 */
-    int current=param_mounted_options==PARAM_FPS_OPTION?is_normal_video():is_normal_photo();
+    int current=param_mounted_options==PARAM_FPS_OPTION?fps_video_profile()>=0:is_normal_photo();
     if(!self || self!=param_pannel || !param_cards_in_order(self) || !current
        || !(int_at(self,VIEW_FLAGS)&FLAG_VISIBLE)) {
         ew.param_native_outline_changed(self,sender);

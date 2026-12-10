@@ -348,6 +348,13 @@ static void *report_worker(void *unused) {
             if(send_daemon(fps?"fps-mode 1":"fps-mode 0",1))
                 atomic_compare_exchange_strong(&ml_status.fps_mode_request,&fps,-1);
         }
+        int fps_profile=atomic_load(&ml_status.fps_profile_request);
+        if(fps_profile>=0 && atomic_load(&ml_status.fps_ready)) {
+            char command[24];
+            snprintf(command,sizeof(command),"fps-sync %d",fps_profile);
+            if(send_daemon(command,0))
+                atomic_compare_exchange_strong(&ml_status.fps_profile_request,&fps_profile,-1);
+        }
         int req=front_display?0:atomic_load(&ml_status.start_request);
         if(req) {
             atomic_store(&ml_status.shoot_busy,1);
@@ -522,6 +529,7 @@ static void attach_extension(void) {
     atomic_store(&ml_status.photo_format_request,-1);
     atomic_store(&ml_status.photo_format_target,-1);
     atomic_store(&ml_status.fps_mode_request,-1);
+    atomic_store(&ml_status.fps_profile_request,-1);
     atomic_store(&ml_status.photo_hdr_request,-1);
     if(ml_ui_prepare(front_display)) {atomic_store(&ml_status.error,2);menu_mode=0;return;}
     if(!ml_prepare_fps_labels(front_display))

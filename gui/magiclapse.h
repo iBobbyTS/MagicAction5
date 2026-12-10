@@ -62,7 +62,7 @@ typedef struct {
     _Atomic int burst_blocked;
     _Atomic int native_heif_ready, native_heif, native_heif_busy, photo_format_request, photo_format_target;
     _Atomic int photo_hdr, photo_hdr_request;
-    _Atomic int fps_ready, integer_fps, fps_mode_request;
+    _Atomic int fps_ready, integer_fps, fps_mode_request, fps_profile_request;
 } MlStatus;
 
 extern MlStatus ml_status;

@@ -100,6 +100,7 @@ AcRect bounds_of(void *object);
 void *string(const char *text);
 int is_normal_photo(void);
 int is_normal_video(void);
+int fps_video_profile(void);
 int touch_tap(const unsigned char *touch);
 void *find_group(void *group,void *type,int depth,int *budget);
 void *find(void *type);

@@ -1,6 +1,10 @@
 import copy
+import hashlib
+from pathlib import Path
 import struct
+import tempfile
 import unittest
+from unittest.mock import patch
 
 from daemon import integer_fps_profiles as fps
 
@@ -28,6 +32,41 @@ def factory_settings():
 
 
 class IntegerVideoFormatTest(unittest.TestCase):
+    def test_night_rules_accept_exact_rates_and_keep_the_iso_limit(self):
+        original = b"""{
+            "first": {"fps": "5994,5000,4795,2997,2500,2397"},
+            "second": {"fps":"5994,5000,4795,2997,2500,2397"},
+            "third": {"fps": "5994,5000,4795,2997,2500,2397"},
+            "v_format_only_support_iso_40000": "1920x1080_4795,1920x1080_5000,1920x1080_5994",
+            "unrelated": "5994"
+        }"""
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "plugins.conf"
+            source.write_bytes(original)
+            digest = hashlib.sha256(original).hexdigest()
+            with patch.object(fps, "PLUGIN_PROFILE", source), patch.object(fps, "PLUGIN_DIGEST", digest):
+                result = fps.night_plugin_profile()
+            self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(result.count("5994,5000,4795,2997,2500,2397,6000,4800,3000,2400"), 3)
+        self.assertIn("1920x1080_5994,1920x1080_4800,1920x1080_6000", result)
+        self.assertIn('"unrelated": "5994"', result)
+
+    def test_special_rates_keep_factory_resolutions_and_integer_pal_rates(self):
+        for mode, size, stock, exact in (
+                (fps.NIGHT, 0x10, 6, 16), (fps.TRACK, 0x43, 1, 13),
+                (fps.SLOW, 0x10, 7, 24), (fps.SLOW, 0x0A, 8, 12),
+                (fps.STILL_LAPSE, 0x67, 3, 14), (fps.MOTION_LAPSE, 0x2D, 3, 14)):
+            fractional = bytes([size, stock, 1, 2, 3])
+            integer = bytes([size, exact, 1, 2, 3])
+            self.assertEqual(fps.video_rate_variant(fractional, True, mode), integer)
+            self.assertEqual(fps.video_rate_variant(integer, False, mode), fractional)
+            for untouched in (bytes([size, 2, 1, 2, 3]), bytes([size, 5, 1, 2, 3])):
+                self.assertEqual(fps.video_rate_variant(untouched, True, mode), untouched)
+        for mode, size, stock in ((fps.NIGHT, 0x67, 3), (fps.TRACK, 0x10, 3),
+                                  (fps.SLOW, 0x10, 8), (fps.MOTION_LAPSE, 0x0A, 6)):
+            value = bytes([size, stock, 0, 0, 0])
+            self.assertEqual(fps.video_rate_variant(value, True, mode), value)
+
     def test_aliases_for_all_normal_sizes_round_trip_to_factory(self):
         factory = factory_settings()
         candidate = fps.add_video_formats(copy.deepcopy(factory))

@@ -81,6 +81,7 @@ sh "$root/dlog-runtime.sh" preflight
 timeout 5 /usr/bin/python3 -I -B "$root/camera_control.py" --check-idle
 for entry in \
     da7713234f19353054fd9faede2fa9feb211a99564ba4352d796d538cf9c859f:/usr/lib/libdcam_camera_service_server.so \
+    9b281c06779c347d223f393e5b932c0f7da5f193c656a3a792ac3aa05df7d167:/usr/bin/dji_camera3 \
     88e1f68458e2f13afc0c9dfed669b673603d6bd7511316d391ca6a9b79d85340:/usr/lib/libqmmf_camera_adaptor.so \
     dc99ba992566b046ad9092a7d6934c78a6f4cd676c282f1db08c91039e4ef64c:/usr/lib/libtimecode.so \
     47446eafb62c854b64473e9c7666fe364964153e189ea666d8366e35521586f0:/usr/lib/libdcam_frwk_gst_eng.so; do

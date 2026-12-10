@@ -213,9 +213,9 @@ class Camera:
             raise RuntimeError("无法读取录像色彩和规格")
         return color.value, bytes(video_format[:5])
 
-    def video_format(self):
-        if self.profile() != 1:
-            raise RuntimeError("帧率模式只用于普通录像")
+    def video_format(self, profile=1):
+        if self.profile() != profile:
+            raise RuntimeError("拍摄模式已切换")
         for getter, expected in ((self.lib.camera_get_record_state, 3),
                                  (self.lib.camera_get_capture_state, 0)):
             value = C.c_int(-1)

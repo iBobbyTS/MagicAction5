@@ -161,8 +161,11 @@ static bool apply_rate(const uint8_t *rows, unsigned rate, unsigned selector, bo
 {
     struct mode_data mode = {0};
     const struct sensor_timing *timing = &rates[rate];
-    /* 4:3 mode 0 shares mode 27's HTS/VTS and clock, but keeps its own crop. */
-    unsigned sensor_mode = rate == 120 && selector == ML_FPS_120_4_3_SELECTOR ? 0 : timing->mode;
+    /* Night and the mode-0 120 fps stream keep their own crop and use the
+     * validated rate's matching factory timing bytes. */
+    unsigned sensor_mode = timing->mode;
+    if (selector == ML_FPS_120_4_3_SELECTOR || selector == ml_night_sensor_selector(rate))
+        sensor_mode = selector & 0xff;
     return read_mode(rows + sensor_mode * 0x2f0, &mode) &&
            apply_timing(&mode, &timing->factory, &timing->integer, enabled);
 }

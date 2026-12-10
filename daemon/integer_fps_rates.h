@@ -15,6 +15,11 @@
 
 #define ML_FPS_1080P 0x0a
 #define ML_FPS_120_4_3_SELECTOR 0x0400
+#define ML_FPS_NIGHT 0x28
+#define ML_FPS_TRACK 0x34
+#define ML_FPS_SLOW 0
+#define ML_FPS_TIMELAPSE 2
+#define ML_FPS_HYPERLAPSE 0x0a
 
 /* Resolution enum, factory stream group prefix, full-height sensor readout. */
 #define ML_FPS_GEOMETRIES(X) \
@@ -54,6 +59,22 @@ static inline int ml_integer_format(unsigned resolution, unsigned hz)
            (hz != 240 || resolution == ML_FPS_1080P);
 }
 
+static inline int ml_fps_mode_format(int mode, unsigned size, unsigned hz)
+{
+    int wide = size == 0x0a || size == 0x10 || size == 0x2d;
+    int standard_rate = hz == 24 || hz == 30 || hz == 48 || hz == 60;
+    switch (mode) {
+    case 1: return ml_integer_format(size, hz);
+    case ML_FPS_NIGHT: return wide && standard_rate;
+    case ML_FPS_TRACK:
+        return (size == 0x0a || size == 0x2d || size == 0x42 || size == 0x43) && standard_rate;
+    case ML_FPS_SLOW: return (wide && hz == 120) || (size == 0x0a && hz == 240);
+    case ML_FPS_TIMELAPSE: return (wide || size == 0x67) && hz == 30;
+    case ML_FPS_HYPERLAPSE: return wide && hz == 30;
+    default: return 0;
+    }
+}
+
 static inline unsigned ml_sensor_selector(unsigned hz)
 {
     switch (hz) {
@@ -65,10 +86,22 @@ static inline unsigned ml_sensor_selector(unsigned hz)
     }
 }
 
+static inline unsigned ml_night_sensor_selector(unsigned hz)
+{
+    switch (hz) {
+    case 24: return 0x1519;
+    case 30: return 0x1317;
+    case 48: return 0x151e;
+    case 60: return 0x131a;
+    default: return 0;
+    }
+}
+
 static inline int ml_known_sensor_selector(unsigned hz, unsigned selector)
 {
     unsigned expected = ml_sensor_selector(hz);
     return (expected && selector == expected) ||
+           (expected && ml_night_sensor_selector(hz) == selector && selector) ||
            (hz == 120 && selector == ML_FPS_120_4_3_SELECTOR);
 }
 
