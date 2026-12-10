@@ -106,7 +106,7 @@ static int viewfinder_pass(const void *object, size_t label_offset, const void *
 static void log_once(_Atomic bool *seen, const char *message)
 {
     if (!atomic_exchange(seen, true))
-        fprintf(stderr, "magiclapse-video-log: %s\n", message);
+        fprintf(stderr, "magicaction5-video-log: %s\n", message);
 }
 
 #if ML_EXPERIMENTAL_LOG_HIGHLIGHTS
@@ -155,7 +155,7 @@ static int gamma_execute(void *object, void *input)
         if (previous_chromatix && !pointer_at(object, 0x198))
             memcpy((char *)object + 0x198, &previous_chromatix, sizeof(previous_chromatix));
         if (!result && gamma_programmed && atomic_exchange(&preview_applied[view], mode) != mode)
-            fprintf(stderr, "magiclapse-video-log: viewfinder %d gamma mode %d\n", view, mode);
+            fprintf(stderr, "magicaction5-video-log: viewfinder %d gamma mode %d\n", view, mode);
     }
     gamma_override = previous;
     gamma_programmed = previous_programmed;
@@ -265,7 +265,7 @@ static int cc_commands(void *object, void *input, void *offsets)
                  "C-Log2 IPECC141 programmed" : "calibrated IPECC141 programmed");
     if (!result && view >= 0 && atomic_load(&preview_cc_applied[view]) != color) {
         atomic_store(&preview_cc_applied[view], color);
-        fprintf(stderr, "magiclapse-video-log: viewfinder %d color matrix profile %d\n", view, color);
+        fprintf(stderr, "magicaction5-video-log: viewfinder %d color matrix profile %d\n", view, color);
     }
     return result;
 }
@@ -378,12 +378,12 @@ static void *wait_for_camx(void *unused)
             usleep(100000);
     }
     if (!base || !install_callbacks(base)) {
-        fputs("magiclapse-video-log: native CamX callbacks unavailable\n", stderr);
+        fputs("magicaction5-video-log: native CamX callbacks unavailable\n", stderr);
         return NULL;
     }
 #if ML_EXPERIMENTAL_LOG_HIGHLIGHTS
     if (!install_highlight_experiment(base)) {
-        fputs("magiclapse-video-log: experimental highlight callbacks unavailable\n", stderr);
+        fputs("magicaction5-video-log: experimental highlight callbacks unavailable\n", stderr);
         return NULL;
     }
 #endif

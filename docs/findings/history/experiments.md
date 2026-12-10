@@ -1,6 +1,7 @@
 # Action 5 Pro 实验流水（2026-11）
 
 > **历史实验流水。** 当前操作见[工程模式](../../device/README.md)和[部署手册](../../deployment/README.md)。
+> 项目名称及相应路径已统一采用当前命名。
 > 本文按时间保留研究目标、失败尝试及后续修正；早期“当前任务”和接口判断不代表最新状态，
 > 11 月的关机根因与量产态验收见本文末尾的持久调试位记录。当前风险约定见[设备操作纪律](../../device/safety.md)。
 > 原始日志/底稿在本机私有工作区，不入库，也不再作为新手册的必需依赖。
@@ -186,11 +187,11 @@ Photo 模式、JPEG+RAW、LARGE 4:3；测试产物 ~30 组文件在 DCIM（约 1
 
 ### 架构（全部已部署）
 ```
-/data/magiclapse/libmagiclapse_gui.so   GUI 插件（包装 gui_image_loader；指纹闸 30eb933b）
-/data/magiclapse/magiclapse.py          daemon（systemd: magiclapse.service，开机自启）
+/data/magicaction5/libmagicaction5_gui.so   GUI 插件（包装 gui_image_loader；指纹闸 30eb933b）
+/data/magicaction5/magicaction5.py          daemon（systemd: magicaction5.service，开机自启）
 /etc/disp0_plugins_config.json          plugin 指向我们的 .so（备份: /data/local/tmp/*.bak）
-/run/magiclapse/{cmd,status.json}       GUI↔daemon 文件协议
-/run/magiclapse-gui/{status.json,command,tree.txt}  插件状态+自动化验证通道
+/run/magicaction5/{cmd,status.json}       GUI↔daemon 文件协议
+/run/magicaction5-gui/{status.json,command,tree.txt}  插件状态+自动化验证通道
 ```
 源码+构建：`gui/`（zig cc 交叉编译，`gui/build.sh`；历史位置 .agent-work/tmp/action5-recon/gui-src/）
 截图证据：`.agent-work/action5-archive/evidence/panel-screenshot.png`。
@@ -260,7 +261,7 @@ OsmoApp → MenuLayer → ImageSetting::ImageSettingPage      ← 懒创建（�
    插件新命令 `noaod`（SetVisible(AodPage,0)）可临时藏 AOD 层，但息屏背光仍黑，
    视觉验证需真手指唤醒
 
-### 新增插件命令（/run/magiclapse-gui/command）
+### 新增插件命令（/run/magicaction5-gui/command）
 `showparam` / `hideparam`（面板 ShowThisPage/HideThisPage，需页面已懒创建）、
 `noaod` / `resumeaod`（藏/恢复 AOD 层）、status.json 新字段 `param`/`pclicks`
 
@@ -269,7 +270,7 @@ OsmoApp → MenuLayer → ImageSetting::ImageSettingPage      ← 懒创建（�
 
 ### 开关切换 + 真实启停 + 状态持久化（2026-11-14 深夜二期，用户验收通过）
 - **daemon 为唯一状态权威**：param 按钮只是它的一个视图——点击发 start_request
-  （GUI 线程）→ worker 写 `/run/magiclapse/cmd`（`start` 无参 → daemon 用 config.json
+  （GUI 线程）→ worker 写 `/run/magicaction5/cmd`（`start` 无参 → daemon 用 config.json
   持久间隔）→ worker 500ms 轮询 daemon status.json → tick 刷新按钮文字/颜色。
   「持久化」因此无需额外存储：面板重开、**gui 重启（daemon 继续拍）**后按钮自动
   显示真实 running 态（实测重启期间 frames 继续增长、恢复后 running=1 同步）
@@ -290,7 +291,7 @@ OsmoApp → MenuLayer → ImageSetting::ImageSettingPage      ← 懒创建（�
   param 按钮点击只切配置（`enable_request` → worker → cmd），三态显示：
   拍摄中(绿) > 配置开(绿) > 关(灰)
 - **录制键接管（evdev 旁路，不拦原生）**：daemon 常驻 `key_monitor` 线程监听
-  `/dev/input/event0` **KEY_RECORD(0x163)** 按下沿；`enabled=1` 时经 `/run/magiclapse/cmd`
+  `/dev/input/event0` **KEY_RECORD(0x163)** 按下沿；`enabled=1` 时经 `/run/magicaction5/cmd`
   自发自收启停；`enabled=0` 完全忽略（原生行为不变）。1 秒防抖。
 - **首拍语义（`startdelay`）**：录制键触发的 start **首拍延迟一个 interval**——按键时
   原生立刻拍的那张算第 1 张（frames=1 起），间隔拍摄从下一节拍接续。GUI 开关路径
@@ -302,7 +303,7 @@ OsmoApp → MenuLayer → ImageSetting::ImageSettingPage      ← 懒创建（�
   **CameraCtrlPage 在本固件不显示** → `OnPressSnapshot` slot 置换 hook 永不触发
   （代码保留在 gui/ui.c，若未来界面出现则自动生效）
 - 录制键 = gpio-keys `/dev/input/event0` code **0x163 (KEY_RECORD)**——由 daemon
-  keys.log 学习器实测捕获（`/data/magiclapse/keys.log` 记录全部 EV_KEY 按下沿）
+  keys.log 学习器实测捕获（`/data/magicaction5/keys.log` 记录全部 EV_KEY 按下沿）
 - AOD/息屏快拍：黑屏按录制键由固件直接拍照（不经过 GUI），亮屏按键走 WebView 原生
 - evdev 事件结构：紧凑 `<qqHHI` 24 字节；**evdev 注入广播成功也唤不醒 AOD**（只认真
   实输入）；busybox dmesg 无 -w
@@ -424,7 +425,7 @@ ImageSettingPage 同级）：顶部 MiniStatusWin ×2、中部 SmartList ×2 叠
   `settings`/`original_load` 静态量随之移除；`inspect_menu` 只剩**快门接管 hook**
   与控制页探测（shutter 接管不受影响）
 - 间隔拍摄面板（间隔行循环/启停开关/状态/返回）代码保留，用户 UI 不再可达，
-  仅经调试命令 `panel`（/run/magiclapse-gui/command）打开——保留调试通道
+  仅经调试命令 `panel`（/run/magicaction5-gui/command）打开——保留调试通道
 - `menu_attached`/`entries`/`menu_loads`/`native_items` 状态字段保留恒 0（上报
   格式不动，试跑工具兼容）；`entry` 命令成空操作
 - EW ABI 符号（list_* / native_load 等）解析保留未用——偏移资产，后续复用
@@ -443,7 +444,7 @@ ImageSettingPage 同级）：顶部 MiniStatusWin ×2、中部 SmartList ×2 叠
   boot marker）——相机栈在关机收纳瞬间被整体重新拉起
 - 根因 = §14 引入的空闲常态 dcam 连接 + 0.5s 档位轮询：相机服务关机收纳时发现仍有
   活跃客户端/请求，重新初始化相机栈，关机管理放弃。隔离验证：`systemctl stop
-  magiclapse` 后关机真实完成（adb 设备消失、重开机 uptime 清零）
+  magicaction5` 后关机真实完成（adb 设备消失、重开机 uptime 清零）
 
 ### 修复：空闲零 dcam + 档位按需一次性查询
 - **daemon**：删除空闲常态连接与档位轮询；`stop` 即 `cam.close()`；新增 `profile`
@@ -463,7 +464,7 @@ ImageSettingPage 同级）：顶部 MiniStatusWin ×2、中部 SmartList ×2 叠
   upperdir=/overlay/etc, x-systemd.automount`）——开机 systemd 扫描 unit/wants 时
   只见只读底层（原厂 unit），运行期写入上层的 unit 永远错过 boot-time wants 处理；
   运行期 `systemctl start` 正常（overlay 已挂载）
-- 兜底：GUI 插件 worker 首轮幂等 `systemctl start magiclapse.service`（GUI 每次必起，
+- 兜底：GUI 插件 worker 首轮幂等 `systemctl start magicaction5.service`（GUI 每次必起，
   插件经 /data + overlay 层 `/etc/disp0_plugins_config.json` 加载，跨重启可靠）。
   真冷启动验证：开机日志出现全新 `daemon start` 行（休眠 resume 不会重跑 main，
   证明是新拉起的进程）
@@ -496,16 +497,16 @@ ImageSettingPage 同级）：顶部 MiniStatusWin ×2、中部 SmartList ×2 叠
 ### 当时处置与终态
 - 代码保存于 `ad91118`；设备工件、EDL 工具和本机/外置盘双备份均已保存并校验。
 - [回退脚本](../../../deploy/rollback.sh) 恢复原厂插件配置并停用 daemon；原始 ABL/devinfo
-  写后逐字节回读通过。2026-11-14 当时设备回到全原厂、MagicLapse 停用。
+  写后逐字节回读通过。2026-11-14 当时设备回到全原厂、MagicAction5 停用。
 - **2026-11-15 后续单变量对照证明原厂 ABL 也会复现；清理禁止待机调试位后，工程态
   和 production 均通过关机保持。最新设备不是上述全原厂终态，详见下节。**
 
-## 持久调试位清理与原厂引导保留 MagicLapse（2026-11-15，用户验收通过）
+## 持久调试位清理与原厂引导保留 MagicAction5（2026-11-15，用户验收通过）
 
 ### 确认的直接机制与配置来源
 
 此前为防 AOD 干扰截图，曾设置 `persist.dji.gst_frwk.debug=0x40000`，用于禁止相机待机。
-**这是持久调试设置，不是 MagicLapse 日常运行条件；不能在截图后遗留。**
+**这是持久调试设置，不是 MagicAction5 日常运行条件；不能在截图后遗留。**
 
 本次真实 blackbox 日志把机制串起来（以下时刻为相机日志时间）：
 - 原厂 `production / secure_debug=0` 下，13:03:34.689 请求 S3 并启动 force timer；
@@ -520,7 +521,7 @@ ImageSettingPage 同级）：顶部 MiniStatusWin ×2、中部 SmartList ×2 叠
 
 临时工程 ADB 实时读到的值确为 `0x40000`。记录原值后仅清除该位，计算
 `new = old & ~0x40000`，本机得到 `0x0`；其余位保留。完整重启后回读仍为0。
-没有修改 [daemon](../../../daemon/magiclapse.py)、[GUI 功能源码](../../../gui/plugin.c)、PMIC或看门狗；
+没有修改 [daemon](../../../daemon/magicaction5.py)、[GUI 功能源码](../../../gui/plugin.c)、PMIC或看门狗；
 **清位对照期间** devinfo 一直保持1/1，未再次改变。也没有增加开机强制改属性的常驻修复进程。
 
 清理后的系统日志有正证据：`OV50H40` 释放、`global_lock[2]=0`、正常 `Do system suspend`
@@ -533,12 +534,12 @@ ImageSettingPage 同级）：顶部 MiniStatusWin ×2、中部 SmartList ×2 叠
   这不是全原厂状态，不把未测试的恢复锁状态算作通过。
 - 普通文件传输取回新的 production/debug0 启动记录，直接记录调试属性0；
   拔掉 USB 和电池后重开，又得到不同的新 boot_id、`vbat_mode`、production/debug0/属性0。
-- MagicLapse 入口和“开 / 20秒”自动保留；生产模式最终短测新增8对 JPG/DNG，
+- MagicAction5 入口和“开 / 20秒”自动保留；生产模式最终短测新增8对 JPG/DNG，
   JPG 为7296×5472，稳态文件名时间间隔连续20秒。原生首拍过渡21秒、停拍额外照片
   仍保留，不把首尾过渡冒充严格定时帧。
 - 用户确认：停止拍摄后，USB仅充电及纯电池下关机均至少60秒不自启；物理断电后
   再开机，入口与开关/间隔保留。USB仅显示充电图标不算完整自启。
-- 当前是**原厂 ABL + production + MagicLapse**；常规 USB ADB 不枚举相机。
+- 当前是**原厂 ABL + production + MagicAction5**；常规 USB ADB 不枚举相机。
   不需要为日常功能常驻工程引导；维护时仍需合法临时访问和逐笔写入授权。
 - 功能代码未改；仅保留少量一次性启动取证脚本/文本及测试照片。原始日志可能含
   机身身份，不随照片公开分享。本轮未做长时间耐久、功耗测量或拍摄进行中关机测试。

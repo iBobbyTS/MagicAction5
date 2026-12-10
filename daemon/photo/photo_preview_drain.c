@@ -13,7 +13,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define RUNTIME "/run/magiclapse-photo"
+#define RUNTIME "/run/magicaction5-photo"
 #define SERVICE "/usr/lib/libqmmf_recorder_service.so"
 #define CLIENT "/usr/lib/libqmmf_recorder_client.so"
 #define SOURCE "/usr/lib/gstreamer-1.0/libgstdjiqmmfsrc.so"
@@ -168,9 +168,9 @@ static bool recover_photo_preview(int dir, unsigned pid)
      * inherit the camera's LD_PRELOAD. */
     char expected[16], unit[64];
     snprintf(expected, sizeof(expected), "%u", pid);
-    snprintf(unit, sizeof(unit), "--unit=magiclapse-preview-recover-%u", pid);
+    snprintf(unit, sizeof(unit), "--unit=magicaction5-preview-recover-%u", pid);
     char *args[] = {"timeout", "-k", "1", "2", "/usr/bin/systemd-run", "--quiet", "--no-block",
-                    unit, "/bin/sh", "/data/magiclapse/dlog-runtime.sh", "preview-recover", expected, NULL};
+                    unit, "/bin/sh", "/data/magicaction5/dlog-runtime.sh", "preview-recover", expected, NULL};
     char *env[] = {"PATH=/bin:/usr/bin", NULL};
     pid_t child;
     if (posix_spawn(&child, "/usr/bin/timeout", NULL, NULL, args, env))

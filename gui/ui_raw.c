@@ -30,8 +30,8 @@ enum {
     FORMAT_BEHAVIOR=0x1218, FORMAT_UPDATE_VMT=0xf0, PHOTO_FORMAT_CMD=703,
     FORMAT_JPEG=2, FORMAT_JPEG_RAW=3
 };
-static const char *raw_gate_dir="/run/magiclapse-gui/raw-format";
-static const char *raw_preference_path="/data/magiclapse/raw.selected";
+static const char *raw_gate_dir="/run/magicaction5-gui/raw-format";
+static const char *raw_preference_path="/data/magicaction5/raw.selected";
 static int raw_gate_fd=-1,raw_rear_lease=-1,format_shows_raw,raw_rear_was_native;
 static void *format_button,*format_panel;
 static void *overlay_text;

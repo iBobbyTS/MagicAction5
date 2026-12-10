@@ -15,8 +15,8 @@ else:
 
 REBUILD_START_MEMORY = 625_000
 REBUILD_SETTLED_MEMORY = 735_000
-BURST_READY = Path("/run/magiclapse-fps/computational-burst.pid")
-BURST_PREVIEW = Path("/run/magiclapse-photo/computational-preview")
+BURST_READY = Path("/run/magicaction5-fps/computational-burst.pid")
+BURST_PREVIEW = Path("/run/magicaction5-photo/computational-preview")
 PHOTO_PREVIEW_PID = BURST_PREVIEW.with_name("live.pid")
 PREVIEW_REQUEST = struct.Struct("<Q")
 PREVIEW_REPLY = struct.Struct("<QQQ")  # nonce, camera PID, most recent frame on CLOCK_MONOTONIC

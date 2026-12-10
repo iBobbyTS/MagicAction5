@@ -36,7 +36,7 @@ export ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 # EDL用英文逗号分隔多分区输出，本文不支持目录路径含逗号/换行；不自动迁移已有项目。
 python3 -c 'import os; assert not any(ord(c) in (44,10,13) for c in os.environ["ROOT"]), "项目路径含EDL分隔符，停止"'
-test -f gui/build.sh && test -f daemon/magiclapse.service
+test -f gui/build.sh && test -f daemon/magicaction5.service
 test -f deploy/boot-evidence.sh && test -f deploy/boot-evidence.conf
 export CASE="$ROOT/.agent-work/tmp/action5-reproduce"
 test ! -e "$CASE"   # 已有目录就停；维护时加载原env，不覆盖旧备份

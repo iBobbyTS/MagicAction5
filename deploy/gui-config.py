@@ -1,4 +1,4 @@
-"""Install or restore the MagicLapse image loader in the two stock AC204 slots."""
+"""Install or restore the MagicAction5 image loader in the two stock AC204 slots."""
 
 import hashlib
 import json
@@ -11,10 +11,10 @@ from pathlib import Path
 DISPLAYS = (
     ("disp0", "/data/local/tmp/disp0_plugins_config.json.bak",
      "b196b2bd7415a2c4a4970a9292aac7e3b5b01e7f822aad4098aceed2ba6a41cf",
-     "libmagiclapse_gui.so", "menu", "magiclapse-gui"),
-    ("disp1", "/data/magiclapse/disp1_plugins_config.json.factory-ae59b686",
+     "libmagicaction5_gui.so", "menu", "magicaction5-gui"),
+    ("disp1", "/data/magicaction5/disp1_plugins_config.json.factory-ae59b686",
      "ae59b686e0d22bf37838660f74dfb467a4067c64329e2633dc6a3b917599a56c",
-     "libmagiclapse_gui_front.so", "front-param", "magiclapse-gui-front"),
+     "libmagicaction5_gui_front.so", "front-param", "magicaction5-gui-front"),
 )
 
 
@@ -44,7 +44,7 @@ def plan(display, backup_name, digest, lib, mode, state):
     desired = json.loads(stock)
     (slot,) = [item for item in desired["plugins_configs"]
                if item["creator_func_name"] == "gui_image_loader_create"]
-    slot["plugin"] = "/data/magiclapse/" + lib
+    slot["plugin"] = "/data/magicaction5/" + lib
     slot["parameter"] = ["image_loader_id=1;", f"ac_mode={mode};", f"ac_state=/run/{state};"]
     installed = json.loads(current) == desired
     if not installed and current != stock:

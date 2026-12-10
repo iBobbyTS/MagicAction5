@@ -1,10 +1,10 @@
 [Unit]
-Description=MagicLapse opt-in photo preview compaction
+Description=MagicAction5 opt-in photo preview compaction
 After=local-fs.target dji_camera3.service
-ConditionPathExists=/data/magiclapse/preview-compaction.enabled
+ConditionPathExists=/data/magicaction5/preview-compaction.enabled
 
 [Service]
-ExecStart=/usr/bin/python3 -I -B /data/magiclapse/preview_compactor.py --apply
+ExecStart=/usr/bin/python3 -I -B /data/magicaction5/preview_compactor.py --apply
 Restart=on-failure
 RestartSec=5
 RestartPreventExitStatus=78

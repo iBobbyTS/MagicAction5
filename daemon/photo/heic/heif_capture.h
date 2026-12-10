@@ -1,5 +1,5 @@
-#ifndef MAGICLAPSE_HEIF_CAPTURE_H
-#define MAGICLAPSE_HEIF_CAPTURE_H
+#ifndef MAGICACTION5_HEIF_CAPTURE_H
+#define MAGICACTION5_HEIF_CAPTURE_H
 
 #include <stdbool.h>
 #include <stddef.h>

@@ -1,5 +1,5 @@
-#ifndef MAGICLAPSE_GUI_H
-#define MAGICLAPSE_GUI_H
+#ifndef MAGICACTION5_GUI_H
+#define MAGICACTION5_GUI_H
 #include <stdint.h>
 #include <stdatomic.h>
 
@@ -35,7 +35,7 @@ typedef struct {
     _Atomic int control_found;
     _Atomic int touch_hits;
     _Atomic int error;
-    /* magiclapse 面板状态（worker 线程从 /run/magiclapse/status.json 刷新） */
+    /* magicaction5 面板状态（worker 线程从 /run/magicaction5/status.json 刷新） */
     _Atomic int shoot_running;    /* daemon 报告的拍摄状态 */
     _Atomic int shoot_frames;     /* 已拍帧数 */
     _Atomic int shoot_interval;   /* 当前间隔（秒） */

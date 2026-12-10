@@ -19,13 +19,13 @@
 
 /* Only the dji_camera3 application uses these generated profiles. */
 static const char stock_path[] = "/system/etc/gst_frwk_sp.json";
-static const char candidate_path[] = "/run/magiclapse-fps/gst-frwk-candidate.json";
+static const char candidate_path[] = "/run/magicaction5-fps/gst-frwk-candidate.json";
 static const char required_caller[] = "libdcam_frwk_gst_eng.so";
 static const char stock_usf[] = "/system/etc/dji_default_camera_ov50h40_us.json";
 static const char stock_usf_link[] = "/data/camera/dji_default_camera_us_json_link";
 static const char current_usf[] = "/data/camera/dji_current_camera_ov50h40_us.json";
-static const char candidate_usf[] = "/run/magiclapse-fps/default-usf-candidate.json";
-static const char candidate_current[] = "/run/magiclapse-fps/current-usf-candidate.json";
+static const char candidate_usf[] = "/run/magicaction5-fps/default-usf-candidate.json";
+static const char candidate_current[] = "/run/magicaction5-fps/current-usf-candidate.json";
 static const char required_usf_caller[] = "libdcam_usm_v2.so";
 
 __attribute__((visibility("default"), noinline))
@@ -36,7 +36,7 @@ int plugins_init(const char *filename)
         return -ENOSYS;
     Dl_info caller = {0};
     const void *address = __builtin_extract_return_addr(__builtin_return_address(0));
-    static const char candidate[] = "/run/magiclapse-fps/plugins-candidate.conf";
+    static const char candidate[] = "/run/magicaction5-fps/plugins-candidate.conf";
     struct stat info;
     if (filename && !strcmp(filename, "/system/etc/plugins.conf") &&
         dladdr(address, &caller) && caller.dli_fname &&
@@ -106,8 +106,8 @@ int open(const char *filename, int flags, ...)
 #define TIMECODE_CONTEXT 0x5f418
 #define AUDIO_COUNTER_OFFSET 0x68
 
-static const char project_rate[] = "/run/magiclapse-fps/project-integer-rate";
-static const char rate_preference[] = "/data/magiclapse/integer-fps.selected";
+static const char project_rate[] = "/run/magicaction5-fps/project-integer-rate";
+static const char rate_preference[] = "/data/magicaction5/integer-fps.selected";
 static const char camera_server[] = "/usr/lib/libdcam_camera_service_server.so";
 
 static bool prefer_integer_rate(void)
@@ -324,9 +324,9 @@ int tc_in_calc_vsync(float fps, uint32_t *period_ns)
     return 0;
 }
 
-static const char hint[] = "/run/magiclapse-fps/timing-intent";
-static const char graph_trace[] = "/run/magiclapse-fps/graph.trace";
-static const char trace_enable[] = "/run/magiclapse-fps/trace.enabled";
+static const char hint[] = "/run/magicaction5-fps/timing-intent";
+static const char graph_trace[] = "/run/magicaction5-fps/graph.trace";
+static const char trace_enable[] = "/run/magicaction5-fps/trace.enabled";
 
 static void trace_graph(const char *group, const char *requested, uint32_t selector, const char *rate)
 {
@@ -372,7 +372,7 @@ void gst_fwrk_stream_profile_change_10bit_group_id_to_normal(const char *name, c
 
 static int project_matches(const char *expected)
 {
-    int fd = open("/run/magiclapse-fps/project-integer-rate", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = open("/run/magicaction5-fps/project-integer-rate", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0)
         return 0;
     char rate[8];
@@ -404,7 +404,7 @@ static void publish_hint(const char *mode)
         unlink(hint);
         return;
     }
-    char staging[] = "/run/magiclapse-fps/property-hint.XXXXXX";
+    char staging[] = "/run/magicaction5-fps/property-hint.XXXXXX";
     int fd = mkostemp(staging, O_CLOEXEC);
     if (fd < 0) {
         unlink(hint);

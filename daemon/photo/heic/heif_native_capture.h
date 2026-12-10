@@ -6,7 +6,7 @@
 #include <unistd.h>
 
 #ifndef ML_HEIF_NATIVE_DIR
-#define ML_HEIF_NATIVE_DIR "/run/magiclapse-native-heif/"
+#define ML_HEIF_NATIVE_DIR "/run/magicaction5-native-heif/"
 #endif
 #define ML_HEIF_NATIVE_ENABLE ML_HEIF_NATIVE_DIR "enabled"
 #define ML_HEIF_NATIVE_SLOT ML_HEIF_NATIVE_DIR "slot.nv12"

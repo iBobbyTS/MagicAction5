@@ -1,8 +1,8 @@
-/* magiclapse GUI 插件 — 包装原厂图像加载插件获得 GUI 进程内执行权，
+/* magicaction5 GUI 插件 — 包装原厂图像加载插件获得 GUI 进程内执行权，
    在原生设置列表插入「间隔拍摄」入口并渲染控制面板。
    后屏完整路径继承自 action-control。 */
 #define _GNU_SOURCE
-#include "magiclapse.h"
+#include "magicaction5.h"
 #include "sha256.h"
 #include "../daemon/photo/live_photo/live_photo_capture.h"
 #include "../daemon/video/color/video_color_state.h"
@@ -23,9 +23,9 @@
 #ifndef ML_REAL_IMAGE_PLUGIN
 #define ML_REAL_IMAGE_PLUGIN "/usr/lib/libgui_image_loader.so"
 #endif
-#define ML_DAEMON_DIR "/run/magiclapse"
-#define ML_REAR_STATE "/run/magiclapse-gui"
-#define ML_FRONT_STATE "/run/magiclapse-gui-front"
+#define ML_DAEMON_DIR "/run/magicaction5"
+#define ML_REAR_STATE "/run/magicaction5-gui"
+#define ML_FRONT_STATE "/run/magicaction5-gui-front"
 
 MlStatus ml_status;
 char ml_ui_debug[65536];
@@ -45,7 +45,7 @@ static int command_wake_fd=-1;
 static void load_original(void) {
     real_library=dlopen(ML_REAL_IMAGE_PLUGIN,RTLD_NOW|RTLD_LOCAL|RTLD_NODELETE);
     if(real_library)real_create=(int (*)(const char *,void **))dlsym(real_library,"gui_image_loader_create");
-    if(!real_create)fprintf(stderr,"magiclapse-gui: original image plugin unavailable: %s\n",dlerror());
+    if(!real_create)fprintf(stderr,"magicaction5-gui: original image plugin unavailable: %s\n",dlerror());
 }
 
 static void user_event(void *unused,int32_t *changed) {
@@ -194,11 +194,11 @@ static void *report_worker(void *unused) {
     int status_fail=0;
     if(!front_display)mkdir(ML_DAEMON_DIR,0777);
     /* 自启兜底：/etc 是 automount overlay，开机 systemd 扫描 unit 时只看到
-       只读底层（无 magiclapse），wants 自启永不生效；GUI 起来时 overlay 已挂载，
+       只读底层（无 magicaction5），wants 自启永不生效；GUI 起来时 overlay 已挂载，
        此处幂等 start 一次保证 daemon 常驻（已 active 则为空操作） */
-    if(!front_display && system("systemctl start magiclapse.service >/dev/null 2>&1")){}
-    if(!front_display && access("/data/magiclapse/preview-compaction.enabled",F_OK)==0)
-        (void)system("systemctl --no-block start magiclapse-preview.service >/dev/null 2>&1");
+    if(!front_display && system("systemctl start magicaction5.service >/dev/null 2>&1")){}
+    if(!front_display && access("/data/magicaction5/preview-compaction.enabled",F_OK)==0)
+        (void)system("systemctl --no-block start magicaction5-preview.service >/dev/null 2>&1");
     int video_color_boot_requested=0,video_color_restore_requested=0;
     for(;;) {
         if(front_display) {
@@ -292,14 +292,14 @@ static void *report_worker(void *unused) {
         int ready=access(ML_LOG_RUNTIME "ready",R_OK)==0;
         if(!front_display) {
             if(!video_color_boot_requested && !ready && atomic_load(&ml_status.root_ready) &&
-               access("/data/magiclapse/dlog.enabled",F_OK)==0 &&
-               access("/run/magiclapse-dlog-attempted",F_OK)!=0) {
+               access("/data/magicaction5/dlog.enabled",F_OK)==0 &&
+               access("/run/magicaction5-dlog-attempted",F_OK)!=0) {
                 char brightness[24];
                 if(read_small("/sys/class/backlight/panel0-backlight/brightness",brightness,sizeof(brightness))>0 &&
                    atoi(brightness)>0) {
                     video_color_boot_requested=1;
-                    (void)system("systemd-run --quiet --no-block --unit=magiclapse-dlog-boot "
-                                 "/bin/sh /data/magiclapse/dlog-runtime.sh boot");
+                    (void)system("systemd-run --quiet --no-block --unit=magicaction5-dlog-boot "
+                                 "/bin/sh /data/magicaction5/dlog-runtime.sh boot");
                 }
             }
         }
@@ -375,7 +375,7 @@ static void *report_worker(void *unused) {
                 atomic_compare_exchange_strong(&ml_status.video_color_request,&selection,0);
             }
         } else if(!front_display) {
-            int saved=access("/data/magiclapse/dlog-selection.json",R_OK)==0;
+            int saved=access("/data/magicaction5/dlog-selection.json",R_OK)==0;
             if(!ready || !atomic_load(&ml_status.video_color_eligible) || (active!=ML_COLOR_STOCK)==saved) {
                 video_color_restore_requested=0;
             } else if(!video_color_restore_requested) {
@@ -487,8 +487,8 @@ static void parse_params(const char *p) {
 }
 
 static void attach_extension(void) {
-    const char *mode=param_mode?param_mode:getenv("MAGICLAPSE_GUI_MODE");
-    const char *directory=param_state?param_state:getenv("MAGICLAPSE_GUI_STATE");
+    const char *mode=param_mode?param_mode:getenv("MAGICACTION5_GUI_MODE");
+    const char *directory=param_state?param_state:getenv("MAGICACTION5_GUI_STATE");
     if(!mode || !directory)return;
     if(!strcmp(mode,"front-param") && !strcmp(directory,ML_FRONT_STATE))front_display=1;
     else if(strcmp(mode,"menu") || !strcmp(directory,ML_FRONT_STATE)
@@ -499,7 +499,7 @@ static void attach_extension(void) {
         :"30eb933b1c2315984e150885124d277c13c1cef3194ba6c08cb3d4d1f6656db1";
     char digest[65];
     if(ac_sha256_file("/proc/self/exe",digest) || strcmp(digest,expected)) {
-        fprintf(stderr,"magiclapse-gui: unsupported GUI fingerprint for %s; using original plugin\n",mode);
+        fprintf(stderr,"magicaction5-gui: unsupported GUI fingerprint for %s; using original plugin\n",mode);
         return;
     }
     mkdir(directory,0700);
@@ -518,7 +518,7 @@ static void attach_extension(void) {
     if(!ew_context)return;
     void *slots[3];memcpy(slots,(char *)ew_context+0x70,sizeof(slots));
     if(slots[0]||slots[1]||slots[2]) {
-        fprintf(stderr,"magiclapse-gui: user event slot occupied; using original plugin\n");return;
+        fprintf(stderr,"magicaction5-gui: user event slot occupied; using original plugin\n");return;
     }
     menu_mode=1;
     /* 哨兵初始化：enable_request=0 是合法值（关），不置 -1 的话每次 gui 重启
@@ -533,7 +533,7 @@ static void attach_extension(void) {
     atomic_store(&ml_status.photo_hdr_request,-1);
     if(ml_ui_prepare(front_display)) {atomic_store(&ml_status.error,2);menu_mode=0;return;}
     if(!ml_prepare_fps_labels(front_display))
-        fprintf(stderr,"magiclapse-gui: video rate label map unavailable\n");
+        fprintf(stderr,"magicaction5-gui: video rate label map unavailable\n");
     ml_prepare_log_preview(front_display);
     command_wake_fd=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
     pthread_t worker;
@@ -546,7 +546,7 @@ static void attach_extension(void) {
     atomic_thread_fence(memory_order_release);
     register_event(ew_context,user_event,NULL,NULL);
     atomic_store(&attached,1);
-    fprintf(stderr,"magiclapse-gui: registered %s callback\n",mode);
+    fprintf(stderr,"magicaction5-gui: registered %s callback\n",mode);
 }
 
 __attribute__((visibility("default")))

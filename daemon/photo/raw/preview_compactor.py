@@ -176,12 +176,12 @@ def version(st):
 # This version was verified with the AC204 internal exFAT store and index schema 19.
 MEDIA = Path('/mnt/media_rw/emulated')
 MOUNTINFO = Path('/proc/self/mountinfo')
-OPT_IN = Path('/data/magiclapse/preview-compaction.enabled')
-RAW_GATE = Path('/run/magiclapse-gui/raw-format/selected')
+OPT_IN = Path('/data/magicaction5/preview-compaction.enabled')
+RAW_GATE = Path('/run/magicaction5-gui/raw-format/selected')
 DO_NOT_DISTURB = 0.30  # quiet after the last CLOSE_WRITE; never substitutes for the index
 PAIR_TIMEOUT = 20.0
 LIVE_START_GRACE = 4.0
-LIVE_RUNTIME = Path('/run/magiclapse-photo')
+LIVE_RUNTIME = Path('/run/magicaction5-photo')
 MAX_JPG = 32 * 1024 * 1024
 FIRMWARE = {
     '/usr/lib/libdcam_camera_service_server.so': 'da7713234f19353054fd9faede2fa9feb211a99564ba4352d796d538cf9c859f',
@@ -372,7 +372,7 @@ class Prepared:
             dir_st = os.fstat(folder)
             require(dir_st.st_dev == self.stamps[0][0], 'staging directory is not on source volume')
             os.fsync(folder)  # fail *before* staging on a filesystem without directory sync
-            name = '.magiclapse-preview-' + secrets.token_hex(8)
+            name = '.magicaction5-preview-' + secrets.token_hex(8)
             fd = os.open(name,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=folder)
             tmp = name
             with os.fdopen(fd,'w+b') as f:

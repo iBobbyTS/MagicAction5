@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from .live_photo_pair import pair_live_photo
 from ..media import media_folders
 
-RUNTIME = Path("/run/magiclapse-photo")
+RUNTIME = Path("/run/magicaction5-photo")
 ENABLE = RUNTIME / "live.enabled"
 LOADED = RUNTIME / "live.pid"
 WARM = RUNTIME / "live.warm"
@@ -21,8 +21,8 @@ ACTIVE = RUNTIME / "live.encoder"
 READY = RUNTIME / "live.frames"
 HEIC_READY = RUNTIME / "live.heic.frames"
 HEIC_ENCODING = RUNTIME / "live.heic.encoding"
-ROOT = Path("/data/magiclapse")
-MUX = ROOT / "magiclapse-live-mux"
+ROOT = Path("/data/magicaction5")
+MUX = ROOT / "magicaction5-live-mux"
 START_MEMORY = 825_000
 VISIBLE_NS = 3_000_000_000
 SPOOL_HEADER = struct.Struct("<8sQQQQQ")

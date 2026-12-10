@@ -27,7 +27,7 @@
 #include <unistd.h>
 
 static const char camx[] = "/usr/lib/hw/camera.qcom.so";
-static const char native_enable[] = "/data/magiclapse/native-heif.enabled";
+static const char native_enable[] = "/data/magicaction5/native-heif.enabled";
 enum { JPEG_SLOT = 0x1e27f00, JPEG_THUNK_SLOT = 0x1e28098,
        JPEG_ENTRY = 0x107c180, JPEG_THUNK_ENTRY = 0x107fcd0 };
 typedef int (*job_fn)(void *, void *);
@@ -496,7 +496,7 @@ static int wait_for_native_enable(void)
     int fd = inotify_init1(IN_CLOEXEC);
     if (fd < 0)
         return 0;
-    int watch = inotify_add_watch(fd, "/data/magiclapse", IN_CREATE | IN_ATTRIB | IN_MOVED_TO);
+    int watch = inotify_add_watch(fd, "/data/magicaction5", IN_CREATE | IN_ATTRIB | IN_MOVED_TO);
     if (watch < 0) {
         close(fd);
         return 0;

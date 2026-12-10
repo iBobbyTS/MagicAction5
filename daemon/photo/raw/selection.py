@@ -7,7 +7,7 @@ import time
 from ..settings import settle
 from .preview_compactor import OPT_IN, RAW_GATE, open_raw_gate
 
-RAW_PREFERENCE = Path("/data/magiclapse/raw.selected")
+RAW_PREFERENCE = Path("/data/magicaction5/raw.selected")
 JPEG_RAW = 2
 
 

@@ -3,18 +3,12 @@
 set -eu
 unit=dji_camera3.service
 recorder=qmmf-server.service
-root=/data/magiclapse
-lib="$root/libmagiclapse_photo_app.so"
-if [ -f "$root/libmagiclapse_live_photo.so" ] && [ ! -L "$root/libmagiclapse_live_photo.so" ]; then
-    lib="$root/libmagiclapse_live_photo.so"
-fi
+root=/data/magicaction5
+lib="$root/libmagicaction5_photo_app.so"
 candidate=$lib.candidate
-sensor="$root/libmagiclapse_qmmf_capture.so"
-if [ -f "$root/libmagiclapse_integer_sensor.so" ] && [ ! -L "$root/libmagiclapse_integer_sensor.so" ]; then
-    sensor="$root/libmagiclapse_integer_sensor.so"
-fi
+sensor="$root/libmagicaction5_qmmf_capture.so"
 replace_sensor=${1:-0}
-timer=magiclapse-live-update-restore
+timer=magicaction5-live-update-restore
 check_idle() {
     timeout 4 /usr/bin/python3 -I -B "$root/camera_control.py" --check-idle
 }
@@ -51,13 +45,13 @@ for entry in \
     fi
 done
 test ! -L "$root" && test ! -L "$lib" && test ! -L "$candidate" && test -x "$lib" && test -x "$candidate"
-test ! -e /run/magiclapse-photo/live.frames.tmp
+test ! -e /run/magicaction5-photo/live.frames.tmp
 case "$replace_sensor" in 0|1) ;; *) exit 2 ;; esac
 systemctl is-active --quiet "$unit"
 systemctl is-active --quiet "$recorder"
 pid=$(systemctl show -P MainPID "$unit")
 test "$pid" -gt 1
-test "$(cat /run/magiclapse-photo/live.pid)" = "$pid"
+test "$(cat /run/magicaction5-photo/live.pid)" = "$pid"
 grep -Fq " $lib" "/proc/$pid/maps"
 ! grep -Fq " $lib (deleted)" "/proc/$pid/maps"
 check_idle
@@ -133,7 +127,7 @@ for i in 1 2 3 4 5 6; do
         fi
     fi
     if [ "$fresh" -gt 1 ] && [ "$fresh" != "$pid" ] &&
-        [ "$(cat /run/magiclapse-photo/live.pid 2>/dev/null || true)" = "$fresh" ] &&
+        [ "$(cat /run/magicaction5-photo/live.pid 2>/dev/null || true)" = "$fresh" ] &&
         grep -Fq " $lib" "/proc/$fresh/maps" && check_idle; then
         systemctl stop "$timer.timer"
         rm -f "$backup"

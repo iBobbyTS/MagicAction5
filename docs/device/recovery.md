@@ -11,23 +11,23 @@
 若计划切回日常模式，在工程 ADB 在线时安装 [boot-evidence.sh](../../deploy/boot-evidence.sh) 和 [drop-in](../../deploy/boot-evidence.conf)，用于核对切换后的启动模式和属性。它们读事实后退出，不连接camera API，不常驻、不从媒体读指令；取证失败不能阻止daemon启动。
 
 ```bash
-adb -s "$SER" shell 'set -e; mkdir -p /etc/systemd/system/magiclapse.service.d /data/magiclapse/boot-evidence; chmod 700 /data/magiclapse/boot-evidence'
-adb -s "$SER" push "$ROOT/deploy/boot-evidence.sh" /data/magiclapse/boot-evidence.sh
-adb -s "$SER" push "$ROOT/deploy/boot-evidence.conf" /etc/systemd/system/magiclapse.service.d/boot-evidence.conf
-adb -s "$SER" shell 'set -e; chmod 644 /data/magiclapse/boot-evidence.sh /etc/systemd/system/magiclapse.service.d/boot-evidence.conf; /bin/sh -n /data/magiclapse/boot-evidence.sh'
+adb -s "$SER" shell 'set -e; mkdir -p /etc/systemd/system/magicaction5.service.d /data/magicaction5/boot-evidence; chmod 700 /data/magicaction5/boot-evidence'
+adb -s "$SER" push "$ROOT/deploy/boot-evidence.sh" /data/magicaction5/boot-evidence.sh
+adb -s "$SER" push "$ROOT/deploy/boot-evidence.conf" /etc/systemd/system/magicaction5.service.d/boot-evidence.conf
+adb -s "$SER" shell 'set -e; chmod 644 /data/magicaction5/boot-evidence.sh /etc/systemd/system/magicaction5.service.d/boot-evidence.conf; /bin/sh -n /data/magicaction5/boot-evidence.sh'
 ```
 
-它按boot_id保存 `/data/magiclapse/boot-evidence/boot-UUID.txt`，内部媒体已挂载时复制到 `DCIM/MAGICLAPSE_BOOT_UUID.txt`。**完整性标记只是写到末尾，不代表每个读数有效**，必须检查实际字段。记录含机身身份，勿随照片公开分享；本机已验终态保留这两项诊断。可选不安装，但此时不能宣称用本文方法证明了无ADB的production/属性状态。
+它按boot_id保存 `/data/magicaction5/boot-evidence/boot-UUID.txt`，内部媒体已挂载时复制到 `DCIM/MAGICACTION5_BOOT_UUID.txt`。**完整性标记只是写到末尾，不代表每个读数有效**，必须检查实际字段。记录含机身身份，勿随照片公开分享；本机已验终态保留这两项诊断。可选不安装，但此时不能宣称用本文方法证明了无ADB的production/属性状态。
 
 ### 在工程态验证启动记录导出
 
 启动记录私有原件可先用ADB读取。媒体可用后手动再运行同一只读脚本可补导出已存在的原件；**它不重采集同boot_id，改属性后必须新boot验证，不能拿旧原件当新值**。
 
 ```bash
-adb -s "$SER" shell 'set -e; /bin/sh /data/magiclapse/boot-evidence.sh; sync'
+adb -s "$SER" shell 'set -e; /bin/sh /data/magicaction5/boot-evidence.sh; sync'
 ```
 
-人工选USB“文件传输”，从Mac实际相机卷的DCIM读取 `MAGICLAPSE_BOOT_当前UUID.txt`，保存到CASE；核对boot_id、工程模式和属性禁待机位为0，以及与私有原件一致。Mac不一定已经挂载，USB识别到相机/进入选择框不算文件传输成功；不要猜固定卷名或用文件修改时间代替boot_id。
+人工选USB“文件传输”，从Mac实际相机卷的DCIM读取 `MAGICACTION5_BOOT_当前UUID.txt`，保存到CASE；核对boot_id、工程模式和属性禁待机位为0，以及与私有原件一致。Mac不一定已经挂载，USB识别到相机/进入选择框不算文件传输成功；不要猜固定卷名或用文件修改时间代替boot_id。
 
 无新记录、媒体未挂载、字段失败，就先停在工程态排查。不要恢复原厂ABL后才发现没有取证路径，也不要为抓屏再次打开禁止待机位。
 
@@ -54,7 +54,7 @@ cmp "$READS/stock-devinfo.bin" "$READS/before-stock-devinfo.bin"
 "$EDL_PY" "$EDL_REPO/edl.py" reset --resetmode=reset --loader="$LOADER"
 ```
 
-两项都逐字节匹配才启动。**不执行恢复锁定/fastboot lock，不停用MagicLapse，不还原用户配置，不把属性设回0x40000**。常规USB ADB此后可能不枚举，这不是失败，也不是production证明。
+两项都逐字节匹配才启动。**不执行恢复锁定/fastboot lock，不停用MagicAction5，不还原用户配置，不把属性设回0x40000**。常规USB ADB此后可能不枚举，这不是失败，也不是production证明。
 
 ### 日常模式验收
 
@@ -74,7 +74,7 @@ cmp "$READS/stock-devinfo.bin" "$READS/before-stock-devinfo.bin"
 
 短按电源是待机；待机黑屏先唤醒，不能直接长按后把黑屏当关机。**ADB断开、屏幕黑或充电图标均不是单独的断电证据**。任一项失败就保留现场，不重复随机按键、刷写或relock。
 
-日常正常开机后从上述参数面板使用MagicLapse，无需电脑常驻。已验范围为停止拍摄后的关机；拍摄中关机、长期耐久/功耗、其他固件、relock后保留应用均未验证。
+日常正常开机后从上述参数面板使用MagicAction5，无需电脑常驻。已验范围为停止拍摄后的关机；拍摄中关机、长期耐久/功耗、其他固件、relock后保留应用均未验证。
 
 ## 恢复原始锁状态
 
@@ -116,7 +116,7 @@ cmp "$READS/original-runtime-devinfo.bin" "$BACKUP/lun4/devinfo.bin"
 
 ## 版本和证据边界
 
-当前整套应用已在工程态验证部署、重启恢复、前后屏操作与实拍。原厂 ABL 下保留应用、清除 `0x40000` 后双供电关机保持 60 秒和断电重开，已有早期 MagicLapse 间隔拍摄版本的实测记录。当前整套版本的 `production` 冷启动和实拍待复验。见[历史验收记录](../findings/history/experiments.md#持久调试位清理与原厂引导保留-magiclapse2026-11-15用户验收通过)。
+当前整套应用已在工程态验证部署、重启恢复、前后屏操作与实拍。原厂 ABL 下保留应用、清除 `0x40000` 后双供电关机保持 60 秒和断电重开，已有早期 MagicAction5 间隔拍摄版本的实测记录。当前整套版本的 `production` 冷启动和实拍待复验。见[历史验收记录](../findings/history/experiments.md#持久调试位清理与原厂引导保留-magicaction52026-11-15用户验收通过)。
 
 两份公开诊断文件来自已实机版本，脚本SHA256为 `9d8462bcd67500f8fd5c7212d7a1282e79f4e79c21347deb1568e4011acb52e5`，drop-in为 `3b9fd0c01352d37e2696ad4ec04380f29bef86ef726ad036cc214c82e360b56f`。它们不是功能依赖或新的root控制通道。
 

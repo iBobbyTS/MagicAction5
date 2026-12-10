@@ -129,7 +129,7 @@ static bool write_timing(const struct mode_data *mode, const struct timing_value
 
 static unsigned requested_rate(void)
 {
-    int fd = open("/run/magiclapse-fps/timing-intent", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = open("/run/magicaction5-fps/timing-intent", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0)
         return 0;
     char content[8] = {0};

@@ -37,7 +37,7 @@ bash deploy/deploy.sh "$SER" --rear-gui-only
 
 这一分支只写入后屏插件并尝试重载后屏，写入的插件会保留在设备上。若相机是在充电引导后熄屏，脚本仅写入插件，在下次后屏 GUI 启动时加载。前屏、后台、Log 录像或双屏取景有改动时用全量部署。
 
-拍照运行组件可用 `bash deploy/deploy.sh "$SER" --photo-runtime-only` 单独更新。旧参数 `--live-photo-only` 仍可用。新装使用 `libmagiclapse_photo_app.so` 和 `libmagiclapse_qmmf_capture.so`。已安装的设备沿用当前服务加载的旧库路径，使快速更新和回退继续匹配同一个文件。
+拍照运行组件可用 `bash deploy/deploy.sh "$SER" --photo-runtime-only` 单独更新。此入口要求已完成全量部署。
 
 部件级调试还有两个入口。[录像 Log 运行时脚本](../../deploy/video-log-runtime.sh)负责加载和重载已安装的相机运行时，`refresh` 会检查相机空闲，必要时重启相机服务。[RAW 预览压缩脚本](../../deploy/preview-compaction.sh)支持单独检查、首次安装和启停预览压缩服务。两者平时随全量部署处理。
 
@@ -72,13 +72,13 @@ python3 - <<'PY'
 from pathlib import Path
 import os,hashlib
 root=Path(os.environ['ROOT'])
-for rel in ['gui/libmagiclapse_gui.so', 'daemon/libmagiclapse_video_log_native.so',
-            'daemon/magiclapse.py', 'daemon/camera_control.py', 'daemon/control_socket.py',
+for rel in ['gui/libmagicaction5_gui.so', 'daemon/libmagicaction5_video_log_native.so',
+            'daemon/magicaction5.py', 'daemon/camera_control.py', 'daemon/control_socket.py',
             'daemon/video/color/video_color.py', 'daemon/photo/raw/preview_compactor.py']:
     p=root/rel; print(hashlib.sha256(p.read_bytes()).hexdigest(),rel)
 PY
-adb -s "$SER" shell 'cd /data/magiclapse && sha256sum libmagiclapse_gui.so libmagiclapse_gui_front.so libmagiclapse_video_log_native.so magiclapse.py camera_control.py control_socket.py video/color/video_color.py preview_compactor.py'
-adb -s "$SER" shell 'for status in /run/magiclapse-gui/status.json /run/magiclapse-gui-front/status.json /run/magiclapse/status.json; do cat "$status" && echo; done'
+adb -s "$SER" shell 'cd /data/magicaction5 && sha256sum libmagicaction5_gui.so libmagicaction5_gui_front.so libmagicaction5_video_log_native.so magicaction5.py camera_control.py control_socket.py video/color/video_color.py preview_compactor.py'
+adb -s "$SER" shell 'for status in /run/magicaction5-gui/status.json /run/magicaction5-gui-front/status.json /run/magicaction5/status.json; do cat "$status" && echo; done'
 ```
 
 预期：GUI `attached=1,error=0`，daemon运行但未主动拍摄。**GUI的`shutter`是钩子安装布尔值，不是按键次数**；物理按键路径看daemon的KEY_RECORD启停日志。面板关闭时 `param/photo=0` 正常。
@@ -95,7 +95,7 @@ adb -s "$SER" shell 'set -e; sync; reboot'
 # 等相机正常启动、目标ADB重新在线；不要手动systemctl start来“验证自启”。
 adb -s "$SER" shell cat /proc/sys/kernel/random/boot_id
 adb -s "$SER" shell getprop persist.dji.gst_frwk.debug
-adb -s "$SER" shell 'for status in /run/magiclapse-gui/status.json /run/magiclapse-gui-front/status.json /run/magiclapse/status.json; do cat "$status" && echo; done'
+adb -s "$SER" shell 'for status in /run/magicaction5-gui/status.json /run/magicaction5-gui-front/status.json /run/magicaction5/status.json; do cat "$status" && echo; done'
 ```
 
 核对工程 ADB 恢复、新 `boot_id` 不同、禁止待机位仍为 0（或本来未配置），以及前后屏插件和后台自行恢复。先核对已保存的开关、间隔及色彩选择，再手动切换做功能测试。
@@ -124,7 +124,7 @@ adb -s "$SER" shell df -k /mnt/media_rw/emulated
 cd "$ROOT"
 bash deploy/rollback.sh "$SER"
 adb -s "$SER" shell sha256sum /etc/disp0_plugins_config.json /etc/disp1_plugins_config.json
-adb -s "$SER" shell systemctl show magiclapse.service magiclapse-preview.service -p Id -p LoadState -p ActiveState
+adb -s "$SER" shell systemctl show magicaction5.service magicaction5-preview.service -p Id -p LoadState -p ActiveState
 ```
 
-确认两个哈希与本机原厂备份一致、服务 `ActiveState=inactive`，且界面上的 MagicLapse 入口已消失。应用层回退到此结束，保留现有引导、锁状态、调试属性、照片和程序文件。
+确认两个哈希与本机原厂备份一致、服务 `ActiveState=inactive`，且界面上的 MagicAction5 入口已消失。应用层回退到此结束，保留现有引导、锁状态、调试属性、照片和程序文件。

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Experiment-only: read boot facts once per boot, then exit. No camera API calls.
 umask 077
-PRIVATE=/data/magiclapse/boot-evidence
+PRIVATE=/data/magicaction5/boot-evidence
 MEDIA=/mnt/media_rw/emulated/DCIM
 BOOT_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || exit 0
 case "$BOOT_ID" in
@@ -36,7 +36,7 @@ if [ ! -e "$RECORD" ]; then
 fi
 # Only export if the real internal-media filesystem is mounted. No waiting loop.
 if [ -d "$MEDIA" ] && awk '$2 == "/mnt/media_rw/emulated" { found=1 } END { exit !found }' /proc/mounts; then
-    EXPORT="$MEDIA/MAGICLAPSE_BOOT_$BOOT_ID.txt"
+    EXPORT="$MEDIA/MAGICACTION5_BOOT_$BOOT_ID.txt"
     if [ ! -e "$EXPORT" ] && [ ! -L "$EXPORT" ]; then
         cp "$RECORD" "$EXPORT" || :
     fi

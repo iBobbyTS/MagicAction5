@@ -3,7 +3,7 @@
 set -euo pipefail
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 CODE="$ROOT/daemon/photo/raw/preview_compactor.py"
-UNIT="$ROOT/daemon/magiclapse-preview.service"
+UNIT="$ROOT/daemon/magicaction5-preview.service"
 SER=123456789ABCDEF
 remote() { adb -s "$SER" shell -T "$@"; }
 check() {
@@ -33,8 +33,8 @@ print('payload = '+repr(payload))
 print('''
 import base64, os, stat
 from pathlib import Path
-paths = [Path('/data/magiclapse/preview_compactor.py'), Path('/etc/systemd/system/magiclapse-preview.service')]
-marker = Path('/data/magiclapse/preview-compaction.enabled')
+paths = [Path('/data/magicaction5/preview_compactor.py'), Path('/etc/systemd/system/magicaction5-preview.service')]
+marker = Path('/data/magicaction5/preview-compaction.enabled')
 if os.getuid() != 0 or os.path.lexists(marker):
     raise RuntimeError('root required; existing opt-in marker refused')
 for p in paths:
@@ -68,13 +68,13 @@ PY
         preflight
         code_sha=$(shasum -a 256 "$CODE" | awk '{print $1}')
         unit_sha=$(shasum -a 256 "$UNIT" | awk '{print $1}')
-        printf '%s  /data/magiclapse/preview_compactor.py\n%s  /etc/systemd/system/magiclapse-preview.service\n' "$code_sha" "$unit_sha" | remote sha256sum -c -
-        remote 'set -e; umask 077; p=/data/magiclapse/preview-compaction.enabled; test ! -L "$p"; if [ -e "$p" ]; then test -f "$p"; else : > "$p"; fi; systemctl enable --now magiclapse-preview.service'
+        printf '%s  /data/magicaction5/preview_compactor.py\n%s  /etc/systemd/system/magicaction5-preview.service\n' "$code_sha" "$unit_sha" | remote sha256sum -c -
+        remote 'set -e; umask 077; p=/data/magicaction5/preview-compaction.enabled; test ! -L "$p"; if [ -e "$p" ]; then test -f "$p"; else : > "$p"; fi; systemctl enable --now magicaction5-preview.service'
         ;;
     disable)
         test "$#" = 1
-        remote systemctl disable --now magiclapse-preview.service
-        remote 'set -e; p=/data/magiclapse/preview-compaction.enabled; if [ -e "$p" ]; then test ! -L "$p"; test "$(realpath "$p")" = /data/magiclapse/preview-compaction.enabled; unlink "$p"; fi'
+        remote systemctl disable --now magicaction5-preview.service
+        remote 'set -e; p=/data/magicaction5/preview-compaction.enabled; if [ -e "$p" ]; then test ! -L "$p"; test "$(realpath "$p")" = /data/magicaction5/preview-compaction.enabled; unlink "$p"; fi'
         ;;
     *) echo 'usage: preview-compaction.sh check|preflight|install|enable --accept-main-jpg-removal|disable' >&2; exit 2 ;;
 esac

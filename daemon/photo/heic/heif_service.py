@@ -33,10 +33,10 @@ if __package__ == "photo.heic":
 else:
     from ...camera_control import Camera, picture_geometry
 
-WORKER = Path("/data/magiclapse/heif_grid.py")
-PACKER = Path("/data/magiclapse/libmagiclapse_heif.so")
-NATIVE = Path("/run/magiclapse-native-heif")
-NATIVE_ENABLE = Path("/data/magiclapse/native-heif.enabled")
+WORKER = Path("/data/magicaction5/heif_grid.py")
+PACKER = Path("/data/magicaction5/libmagicaction5_heif.so")
+NATIVE = Path("/run/magicaction5-native-heif")
+NATIVE_ENABLE = Path("/data/magicaction5/native-heif.enabled")
 SLOT = NATIVE / "slot.nv12"
 ENABLED = NATIVE / "enabled"
 HDR_OUTPUT = NATIVE / "hdr-output"

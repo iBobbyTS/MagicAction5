@@ -1,6 +1,7 @@
 # Action 5 Pro（AC204）开发过程与历史方案
 
 > **早期实现归档。** 当前操作见[工程模式](../../device/README.md)和[部署手册](../../deployment/README.md)。
+> 项目名称及相应路径已统一采用当前命名。
 > 下文阶段章节含已撤销的设置列表入口、早期构建路径和实验步骤；保留用于溯源，不从头复制执行。
 > 当前有效入口是普通拍照的拍摄参数面板，初次安装、属性清理和回退按新手册执行。
 
@@ -14,9 +15,9 @@
 > 与 [AlliotTech/action-control](https://github.com/AlliotTech/action-control)（GUI 插件机制与本
 > 文 Binder ABI 证据的来源；本机两库哈希与其记录完全一致）。
 
-## 已验证的日常状态：原厂 ABL + MagicLapse
+## 已验证的日常状态：原厂 ABL + MagicAction5
 
-工程 ABL/root ADB 是临时开发安装通道，**不是 MagicLapse 日常运行的必要条件**。
+工程 ABL/root ADB 是临时开发安装通道，**不是 MagicAction5 日常运行的必要条件**。
 本机安装完成后恢复原始活动槽 ABL，保留程序和配置，实测仍能：
 - 在 `mp_state=production / androidboot.secure_debug=0` 下自动加载 GUI 插件与 daemon；
 - 保留“开 / 20秒”，输出7296×5472 JPG及配套DNG，稳态间隔20秒；
@@ -122,7 +123,7 @@ create → amount(必须=1) → connect(0) → 调用 → destroy；结构体 ge
 
 ## 阶段五：间隔拍摄引擎
 
-设计要点（`tools/photo_tool.py`，daemon 版 `daemon/magiclapse.py`）：
+设计要点（`tools/photo_tool.py`，daemon 版 `daemon/magicaction5.py`）：
 - **绝对时钟调度**：`deadline[i] = t0 + i*interval`，错过不补拍、busy 跳过；
 - 每帧判定完成：capture_state 离 0 再回 0，且新文件尺寸稳定；
 - 实测能力：2.0–2.5s 精准节拍；请求低于 ~1.7s 物理地板时相机自限不丢帧；
@@ -158,12 +159,12 @@ SETTINGS_NATIVE_COUNT=0x2860、LIST_COUNT=0x6b8、ITEM_REFRESH_SLOT=0x1a0；
 ### 6.3 无接触验证通道（不用手指即可全流程验收）
 
 ```bash
-# GUI→插件命令文件（/run/magiclapse-gui/command）：
+# GUI→插件命令文件（/run/magicaction5-gui/command）：
 echo settings > …   # 开设置页（需先 swipe 356 60 356 320 唤出控制中心）
 echo entry > …      # 滚动到我们的入口
 echo "tap X Y" > …  # 注入点击（场景坐标 712×400）
 echo dump > …       # 导出对象树 tree.txt（含每个控件 bounds）
-# 插件→外部状态：/run/magiclapse-gui/status.json（500ms 刷新）
+# 插件→外部状态：/run/magicaction5-gui/status.json（500ms 刷新）
 # 抓屏：action-control 的 tools/gui_display.py --capture（DMA 图层直读 PNG）
 ```
 
@@ -172,7 +173,7 @@ echo dump > …       # 导出对象树 tree.txt（含每个控件 bounds）
 1. **AOD 息屏污染抓屏与遗留调试位**：历史上曾用
    `setprop persist.dji.gst_frwk.debug 0x40000` 禁 camera standby。**不要将它作为日常步骤，
    也不要在截图后遗留。** 2026-11-15 日志与真机对照确认，残留此位会导致相机锁不释放、
-   S3超时后主动重启；只清该位、重启后，保留 MagicLapse 的工程态与 production 均能关机保持。
+   S3超时后主动重启；只清该位、重启后，保留 MagicAction5 的工程态与 production 均能关机保持。
    取证需记录原值并及时恢复，不为截图再次常驻禁止待机；详细验收见 [跟踪记录](experiments.md)。
 2. **面板被模式切换连坐**：初版挂设置页，daemon 切照片模式时设置页关闭→面板消失。
    修复：挂 **liveview 层**（跨转场常驻），且 `detach_menu` 不再联动隐藏面板。
@@ -191,8 +192,8 @@ echo dump > …       # 导出对象树 tree.txt（含每个控件 bounds）
 | lapse_probe.py / lapse_set.py | 延时格式结构体读/写（含指纹闸） |
 | shoot_control.py / rec_control.py | 延时/普通录像 程序化启停 |
 | photo_probe.py / photo_tool.py | 照片档读取 / **间隔拍摄引擎**（fmt/cap/seq） |
-| magiclapse.py | daemon（生产版引擎，systemd 常驻，文件协议） |
-| gui-src/{plugin.c,ui.c,magiclapse.h} | GUI 插件源码 |
+| magicaction5.py | daemon（生产版引擎，systemd 常驻，文件协议） |
+| gui-src/{plugin.c,ui.c,magicaction5.h} | GUI 插件源码 |
 | build-tools/zig-0.16.0/ | 交叉编译工具链 |
 | libs/ | 从设备拉回的全部关键 .so（离线分析用） |
 | system-etc/ data-camera/ | capability/current 配置快照 |

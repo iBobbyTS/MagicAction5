@@ -8,7 +8,7 @@ if __package__:
 else:
     from integer_fps_profiles import integer_mode_selected, video_rate_variant
 
-VIDEO_LOG_RUNTIME = "/run/magiclapse-dlog"
+VIDEO_LOG_RUNTIME = "/run/magicaction5-dlog"
 LOG_CARRIER_FORMAT = bytes.fromhex("1006000000")
 LOG_CARRIER = (61, LOG_CARRIER_FORMAT)
 _LOG_CARRIER_FORMATS = (LOG_CARRIER_FORMAT, video_rate_variant(LOG_CARRIER_FORMAT, True))

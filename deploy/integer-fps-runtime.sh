@@ -2,23 +2,17 @@
 # Install both sides of the AC204 integer recording path.
 set -eu
 mode=${1:-start}
-root=/data/magiclapse
-sensor="$root/libmagiclapse_qmmf_capture.so"
-if [ -f "$root/libmagiclapse_integer_sensor.so" ] && [ ! -L "$root/libmagiclapse_integer_sensor.so" ]; then
-    sensor="$root/libmagiclapse_integer_sensor.so"
-fi
-photo_app="$root/libmagiclapse_photo_app.so"
-if [ -f "$root/libmagiclapse_live_photo.so" ] && [ ! -L "$root/libmagiclapse_live_photo.so" ]; then
-    photo_app="$root/libmagiclapse_live_photo.so"
-fi
-video="$root/libmagiclapse_integer_video.so"
+root=/data/magicaction5
+sensor="$root/libmagicaction5_qmmf_capture.so"
+photo_app="$root/libmagicaction5_photo_app.so"
+video="$root/libmagicaction5_integer_video.so"
 profiles="$root/integer_fps_profiles.py"
-run=/run/magiclapse-fps
+run=/run/magicaction5-fps
 qmmf=/etc/systemd/system/qmmf-server.service.d/94-magic-action5-integer-fps.conf
 camera=/etc/systemd/system/dji_camera3.service.d/97-magic-action5-integer-fps.conf
 live=/etc/systemd/system/dji_camera3.service.d/96-magic-action5-live-photo.conf
 marker='# MagicAction5 integer fps'
-timer=magiclapse-integer-fps-restore
+timer=magicaction5-integer-fps-restore
 
 test "$(getprop ro.product.name)" = qcs8550_ac204
 for file in "$qmmf" "$camera"; do
@@ -73,8 +67,8 @@ mapped() {
 }
 
 native_heif_state_matches() {
-    local producer=/run/magiclapse-native-heif/producer.pid
-    local enabled=/data/magiclapse/native-heif.enabled
+    local producer=/run/magicaction5-native-heif/producer.pid
+    local enabled=/data/magicaction5/native-heif.enabled
     local expected actual
     expected=$(systemctl show -P MainPID qmmf-server.service)
     actual=$(cat "$producer" 2>/dev/null || true)

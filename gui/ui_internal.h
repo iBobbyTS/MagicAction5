@@ -1,7 +1,7 @@
-#ifndef MAGICLAPSE_UI_INTERNAL_H
-#define MAGICLAPSE_UI_INTERNAL_H
+#ifndef MAGICACTION5_UI_INTERNAL_H
+#define MAGICACTION5_UI_INTERNAL_H
 
-#include "magiclapse.h"
+#include "magicaction5.h"
 #include <stddef.h>
 
 /* Embedded Wizard bindings shared by modules in the fingerprinted GUI process. */

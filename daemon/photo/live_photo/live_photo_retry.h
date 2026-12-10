@@ -1,5 +1,5 @@
-#ifndef MAGICLAPSE_LIVE_PHOTO_RETRY_H
-#define MAGICLAPSE_LIVE_PHOTO_RETRY_H
+#ifndef MAGICACTION5_LIVE_PHOTO_RETRY_H
+#define MAGICACTION5_LIVE_PHOTO_RETRY_H
 
 #include <errno.h>
 #include <stdint.h>

@@ -3,24 +3,15 @@
 set -eu
 conf=/run/systemd/system/qmmf-server.service.d/95-magic-action5-dlog.conf
 legacy=/run/systemd/system/dji_camera3.service.d/95-magic-action5-dlog.conf
-lib=/data/magiclapse/libmagiclapse_video_log_native.so
-# Photo-only updates can install this script before a full deployment puts
-# the new library in place. Keep the previous preload usable in that case.
-if [ ! -e "$lib" ] && [ ! -L "$lib" ]; then
-    old_lib=/data/magiclapse/libmagiclapse_dlog.so
-    if [ -f "$old_lib" ] && [ ! -L "$old_lib" ]; then lib=$old_lib; fi
-fi
-fps_sensor="/data/magiclapse/libmagiclapse_qmmf_capture.so"
-if [ -f "/data/magiclapse/libmagiclapse_integer_sensor.so" ] && [ ! -L "/data/magiclapse/libmagiclapse_integer_sensor.so" ]; then
-    fps_sensor="/data/magiclapse/libmagiclapse_integer_sensor.so"
-fi
+lib=/data/magicaction5/libmagicaction5_video_log_native.so
+fps_sensor="/data/magicaction5/libmagicaction5_qmmf_capture.so"
 fps_conf=/etc/systemd/system/qmmf-server.service.d/94-magic-action5-integer-fps.conf
-runtime=/run/magiclapse-dlog
-enabled=/data/magiclapse/dlog.enabled
+runtime=/run/magicaction5-dlog
+enabled=/data/magicaction5/dlog.enabled
 mode=${1:-start}
 brightness=/sys/class/backlight/panel0-backlight/brightness
 retire=/sys/class/drm/sde-crtc-0/retire_frame_event
-attempted=/run/magiclapse-dlog-attempted
+attempted=/run/magicaction5-dlog-attempted
 
 check_firmware() {
     [ "$(getprop ro.product.name)" = qcs8550_ac204 ]
@@ -39,7 +30,7 @@ check_resources() {
 }
 
 camera_idle() {
-    timeout 4 /usr/bin/python3 -I -B /data/magiclapse/camera_control.py --check-idle
+    timeout 4 /usr/bin/python3 -I -B /data/magicaction5/camera_control.py --check-idle
 }
 
 camera_dma_pools_ready() {
@@ -147,7 +138,7 @@ if [ "$mode" = preview-recover ]; then
     expected=${2:-}
     case "$expected" in ''|*[!0-9]*) exit 2 ;; esac
     [ "$expected" -gt 1 ]
-    exec 9>/run/magiclapse-dlog.lock
+    exec 9>/run/magicaction5-dlog.lock
     flock -xn 9
     check_firmware
     [ "$(systemctl show -P MainPID dji_camera3.service)" = "$expected" ]
@@ -173,7 +164,7 @@ if [ "$mode" = boot ]; then
     await_boot_viewfinder
 fi
 
-exec 9>/run/magiclapse-dlog.lock
+exec 9>/run/magicaction5-dlog.lock
 if [ "$mode" = rollback ] || [ "$mode" = recover ]; then
     flock -x 9
 else
@@ -197,7 +188,7 @@ write_override() {
     cat > "$conf" <<UNIT
 # MagicAction5 D-Log
 [Service]
-RuntimeDirectory=magiclapse-dlog
+RuntimeDirectory=magicaction5-dlog
 RuntimeDirectoryMode=0700
 Environment="LD_PRELOAD=$preload"
 UNIT
@@ -259,11 +250,11 @@ ready_stays_live() {
             [ "$(systemctl show -P MainPID dji_camera3.service)" = "$camera_pid" ] && ready || return 1
     done
     camera_idle || return 1
-    if [ "$(cat /run/magiclapse-fps/computational-burst.pid 2>/dev/null || true)" = "$camera_pid" ]; then
+    if [ "$(cat /run/magicaction5-fps/computational-burst.pid 2>/dev/null || true)" = "$camera_pid" ]; then
         timeout 4 /usr/bin/python3 -I -B - <<'PY'
 import sys
 
-sys.path.insert(0, "/data/magiclapse")
+sys.path.insert(0, "/data/magicaction5")
 from camera_control import Camera
 from photo.preview import wait_for_burst_preview
 
@@ -296,9 +287,9 @@ if [ "$mode" = boot ]; then
     mkdir "$attempted"
 fi
 mkdir -p "$(dirname "$conf")"
-systemd-run --quiet --unit=magiclapse-dlog-restore --on-active=105s --timer-property=AccuracySec=1s \
-    /bin/sh /data/magiclapse/dlog-runtime.sh recover
-systemctl is-active --quiet magiclapse-dlog-restore.timer
+systemd-run --quiet --unit=magicaction5-dlog-restore --on-active=105s --timer-property=AccuracySec=1s \
+    /bin/sh /data/magicaction5/dlog-runtime.sh recover
+systemctl is-active --quiet magicaction5-dlog-restore.timer
 timeout 12 systemctl stop dji_camera3.service
 timeout 15 systemctl stop qmmf-server.service
 if ! wait_for_released_camera_buffers; then
@@ -306,7 +297,7 @@ if ! wait_for_released_camera_buffers; then
     # original units. Re-read them before starting the existing modules.
     if [ "$mode" = boot ]; then systemctl daemon-reload; fi
     start_camera_apps
-    systemctl stop magiclapse-dlog-restore.timer
+    systemctl stop magicaction5-dlog-restore.timer
     exit 1
 fi
 rm -f "$runtime/ready" "$runtime/clog2-ready"
@@ -317,14 +308,14 @@ start_camera_apps
 for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
     if ready; then
         if ready_stays_live; then
-            systemctl stop magiclapse-dlog-restore.timer
+            systemctl stop magicaction5-dlog-restore.timer
             exit 0
         fi
         break
     fi
     sleep 1
 done
-systemctl stop magiclapse-dlog-restore.timer
+systemctl stop magicaction5-dlog-restore.timer
 flock -u 9
-systemctl start magiclapse-dlog-restore.service
+systemctl start magicaction5-dlog-restore.service
 exit 1

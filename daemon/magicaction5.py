@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Serialize camera commands and schedule interval captures.
 
-/run/magiclapse/enable.sock carries one ASCII command per datagram. The socket
+/run/magicaction5/enable.sock carries one ASCII command per datagram. The socket
 name, the b"0"/b"1" enable requests and the legacy cmd file are retained for
 older GUIs and diagnostics. A bound enable sender receives b"ack" after status
 has been published or the request declined. While idle, the worker keeps no
@@ -14,8 +14,8 @@ import sys
 import threading
 import time
 
-RUN = "/run/magiclapse"
-CFG_DIR = "/data/magiclapse"
+RUN = "/run/magicaction5"
+CFG_DIR = "/data/magicaction5"
 
 if __package__:
     from .camera_control import Camera
@@ -51,7 +51,7 @@ else:
 
 def log(msg):
     try:
-        with open(CFG_DIR + "/magiclapse.log", "a") as f:
+        with open(CFG_DIR + "/magicaction5.log", "a") as f:
             f.write(time.strftime("[%H:%M:%S] ") + msg + "\n")
     except OSError:
         pass

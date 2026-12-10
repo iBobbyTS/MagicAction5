@@ -1,9 +1,9 @@
-#ifndef MAGICLAPSE_LIVE_PHOTO_CAPTURE_H
-#define MAGICLAPSE_LIVE_PHOTO_CAPTURE_H
+#ifndef MAGICACTION5_LIVE_PHOTO_CAPTURE_H
+#define MAGICACTION5_LIVE_PHOTO_CAPTURE_H
 
 #include <stdint.h>
 
-#define ML_LIVE_RECORD_DIR "/run/magiclapse-photo"
+#define ML_LIVE_RECORD_DIR "/run/magicaction5-photo"
 #define ML_LIVE_ENABLE ML_LIVE_RECORD_DIR "/live.enabled"
 #define ML_LIVE_PID ML_LIVE_RECORD_DIR "/live.pid"
 #define ML_LIVE_BURST ML_LIVE_RECORD_DIR "/live.burst"

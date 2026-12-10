@@ -5,7 +5,6 @@ set -eo pipefail
 cd "$(dirname "$0")"
 SER="${1:-123456789ABCDEF}"
 MODE="${2:-}"
-if [ "$MODE" = --live-photo-only ]; then MODE=--photo-runtime-only; fi
 if [ "$#" -gt 2 ] || { [ -n "$MODE" ] && [ "$MODE" != --rear-gui-only ] && [ "$MODE" != --photo-runtime-only ]; }; then
     echo "usage: $0 [serial] [--rear-gui-only|--photo-runtime-only]" >&2
     exit 2
@@ -32,19 +31,11 @@ gui_config() {
     adb -s "$SER" shell -T "/usr/bin/python3 -I -B - $1" < gui-config.py
 }
 
-# Existing systemd overrides and loaded mappings keep their original paths.
-# A fresh installation uses the names matching the host build artifacts.
-photo_app=/data/magiclapse/libmagiclapse_photo_app.so
-qmmf_capture=/data/magiclapse/libmagiclapse_qmmf_capture.so
-if adb -s "$SER" shell 'test -f /data/magiclapse/libmagiclapse_live_photo.so && test ! -L /data/magiclapse/libmagiclapse_live_photo.so'; then
-    photo_app=/data/magiclapse/libmagiclapse_live_photo.so
-fi
-if adb -s "$SER" shell 'test -f /data/magiclapse/libmagiclapse_integer_sensor.so && test ! -L /data/magiclapse/libmagiclapse_integer_sensor.so'; then
-    qmmf_capture=/data/magiclapse/libmagiclapse_integer_sensor.so
-fi
+photo_app=/data/magicaction5/libmagicaction5_photo_app.so
+qmmf_capture=/data/magicaction5/libmagicaction5_qmmf_capture.so
 update_photo_runtime() {
-    local source=../daemon/libmagiclapse_photo_app.so live="$photo_app"
-    local sensor_source=../daemon/libmagiclapse_qmmf_capture.so sensor="$qmmf_capture"
+    local source=../daemon/libmagicaction5_photo_app.so live="$photo_app"
+    local sensor_source=../daemon/libmagicaction5_qmmf_capture.so sensor="$qmmf_capture"
     local checksum sensor_checksum replace_sensor=0
     checksum=$(shasum -a 256 "$source" | cut -d' ' -f1)
     sensor_checksum=$(shasum -a 256 "$sensor_source" | cut -d' ' -f1)
@@ -66,11 +57,11 @@ update_photo_runtime() {
 }
 
 install_capture_daemon() {
-    local root=/data/magiclapse relative
+    local root=/data/magicaction5 relative
     # Install all daemon imports before replacing any of the service entry points.
     adb -s "$SER" shell '
         set -e
-        cd /data/magiclapse
+        cd /data/magicaction5
         for dir in photo photo/bracket photo/heic photo/live_photo photo/raw video video/color video/frame_rate; do
             test ! -L "$dir"
             mkdir -p "$dir"
@@ -86,7 +77,7 @@ install_capture_daemon() {
     done
     install_payload ../daemon/photo/heic/heif_grid.py "$root/heif_grid.py"
     install_payload ../daemon/photo/raw/preview_compactor.py "$root/preview_compactor.py"
-    install_payload ../daemon/magiclapse.py "$root/magiclapse.py"
+    install_payload ../daemon/magicaction5.py "$root/magicaction5.py"
 }
 
 clear_standby_debug_bit() {
@@ -118,7 +109,7 @@ reload_front_gui() {
     adb -s "$SER" shell 'timeout 12 systemctl restart sub_gui.service'
     for ((attempt=0; attempt<20; attempt++)); do
         pid=$(adb -s "$SER" shell 'systemctl show -P MainPID sub_gui.service')
-        status=$(adb -s "$SER" shell 'cat /run/magiclapse-gui-front/status.json 2>/dev/null') || status=''
+        status=$(adb -s "$SER" shell 'cat /run/magicaction5-gui-front/status.json 2>/dev/null') || status=''
         if [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 && "$pid" != "$old_pid" &&
               "$status" == *"\"pid\":$pid,"* && "$status" == *'"attached":1,'* &&
               "$status" == *'"error":0,'* ]]; then
@@ -134,7 +125,7 @@ reload_rear_gui() {
     local before boot brightness old_pid pid rear retire status reply attempt
     local resume_charger=0 sent=0 previous_retire=''
     local backlight=/sys/class/backlight/panel0-backlight/brightness
-    local state=/run/magiclapse-gui
+    local state=/run/magicaction5-gui
     before=$(adb -s "$SER" shell "printf '%s %s %s\n' \
         \"\$(cat /sys/devices/platform/soc/soc:bootmode/bootmode)\" \
         \"\$(cat '$backlight')\" \"\$(systemctl show -P MainPID gui.service)\"")
@@ -191,30 +182,35 @@ reload_rear_gui() {
 echo "== 1/5 build GUI and recording color profiles"
 ( cd ../gui && ./build.sh )
 if [ "$MODE" = --photo-runtime-only ]; then
+    adb -s "$SER" shell 'test -f /data/magicaction5/libmagicaction5_photo_app.so &&
+        systemctl is-active --quiet magicaction5.service' || {
+        echo 'Run a full MagicAction5 deployment before using a partial update' >&2
+        exit 1
+    }
     adb -s "$SER" shell -T 'sh -s preflight' < video-log-runtime.sh
-    adb -s "$SER" shell "test ! -L /data/magiclapse && test -f '$photo_app'"
+    adb -s "$SER" shell "test ! -L /data/magicaction5 && test -f '$photo_app'"
     install_capture_daemon
-    install_payload ../daemon/libmagiclapse_heif.so /data/magiclapse/libmagiclapse_heif.so 755
-    install_payload ../daemon/magiclapse-live-mux /data/magiclapse/magiclapse-live-mux 755
-    install_payload video-log-runtime.sh /data/magiclapse/dlog-runtime.sh
+    install_payload ../daemon/libmagicaction5_heif.so /data/magicaction5/libmagicaction5_heif.so 755
+    install_payload ../daemon/magicaction5-live-mux /data/magicaction5/magicaction5-live-mux 755
+    install_payload video-log-runtime.sh /data/magicaction5/dlog-runtime.sh
     update_photo_runtime
-    adb -s "$SER" shell 'systemctl try-restart magiclapse-preview.service magiclapse.service'
+    adb -s "$SER" shell 'systemctl try-restart magicaction5-preview.service magicaction5.service'
     exit 0
 fi
 if [ "$MODE" = --rear-gui-only ]; then
-    adb -s "$SER" shell 'grep -qF "\"control\": 1" /run/magiclapse/status.json' || {
+    adb -s "$SER" shell 'grep -qF "\"control\": 1" /run/magicaction5/status.json' || {
         echo 'Run a full deployment once to install the shared command socket' >&2
         exit 1
     }
-    adb -s "$SER" shell 'grep -qF /data/magiclapse/libmagiclapse_gui.so /etc/disp0_plugins_config.json'
-    install_payload ../gui/libmagiclapse_gui.so /data/magiclapse/libmagiclapse_gui.so 755
+    adb -s "$SER" shell 'grep -qF /data/magicaction5/libmagicaction5_gui.so /etc/disp0_plugins_config.json'
+    install_payload ../gui/libmagicaction5_gui.so /data/magicaction5/libmagicaction5_gui.so 755
     reload_rear_gui
     exit 0
 fi
 
 echo "== 2/5 check firmware, idle camera, and original GUI configurations"
 adb -s "$SER" shell -T 'sh -s preflight' < video-log-runtime.sh
-adb -s "$SER" shell 'test ! -e /run/magiclapse-native-heif/shutter' || {
+adb -s "$SER" shell 'test ! -e /run/magicaction5-native-heif/shutter' || {
     echo 'Wait for the current HEIC photo to finish writing' >&2
     exit 1
 }
@@ -234,9 +230,9 @@ adb -s "$SER" shell '
 adb -s "$SER" shell -T 'timeout 4 /usr/bin/python3 -I -B - --check-idle' < ../daemon/camera_control.py
 adb -s "$SER" shell -T '/usr/bin/python3 -I -B - --check-device' < ../daemon/photo/raw/preview_compactor.py
 gui_config check
-video_log_hash=$(shasum -a 256 ../daemon/libmagiclapse_video_log_native.so | cut -d' ' -f1)
-if ! adb -s "$SER" shell "sha256sum /data/magiclapse/libmagiclapse_video_log_native.so 2>/dev/null | grep -q '^$video_log_hash '"; then
-    adb -s "$SER" shell 'test ! -e /run/magiclapse-dlog/armed && test ! -e /run/magiclapse-dlog/pending' || {
+video_log_hash=$(shasum -a 256 ../daemon/libmagicaction5_video_log_native.so | cut -d' ' -f1)
+if ! adb -s "$SER" shell "sha256sum /data/magicaction5/libmagicaction5_video_log_native.so 2>/dev/null | grep -q '^$video_log_hash '"; then
+    adb -s "$SER" shell 'test ! -e /run/magicaction5-dlog/armed && test ! -e /run/magicaction5-dlog/pending' || {
         echo 'Select a stock color before replacing the loaded recording color library' >&2
         exit 1
     }
@@ -245,41 +241,41 @@ video_log_start_mode=start
 clear_standby_debug_bit
 
 echo "== 3/5 install both GUI plugins and camera services"
-adb -s "$SER" shell 'test ! -L /data/magiclapse && mkdir -p /data/magiclapse /data/local/tmp'
-install_payload ../gui/libmagiclapse_gui.so /data/magiclapse/libmagiclapse_gui.so 755
-install_payload ../gui/libmagiclapse_gui.so /data/magiclapse/libmagiclapse_gui_front.so 755
+adb -s "$SER" shell 'test ! -L /data/magicaction5 && mkdir -p /data/magicaction5 /data/local/tmp'
+install_payload ../gui/libmagicaction5_gui.so /data/magicaction5/libmagicaction5_gui.so 755
+install_payload ../gui/libmagicaction5_gui.so /data/magicaction5/libmagicaction5_gui_front.so 755
 install_capture_daemon
-install_payload ../daemon/video/frame_rate/integer_fps_profiles.py /data/magiclapse/integer_fps_profiles.py
-install_payload ../daemon/magiclapse-live-mux /data/magiclapse/magiclapse-live-mux 755
-install_payload ../daemon/libmagiclapse_heif.so /data/magiclapse/libmagiclapse_heif.so 755
+install_payload ../daemon/video/frame_rate/integer_fps_profiles.py /data/magicaction5/integer_fps_profiles.py
+install_payload ../daemon/magicaction5-live-mux /data/magicaction5/magicaction5-live-mux 755
+install_payload ../daemon/libmagicaction5_heif.so /data/magicaction5/libmagicaction5_heif.so 755
 if adb -s "$SER" shell 'pid=$(systemctl show -P MainPID dji_camera3.service) &&
-    test "$pid" -gt 1 && test "$(cat /run/magiclapse-photo/live.pid 2>/dev/null)" = "$pid"'; then
+    test "$pid" -gt 1 && test "$(cat /run/magicaction5-photo/live.pid 2>/dev/null)" = "$pid"'; then
     update_photo_runtime
 else
-    install_payload ../daemon/libmagiclapse_photo_app.so "$photo_app" 755
+    install_payload ../daemon/libmagicaction5_photo_app.so "$photo_app" 755
 fi
-install_payload ../daemon/libmagiclapse_qmmf_capture.so "$qmmf_capture" 755
-install_payload ../daemon/libmagiclapse_integer_video.so /data/magiclapse/libmagiclapse_integer_video.so 755
-install_payload ../daemon/libmagiclapse_video_log_native.so /data/magiclapse/libmagiclapse_video_log_native.so 755
-install_payload video-log-runtime.sh /data/magiclapse/dlog-runtime.sh
-install_payload photo-app-runtime.sh /data/magiclapse/live-photo-runtime.sh
-install_payload integer-fps-runtime.sh /data/magiclapse/integer-fps-runtime.sh
-install_payload ../daemon/magiclapse.service /etc/systemd/system/magiclapse.service
-install_payload ../daemon/magiclapse-preview.service /etc/systemd/system/magiclapse-preview.service
+install_payload ../daemon/libmagicaction5_qmmf_capture.so "$qmmf_capture" 755
+install_payload ../daemon/libmagicaction5_integer_video.so /data/magicaction5/libmagicaction5_integer_video.so 755
+install_payload ../daemon/libmagicaction5_video_log_native.so /data/magicaction5/libmagicaction5_video_log_native.so 755
+install_payload video-log-runtime.sh /data/magicaction5/dlog-runtime.sh
+install_payload photo-app-runtime.sh /data/magicaction5/live-photo-runtime.sh
+install_payload integer-fps-runtime.sh /data/magicaction5/integer-fps-runtime.sh
+install_payload ../daemon/magicaction5.service /etc/systemd/system/magicaction5.service
+install_payload ../daemon/magicaction5-preview.service /etc/systemd/system/magicaction5-preview.service
 gui_config install
 
 echo "== 4/5 start photo features and recording color profiles"
 adb -s "$SER" shell 'systemctl daemon-reload &&
-    (systemctl is-enabled --quiet magiclapse.service || systemctl enable magiclapse.service) &&
-    systemctl restart magiclapse.service && systemctl is-active --quiet magiclapse.service'
-adb -s "$SER" shell 'set -e; umask 077; p=/data/magiclapse/preview-compaction.enabled;
+    (systemctl is-enabled --quiet magicaction5.service || systemctl enable magicaction5.service) &&
+    systemctl restart magicaction5.service && systemctl is-active --quiet magicaction5.service'
+adb -s "$SER" shell 'set -e; umask 077; p=/data/magicaction5/preview-compaction.enabled;
     test ! -L "$p"; if [ -e "$p" ]; then test -f "$p"; else : > "$p"; fi;
-    systemctl restart magiclapse-preview.service; systemctl is-active --quiet magiclapse-preview.service'
-adb -s "$SER" shell "sh /data/magiclapse/dlog-runtime.sh $video_log_start_mode"
-adb -s "$SER" shell 'sh /data/magiclapse/live-photo-runtime.sh start'
-adb -s "$SER" shell 'sh /data/magiclapse/integer-fps-runtime.sh start'
+    systemctl restart magicaction5-preview.service; systemctl is-active --quiet magicaction5-preview.service'
+adb -s "$SER" shell "sh /data/magicaction5/dlog-runtime.sh $video_log_start_mode"
+adb -s "$SER" shell 'sh /data/magicaction5/live-photo-runtime.sh start'
+adb -s "$SER" shell 'sh /data/magicaction5/integer-fps-runtime.sh start'
 adb -s "$SER" shell 'set -e
-    p=/data/magiclapse/native-heif.enabled
+    p=/data/magicaction5/native-heif.enabled
     created=0
     test ! -L "$p"
     if [ -e "$p" ]; then
@@ -291,8 +287,8 @@ adb -s "$SER" shell 'set -e
     for attempt in $(seq 1 18); do
         pid=$(systemctl show -P MainPID qmmf-server.service)
         if [ "$pid" -gt 1 ] &&
-           [ "$(cat /run/magiclapse-native-heif/disk.pid 2>/dev/null || true)" = "$pid" ] &&
-           grep -q "\"native_heif_ready\": 1" /run/magiclapse/status.json; then
+           [ "$(cat /run/magicaction5-native-heif/disk.pid 2>/dev/null || true)" = "$pid" ] &&
+           grep -q "\"native_heif_ready\": 1" /run/magicaction5/status.json; then
             exit 0
         fi
         sleep 1
@@ -301,7 +297,7 @@ adb -s "$SER" shell 'set -e
     echo "Native HEIC did not become ready" >&2
     exit 1'
 adb -s "$SER" shell 'set -e;
-    umask 077; p=/data/magiclapse/dlog.enabled;
+    umask 077; p=/data/magicaction5/dlog.enabled;
     test ! -L "$p"; if [ -e "$p" ]; then test -f "$p"; else : > "$p"; fi'
 
 echo "== 5/5 reload both displays"

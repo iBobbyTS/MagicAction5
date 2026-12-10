@@ -120,7 +120,7 @@ class PairTest(unittest.TestCase):
         self.assertEqual(pc.current_version(self.d),self.stamps[1])
         self.assertEqual(self.db.read_bytes(),db)
         self.assertEqual((self.scr.read_bytes(),self.thm.read_bytes()),(self.preview,self.thumb))
-        self.assertFalse(list(self.j.parent.glob('.magiclapse-preview-*')))
+        self.assertFalse(list(self.j.parent.glob('.magicaction5-preview-*')))
 
     def test_accepts_matching_geometry_without_fixed_resolution(self):
         for size, preview_size in (((4000, 2256), (1280, 720)),
@@ -215,7 +215,7 @@ with sqlite3.connect(sys.argv[1], timeout=0) as db:
         with self.assertRaises(pc.Pending):
             exp.apply(refuse)
         self.assertEqual(self.j.read_bytes(),self.orig)
-        self.assertFalse(list(self.j.parent.glob('.magiclapse-preview-*')))
+        self.assertFalse(list(self.j.parent.glob('.magicaction5-preview-*')))
 
     def test_dng_change_after_prepare_prevents_rename(self):
         exp = self.prepared()
@@ -236,7 +236,7 @@ with sqlite3.connect(sys.argv[1], timeout=0) as db:
             with (patch.object(pc, 'RAW_GATE', path), self.assertRaises(pc.MediaUnavailable)):
                 exp.apply(guard, lambda: pc.require_raw_gate(reader))
         self.assertEqual(self.j.read_bytes(), self.orig)
-        self.assertFalse(list(self.j.parent.glob('.magiclapse-preview-*')))
+        self.assertFalse(list(self.j.parent.glob('.magicaction5-preview-*')))
 
     @unittest.skipUnless(sys.platform == 'linux', 'requires real Linux inotify')
     def test_raw_only_rearms_after_off_and_never_backfills(self):

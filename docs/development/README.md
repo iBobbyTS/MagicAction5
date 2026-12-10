@@ -5,7 +5,7 @@
 | 模块 | 源码入口 | 边界 |
 |---|---|---|
 | 前后屏 | [插件入口](../../gui/plugin.c)、[共用 UI](../../gui/ui.c) | 两块屏加载同一份构建产物，共用 Embedded Wizard 对象访问和原厂参数面板绑定。 |
-| 间隔拍摄 | [间隔 UI](../../gui/ui_interval.c)、[拍摄调度](../../daemon/magiclapse.py) | 普通拍照参数面板提供开关和秒数，后台按档位处理物理快门并调度拍摄。 |
+| 间隔拍摄 | [间隔 UI](../../gui/ui_interval.c)、[拍摄调度](../../daemon/magicaction5.py) | 普通拍照参数面板提供开关和秒数，后台按档位处理物理快门并调度拍摄。 |
 | 仅 RAW | [原生格式菜单](../../gui/ui_raw.c)、[预览压缩](../../daemon/photo/raw/preview_compactor.py) | 格式选择和选中状态独立于间隔调度。实拍保留 DNG 和供机内回放的 JPEG 预览。 |
 | 录像色彩 | [原生色彩菜单](../../gui/ui_video_color.c)、[色彩状态](../../daemon/video/color/video_color.py)、[ISP 调校](../../daemon/video/color/video_log_native.c) | D-Log 和 C-Log2 共用档位选择与恢复逻辑。主录像 ISP 处理各自的曲线和矩阵，原厂 Main10 编码器接手。 |
 | Log 取景 | [原厂还原开关读取](../../gui/ui_log_preview.c)、[取景 ISP 调校](../../daemon/video/color/video_log_native.c) | 前后屏插件读取原厂「预览还原」，取景 ISP 根据当前档位选表。开着还原切换 Log 时，双屏沿用同一套原厂 SDR 显示调校。 |
@@ -24,7 +24,7 @@ bash gui/build.sh
 python3 -m unittest discover -s tests -p 'test_capture_toggle.py'
 ```
 
-构建产物是 `gui/libmagiclapse_gui.so` 和 `daemon/libmagiclapse_video_log_native.so`。涉及 RAW 预览、媒体文件或数据库索引时，再运行 [预览压缩测试](../../tests/test_preview_compactor.py)。其中有依赖 Linux inotify 的媒体事件测试，macOS 会跳过该项。
+构建产物是 `gui/libmagicaction5_gui.so` 和 `daemon/libmagicaction5_video_log_native.so`。涉及 RAW 预览、媒体文件或数据库索引时，再运行 [预览压缩测试](../../tests/test_preview_compactor.py)。其中有依赖 Linux inotify 的媒体事件测试，macOS 会跳过该项。
 
 ## 真机验证
 

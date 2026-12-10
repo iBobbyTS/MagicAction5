@@ -9,7 +9,7 @@ import threading
 import unittest
 from unittest.mock import Mock, mock_open, patch
 
-from daemon import control_socket as control, magiclapse as ml
+from daemon import control_socket as control, magicaction5 as ml
 from daemon.photo import interval as interval_capture, session as photo_session
 from daemon.video.color import video_color as vc
 

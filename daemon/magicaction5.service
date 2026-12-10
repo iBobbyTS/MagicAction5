@@ -1,0 +1,9 @@
+[Unit]
+Description=MagicAction5 camera capture service
+After=dji_camera3.service
+[Service]
+ExecStart=/usr/bin/python3 -I -B /data/magicaction5/magicaction5.py
+Restart=always
+RestartSec=2
+[Install]
+WantedBy=multi-user.target

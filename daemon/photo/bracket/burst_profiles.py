@@ -5,9 +5,9 @@ from pathlib import Path
 import stat
 import struct
 
-BURST_RUNTIME = Path("/run/magiclapse-fps")
+BURST_RUNTIME = Path("/run/magicaction5-fps")
 BURST_TRIAL = BURST_RUNTIME / "computational-burst-trial"
-BURST_PREFERENCE = Path("/data/magiclapse/native-burst.enabled")
+BURST_PREFERENCE = Path("/data/magicaction5/native-burst.enabled")
 BURST_PROFILE = BURST_RUNTIME / "computational-burst-profile"
 MIDDLE_BURST = (200, 3)
 BURST_THREE = struct.pack("<IB", *MIDDLE_BURST).hex()

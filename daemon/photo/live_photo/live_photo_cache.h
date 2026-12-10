@@ -1,5 +1,5 @@
-#ifndef MAGICLAPSE_LIVE_PHOTO_CACHE_H
-#define MAGICLAPSE_LIVE_PHOTO_CACHE_H
+#ifndef MAGICACTION5_LIVE_PHOTO_CACHE_H
+#define MAGICACTION5_LIVE_PHOTO_CACHE_H
 
 #include <stddef.h>
 #include <stdint.h>

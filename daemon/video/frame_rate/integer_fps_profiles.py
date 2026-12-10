@@ -28,8 +28,8 @@ else:
     )
 
 
-RUNTIME = Path("/run/magiclapse-fps")
-RATE_PREFERENCE = Path("/data/magiclapse/integer-fps.selected")
+RUNTIME = Path("/run/magicaction5-fps")
+RATE_PREFERENCE = Path("/data/magicaction5/integer-fps.selected")
 GST_PROFILE = Path("/system/etc/gst_frwk_sp.json")
 PLUGIN_PROFILE = Path("/system/etc/plugins.conf")
 DEFAULT_SETTINGS = Path("/system/etc/dji_default_camera_ov50h40_us.json")

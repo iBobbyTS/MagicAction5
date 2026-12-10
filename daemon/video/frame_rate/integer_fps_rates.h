@@ -1,5 +1,5 @@
-#ifndef MAGICLAPSE_INTEGER_FPS_RATES_H
-#define MAGICLAPSE_INTEGER_FPS_RATES_H
+#ifndef MAGICACTION5_INTEGER_FPS_RATES_H
+#define MAGICACTION5_INTEGER_FPS_RATES_H
 
 /* AC204 Normal Video: rate, group suffixes, format enums,
  * sensor table index and the observed DjiPickSensorMode selector.

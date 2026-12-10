@@ -645,7 +645,7 @@ static void prepare_direct_capture(uintptr_t base, void *owner, void *source, vo
     gst->unref(sink);
     if (!pad)
         goto done;
-    unsigned key = quark("magiclapse-direct-heif-raw-probe");
+    unsigned key = quark("magicaction5-direct-heif-raw-probe");
     bool raw_filter = get_data(pad, key) != NULL;
     if (!raw_filter && add_probe(pad, 16, drop_direct_raw, NULL, NULL)) {
         set_data(pad, key, (void *)(uintptr_t)1);

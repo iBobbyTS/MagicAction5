@@ -5,7 +5,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#define ML_LOG_RUNTIME "/run/magiclapse-dlog/"
+#define ML_LOG_RUNTIME "/run/magicaction5-dlog/"
 #define ML_CLOG2_READY ML_LOG_RUNTIME "clog2-ready"
 #define ML_PREVIEW_READY ML_LOG_RUNTIME "preview-ready"
 #define ML_PREVIEW_REAR ML_LOG_RUNTIME "preview-rear"
