@@ -20,7 +20,7 @@ GRID_LAYOUT = {
     (7296, 5472): (8, 8),
     (8000, 4512): (8, 6),
 }
-MIN_ENCODING_KIB = 730_000
+MIN_ENCODING_KIB = 700_000
 # Decoder setup, encoder state, the three GBM tiles and compressed output.
 ENCODER_HEADROOM_KIB = 61_440
 STRIPED_ENCODER_HEADROOM_KIB = 36_864
@@ -675,7 +675,7 @@ def read_semiplanar(stream, width, height, layout, *, release_rows=False, compre
     stripe = luma // rows
     minimum = MIN_ENCODING_KIB + STRIPED_ENCODER_HEADROOM_KIB + (stripe * 3 // 2 + 1023) // 1024
     if memory() < minimum:
-        raise RuntimeError(f"{chroma_order} HEIC needs {minimum} KiB before encoding")
+        raise RuntimeError(f"HEIC needs {minimum} KiB before encoding")
     pixels = bytearray(stripe * 3 // 2)
     mapped = (C.c_ubyte * len(pixels)).from_buffer(pixels)
     base = C.addressof(mapped)

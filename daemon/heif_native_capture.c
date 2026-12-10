@@ -159,9 +159,9 @@ static unsigned available_memory(void)
 
 static int disk_memory_ready(void)
 {
-    /* Same active-capture floor as the stock photo sequence. The spool
-       worker and its write buffer were both reserved before the shutter. */
-    return available_memory() >= 625000;
+    /* The spool worker and its fixed write buffer were reserved before
+       the shutter. This check is for each write, independent of frame size. */
+    return available_memory() >= 590000;
 }
 
 static int lock_resident_frame(void *output, size_t length)
@@ -359,7 +359,7 @@ int ml_heif_stage_direct_frame(int source, const struct ml_heif_direct_frame *fr
     struct pollfd fence = {.fd = source, .events = POLLIN};
     if (source < 3 || fstat(source, &source_info) || source_info.st_size < (off_t)backing ||
         source_info.st_size > 80U * 1024U * 1024U ||
-        poll(&fence, 1, 0) != 1 || !(fence.revents & POLLIN) || available_memory() < 650000)
+        poll(&fence, 1, 0) != 1 || !(fence.revents & POLLIN) || !disk_memory_ready())
         return -EAGAIN;
 
     int ticket = lock_frame_ticket(&info);

@@ -72,6 +72,37 @@ class VideoColorTest(unittest.TestCase):
             camera.set_video_settings.assert_not_called()
             self.assertEqual(json.loads((runtime / "armed").read_text()), saved)
 
+    def test_log_memory_check_only_applies_when_reconfiguring_carrier(self):
+        with tempfile.TemporaryDirectory() as root:
+            runtime = Path(root)
+            (runtime / "ready").write_text("123")
+            (runtime / "clog2-ready").touch()
+            camera = Mock()
+            available = 829_999
+
+            def read_file(path, *args, **kwargs):
+                if path == "/proc/meminfo":
+                    return mock_open(read_data=f"MemAvailable: {available} kB\n")()
+                return open(path, *args, **kwargs)
+
+            with (patch.object(vc, "DLOG_RUN", root),
+                  patch.object(vc.os, "readlink", return_value="/usr/bin/qmmf-server"),
+                  patch.object(vc, "integer_mode_selected", return_value=False),
+                  patch.object(vc, "open", side_effect=read_file, create=True)):
+                camera.video_settings.return_value = (0, vc.DLOG_FORMAT)
+                with self.assertRaisesRegex(RuntimeError, "可用内存不足"):
+                    vc.select_dlog_color(camera, "clog2", root)
+                camera.set_video_settings.assert_not_called()
+                available = 834_000
+                vc.select_dlog_color(camera, "clog2", root)
+                camera.set_video_settings.assert_called_once_with(*vc.DLOG_SOURCE)
+                camera.set_video_settings.reset_mock()
+                camera.video_settings.return_value = vc.DLOG_SOURCE
+                available = 700_000
+                vc.select_dlog_color(camera, "on", root)
+                camera.set_video_settings.assert_not_called()
+                self.assertEqual(vc.read_dlog_selection(runtime / "armed")[0], "on")
+
     def test_clog2_round_trip_retains_original_format_and_dlog_compatibility(self):
         with tempfile.TemporaryDirectory() as root:
             runtime = Path(root) / "run"

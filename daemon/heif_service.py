@@ -74,13 +74,12 @@ DISK_CAPACITY = max(DISK_DIMENSIONS)
 PACK_BYTES = 8 * 1024 * 1024
 PACK_BLOCK = 256 * 1024
 ENCODE_MEMORY = 800_000
+SINGLE_ENCODE_MEMORY = 775_000
 DISK_CAPTURE_MEMORY = 875_000
 CAPTURE_TIMEOUT = 20
 # A large stock still can use about 315 MiB before HEIC encoding starts.
 LARGE_RECOVERY_MEMORY = 975_000
-# L 16:9 HEIC+RAW left 904,736 KiB at peak from a 1,217,536 KiB
-# starting point. Keep a margin above the 800,000 KiB encoder floor.
-LARGE_DIRECT_RAW_MEMORY = 1_146_000
+LARGE_DIRECT_RAW_MEMORY = 1_045_000
 PAGEOUT_BATCH = 16 * 1024**2
 PAGEOUT_HEAP_OFFSET = 64 * 1024**2
 PAGEOUT_LIMIT = 512 * 1024**2
@@ -643,16 +642,28 @@ def release_native_photo_memory(dimensions, storage, minimum=DISK_CAPTURE_MEMORY
         os.close(fd)
 
 
-def wait_for_native_encoder(dimensions, storage, log):
+def single_photo_encoder_memory(dimensions, hdr):
+    # The striped SDR worker and the M HDR worker have run below the
+    # standalone burst budget. Keep that budget for the larger HDR render.
+    return ENCODE_MEMORY if hdr and dimensions[0] > 4000 else SINGLE_ENCODE_MEMORY
+
+
+def wait_for_native_encoder(dimensions, storage, log, *, minimum=ENCODE_MEMORY,
+                            complete_direct_capture=False):
     deadline = time.monotonic() + 0.8
-    while memory_available() < ENCODE_MEMORY and time.monotonic() < deadline:
+    while memory_available() < minimum and time.monotonic() < deadline:
         time.sleep(0.08)
     available = memory_available()
-    if available < ENCODE_MEMORY:
-        release_native_photo_memory(dimensions, storage, ENCODE_MEMORY)
+    if available < minimum:
+        if complete_direct_capture:
+            # The frame is already on disk. Let the native still controller
+            # report capture complete so reclaim can wait for its idle state.
+            # Keep the shutter ticket until encoding and publication finish.
+            DIRECT_SHUTTER.unlink(missing_ok=True)
+        release_native_photo_memory(dimensions, storage, minimum)
         log(f"HEIC native: 回收编码内存 {available} → {memory_available()} KiB")
     deadline = time.monotonic() + 6
-    while memory_available() < ENCODE_MEMORY:
+    while memory_available() < minimum:
         if time.monotonic() >= deadline:
             raise RuntimeError("相机没有归还 HEIC 编码所需内存")
         time.sleep(0.15)
@@ -861,7 +872,7 @@ def publish_native_still(frame, output, dimensions, metadata, *,
                     if identifier is not None:
                         arguments.append(identifier)
                     timeout = 38
-                if memory_available() < ENCODE_MEMORY:
+                if memory_available() < single_photo_encoder_memory(dimensions, hdr_source is not None):
                     raise RuntimeError("相机尚未归还 HEIC 编码所需内存")
                 result = subprocess.run(arguments,
                                         pass_fds=descriptors, timeout=timeout, stdin=subprocess.DEVNULL,
@@ -1533,7 +1544,11 @@ def watch_native_heif(log):
                                     if raw_deadline is not None and memory_available() < LARGE_RECOVERY_MEMORY:
                                         raw_result = wait_for_direct_raw(direct_result[1], captured_dimensions, raw_deadline)
                                         raw_deadline = None
-                                    wait_for_native_encoder(captured_dimensions, storage, log)
+                                    wait_for_native_encoder(
+                                        captured_dimensions, storage, log,
+                                        minimum=single_photo_encoder_memory(captured_dimensions, bool(hdr_mode)),
+                                        complete_direct_capture=bool(direct_result and storage == 1),
+                                    )
                                     if direct_result:
                                         destination = publish_direct_heic(frame, output, captured_dimensions,
                                                                           direct_result[1], live_timing,

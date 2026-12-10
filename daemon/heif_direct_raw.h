@@ -3,7 +3,7 @@
 
 #include "heif_direct_layout.h"
 
-#define ML_HEIF_LARGE_DIRECT_RAW_MEMORY 1146000
+#define ML_HEIF_LARGE_DIRECT_RAW_MEMORY 1045000
 
 int ml_heif_direct_raw_open(const struct ml_heif_direct_layout *layout);
 int ml_heif_direct_raw_write(int fd, const unsigned char *pixels, size_t size,

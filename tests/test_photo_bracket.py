@@ -89,6 +89,21 @@ class PhotoBracketTest(unittest.TestCase):
         ])
         self.assertEqual(self.bias, 16)
 
+    def test_saved_last_shot_is_successful_even_if_memory_dipped(self):
+        files = [Path("new.JPG"), Path("new.DNG")]
+        progress = Mock()
+        with (patch.object(photo_bracket, "ShotFiles"),
+              patch.object(photo_bracket, "health"),
+              patch.object(photo_bracket, "native_middle_burst_ready", return_value=False),
+              patch.object(photo_bracket.time, "sleep"),
+              patch.object(photo_bracket, "capture", side_effect=[
+                  (files, None), (files, None), (files, None),
+                  (files, photo_bracket.PhotoMemoryError("low memory")),
+              ])):
+            photo_bracket.run_bracket(self.camera, progress)
+        progress.assert_called_with(4, files)
+        self.assertEqual(self.size, self.original)
+
     def test_wide_auto_uses_stock_middle_burst_and_restores(self):
         self.camera.burst_parameters.return_value = (0, 1)
         order = []

@@ -37,14 +37,20 @@ PREVIEW_REPLY = struct.Struct("<QQQ")  # nonce, camera PID, most recent frame on
 PREVIEW_MAX_AGE = 150_000_000
 
 
+class PhotoMemoryError(RuntimeError):
+    pass
+
+
 def health(floor):
     with open("/proc/meminfo") as stream:
         available = next(int(row.split()[1]) for row in stream if row.startswith("MemAvailable:"))
     if THERMAL.with_name("type").read_text().strip() != "camera-0":
         raise RuntimeError("无法核对相机温度")
     temperature = int(THERMAL.read_text())
-    if available < floor or temperature >= 65_000:
-        raise RuntimeError(f"相机内存或温度超限 ({available} KiB, {temperature / 1000:.1f} °C)")
+    if temperature >= 65_000:
+        raise RuntimeError(f"相机温度超限 ({temperature / 1000:.1f} °C)")
+    if available < floor:
+        raise PhotoMemoryError(f"相机内存不足 ({available} KiB)")
 
 
 def wait_for_photo_memory(floor, timeout):
@@ -281,7 +287,7 @@ def capture(camera, files, required, timeout):
         closed.update(files.drain())
         if len({path.with_suffix("") for path in closed}) > 1:
             raise RuntimeError("同时检测到其他快门，拍摄序列已停止")
-        if health_error is None:
+        if health_error is None or isinstance(health_error, PhotoMemoryError):
             try:
                 health(ACTIVE_MEMORY)
             except RuntimeError as error:
@@ -420,7 +426,7 @@ def run_bracket(camera, progress):
 
     files = ShotFiles()
 
-    def shoot(shot, exposure):
+    def shoot(shot, exposure, *, last=False):
         health(ACTIVE_MEMORY)
         changed = settle(camera, get_exposure, set_exposure, exposure)
         if camera.exposure_mode() != mode or camera.picture_storage_format() != storage:
@@ -430,7 +436,9 @@ def run_bracket(camera, progress):
         timeout = max(15, float(shutter_fraction(exposure)) + 12) if mode == 4 else 15
         paths, pressure = capture(camera, files, {".JPG", ".DNG"}, timeout)
         progress(shot, paths)
-        if pressure:
+        # Once the final pair is confirmed on disk, low memory only affects
+        # admission of a future shutter. A thermal error still propagates.
+        if pressure and not (last and isinstance(pressure, PhotoMemoryError)):
             raise pressure
 
     try:
@@ -458,7 +466,7 @@ def run_bracket(camera, progress):
         large = with_picture_geometry(original, 4, aspect)
         select_large_after_middle(camera, large)
         wait_for_photo_memory(START_MEMORY, 6)
-        shoot(4, baseline)
+        shoot(4, baseline, last=True)
     finally:
         files.close()
         deadline = time.monotonic() + 6

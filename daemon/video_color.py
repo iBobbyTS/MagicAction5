@@ -84,10 +84,11 @@ def select_dlog_color(camera, selection, config_dir):
         desired = (selection, *restore)
         if selection == "clog2" and not os.path.isfile(os.path.join(DLOG_RUN, "clog2-ready")):
             raise RuntimeError("C-Log2 recorder unavailable")
-        if not active or desired != previous:
+        # An unchanged carrier only updates the profile markers.
+        if after != before:
             with open("/proc/meminfo") as memory:
                 available = next((int(line.split()[1]) for line in memory if line.startswith("MemAvailable:")), 0)
-            if available < 850_000:
+            if available < 830_000:
                 raise RuntimeError("可用内存不足，未切换录像色彩")
     else:
         color = int(selection)

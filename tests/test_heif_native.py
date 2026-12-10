@@ -550,6 +550,31 @@ class HeifMemoryReleaseTest(unittest.TestCase):
         self.assertEqual(heif.qmmf_anonymous_ranges(source, include_small=True),
                          ordinary + [(0x70000000, 0x70300000)])
 
+    def test_encoder_reclaim_completes_drained_direct_capture_with_shutter_reserved(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        shutter = root / "shutter"
+        direct = root / "direct.shutter"
+        shutter.touch()
+        direct.hardlink_to(shutter)
+        dimensions = (3648, 2736)
+        minimum = heif.single_photo_encoder_memory(dimensions, False)
+        available = minimum - 1
+
+        def reclaim(size, storage, target):
+            nonlocal available
+            self.assertEqual((size, storage, target), (dimensions, 1, minimum))
+            self.assertTrue(shutter.exists())
+            self.assertFalse(direct.exists())
+            available = target
+
+        with (patch.object(heif, "DIRECT_SHUTTER", direct),
+              patch.object(heif, "memory_available", side_effect=lambda: available),
+              patch.object(heif, "release_native_photo_memory", side_effect=reclaim) as release,
+              patch.object(heif.time, "monotonic", side_effect=range(10))):
+            heif.wait_for_native_encoder(dimensions, 1, Mock(), minimum=minimum, complete_direct_capture=True)
+        release.assert_called_once_with(dimensions, 1, minimum)
+        self.assertTrue(shutter.exists())
+
     def test_disk_capture_recovers_only_when_the_next_shot_needs_memory(self):
         with tempfile.TemporaryDirectory() as folder:
             volume = Path(folder) / "media"
