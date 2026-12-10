@@ -5,6 +5,7 @@
 ## 功能列表
 
 ### 视频
+- [ ] 可开关的 LRV 录制
 - [x] D-Log、C-Log2
 - [x] 24/30/48/60/120/240整数帧率
 
@@ -13,8 +14,11 @@
 - [ ] 压缩RAW
 - [ ] heic/dng预览
 - [ ] 可调压缩质量的JPEG和HEIC照片
+- [ ] （整活性质的）codex同款Light, Medium, High, Extra High, Max码率GUI
 - [x] HEIC照片
 - [x] 间隔拍摄
+    - [ ] 类似延时模式里的低功耗设计（关闭屏幕、取景、无线连接之类的）
+    - [ ] “间隔拍摄”和“间隔时间”做进类似曝光调整的GUI。
 - [x] HDR照片 (苹果的 Gain Map 方案)
 - [ ] Live Photo
 - [ ] 3M+1L高速连拍
