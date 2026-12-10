@@ -13,7 +13,6 @@ DLOG_FORMAT = bytes.fromhex("1006000000")
 DLOG_SOURCE = (61, DLOG_FORMAT)
 _LOG_CARRIER_FORMATS = (DLOG_FORMAT, video_rate_variant(DLOG_FORMAT, True))
 STOCK_VIDEO_COLORS = (0, 60, 61, 63)
-CAMERA_TEMP = "/sys/class/thermal/thermal_zone60/temp"
 
 
 def read_dlog_selection(path):
@@ -90,10 +89,6 @@ def select_dlog_color(camera, selection, config_dir):
                 available = next((int(line.split()[1]) for line in memory if line.startswith("MemAvailable:")), 0)
             if available < 850_000:
                 raise RuntimeError("可用内存不足，未切换录像色彩")
-            if selection == "clog2":
-                with open(CAMERA_TEMP) as sensor:
-                    if int(sensor.read()) >= 65_000:
-                        raise RuntimeError("相机温度过高，未启用 C-Log2")
     else:
         color = int(selection)
         if color not in STOCK_VIDEO_COLORS:

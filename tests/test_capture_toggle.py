@@ -92,8 +92,8 @@ class VideoColorTest(unittest.TestCase):
             def read_file(path, *args, **kwargs):
                 if path == "/proc/meminfo":
                     return mock_open(read_data="MemAvailable: 1000000 kB\n")()
-                if path == vc.CAMERA_TEMP:
-                    return mock_open(read_data="45000\n")()
+                if str(path).startswith("/sys/class/thermal/"):
+                    self.fail("C-Log2 selection must not read a thermal sensor")
                 return open(path, *args, **kwargs)
 
             camera.set_video_settings.side_effect = set_video_settings
@@ -144,9 +144,8 @@ class VideoColorTest(unittest.TestCase):
                 real_save(path, selection)
 
             def read_file(path, *args, **kwargs):
-                values = {"/proc/meminfo": "MemAvailable: 1000000 kB\n", vc.CAMERA_TEMP: "45000\n"}
-                if path in values:
-                    return mock_open(read_data=values[path])()
+                if path == "/proc/meminfo":
+                    return mock_open(read_data="MemAvailable: 1000000 kB\n")()
                 return open(path, *args, **kwargs)
 
             with (patch.object(vc, "DLOG_RUN", str(runtime)),
