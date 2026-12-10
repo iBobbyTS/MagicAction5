@@ -43,8 +43,9 @@ typedef struct {
     _Atomic int interval_idx;     /* GUI 侧间隔阶梯下标 */
     _Atomic int start_request;    /* GUI 线程置位，worker 取走并清零 */
     _Atomic int interval_request; /* GUI 线程置位秒值，worker 发到相机控制 socket 后清零 */
+    _Atomic int interval_settings_request; /* 秒数左移一位，最低位是开关；0 表示无请求 */
     /* 参数面板（ImageSettingPannel）里的试验选项 */
-    _Atomic int param_visible;    /* 两张卡片已挂入普通照片的原厂滚动布局 */
+    _Atomic int param_visible;    /* 项目设置卡片已挂入原厂滚动布局 */
     _Atomic int param_clicks;     /* 卡片点击计数（不含滑动） */
     _Atomic int photo_mode;       /* 诊断：参数面板可见，且原厂 GUI 为普通拍照模式 */
     _Atomic int param_config_ready; /* worker 已收到有效的开关和间隔初值 */

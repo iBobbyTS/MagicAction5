@@ -30,7 +30,7 @@ def receive_command(control_sock):
     if len(payload) > 64 or not payload.isascii():
         return "", None
     command = payload.decode("ascii").strip()
-    wants_reply = command.startswith(("enable ", "video-color ", "bracket-enable ", "live-enable ",
+    wants_reply = command.startswith(("enable ", "interval-settings ", "video-color ", "bracket-enable ", "live-enable ",
                                       "fps-mode ", "photo-format ", "photo-hdr "))
     return command, peer if wants_reply else None
 

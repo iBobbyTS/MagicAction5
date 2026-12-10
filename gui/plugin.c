@@ -308,7 +308,13 @@ static void *report_worker(void *unused) {
         atomic_store(&ml_status.clog2_ready,ready && access(ML_CLOG2_READY,R_OK)==0);
         atomic_store(&ml_status.video_color_active,active);
         ml_refresh_log_preview();
-        /* Leave failed nonblocking sends pending for the next worker cycle. */
+        int settings=atomic_load(&ml_status.interval_settings_request);
+        if(settings && atomic_load(&ml_status.param_config_ready)) {
+            char command[32];
+            snprintf(command,sizeof(command),"interval-settings %d %d",settings&1,settings>>1);
+            (void)send_daemon(command,1);
+        }
+        /* Leave failed nonblocking sends for the diagnostic controls pending. */
         int ival=atomic_load(&ml_status.interval_request);
         if(ival>0 && (!front_display || atomic_load(&ml_status.param_config_ready))) {
             char command[24];
@@ -465,6 +471,10 @@ static void *report_worker(void *unused) {
             }
             if(!req)atomic_store(&ml_status.shoot_busy,0);
         }
+        /* Keep the interval card's local selection until this worker has
+           read back the authoritative state, including on a rejected request. */
+        if(settings)
+            atomic_compare_exchange_strong(&ml_status.interval_settings_request,&settings,0);
         if(photo_format_sent)
             atomic_compare_exchange_strong(&ml_status.photo_format_request,&photo_format,-1);
         struct pollfd wake={command_wake_fd,POLLIN,0};

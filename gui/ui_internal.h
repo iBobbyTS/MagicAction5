@@ -106,8 +106,12 @@ void *find_group(void *group,void *type,int depth,int *budget);
 void *find(void *type);
 
 void prepare_param_style(void);
+void prepare_interval_settings(void);
+int interval_settings_ready(void);
+int open_interval_settings(void *panel);
 void inspect_interval_cards(void *p,int photo,int video,int32_t *changed);
 void drop_param_cards(int restore_position);
+void refresh_param_interval(int32_t *changed);
 void refresh_param_toggle(int32_t *changed);
 void update_capture_badge(void *liveview,int32_t *changed);
 void hook_shutter(void *page);

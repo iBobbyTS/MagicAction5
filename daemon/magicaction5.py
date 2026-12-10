@@ -201,6 +201,26 @@ def run(control_sock):
                     save_cfg()
             except ValueError:
                 pass
+        elif cmd.startswith("interval-settings "):
+            try:
+                _, enable, seconds = cmd.split()
+                seconds = int(seconds)
+                if enable not in ("0", "1") or not 1 <= seconds <= 3600:
+                    raise ValueError("无效的间隔设置")
+                if running or bracket["bracket_running"] or native_heif_busy():
+                    raise RuntimeError("相机还在拍摄或写入")
+                enabled = enable == "1"
+                if enabled != photo.interval_enabled:
+                    photo.set_interval(cam, enabled)
+                interval = seconds
+                state["enabled"] = photo.interval_enabled
+                save_cfg()
+                sync_live()
+            except (OSError, RuntimeError, ValueError) as exc:
+                log(f"间隔拍摄: {exc}")
+            publish(running, frames, interval, "拍摄中" if running else "已停止" if frames else "就绪",
+                    photo.interval_enabled, next_at, profile, profile_at)
+            last_status = time.monotonic()
         elif (cmd in ("enable 1", "bracket-enable 1", "live-enable 0", "live-enable 1")
               and native_heif_busy()):
             log("HEIC: 上一张照片还在写入")

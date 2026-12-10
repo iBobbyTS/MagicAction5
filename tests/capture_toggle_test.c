@@ -1,6 +1,10 @@
 /* Exercise the real parameter and shutter callbacks with EW rendering stubs. */
 #include "../gui/ui.c"
+#include "../gui/ui_interval_settings.c"
+static int stub_open_interval_settings(void *panel);
+#define open_interval_settings stub_open_interval_settings
 #include "../gui/ui_interval.c"
+#undef open_interval_settings
 #include "../gui/ui_photo_format.c"
 #include "../gui/ui_video_color.c"
 #include <assert.h>
@@ -65,6 +69,7 @@ static void stub_remove(void *parent,void *object) {
     badge_removals++;
 }
 static uint8_t normal_photo;
+static int stub_open_interval_settings(void *panel) {return panel && interval_settings_editable();}
 static uint8_t stub_normal_photo(void *self) {(void)self;return normal_photo;}
 
 static int stub_color_value(void *model,int index) {
@@ -650,8 +655,8 @@ static void test_param_first_scan(int front,int video) {
     atomic_store(&ml_status.enable_cfg,1);
     atomic_store(&ml_status.shoot_interval,10);
     atomic_store(&ml_status.param_config_ready,1);
+    interval_ew.ready=parameter_ew.ready=1;
     if(video) {
-        param_toggle_card.value=NULL;
         ew.is_normal_video=stub_normal_photo;
         ew.is_normal_photo=NULL;
         atomic_store(&ml_status.fps_ready,1);
@@ -684,19 +689,16 @@ static void test_param_first_scan(int front,int video) {
     set_ptr((char *)native[2]+0xaa0,0x30,native[2]);
     scan_param(&changed);
     assert(param_pannel==p && changed && atomic_load(&ml_status.param_visible));
-    assert(observer.method==param_outline_changed && range_count==5 && int_at(p,PARAM_NATIVE_COUNT)==3);
-    assert(retarget_calls==2 && param_cards_in_order(p));
-    assert(pointer_at(native[2],VIEW_FRONT)==param_toggle_card.view);
-    assert(int_at(param_toggle_card.view,VIEW_FLAGS)&FLAG_EMBEDDED);
-    check_card_style(param_toggle_card,160,108,34);
+    assert(observer.method==param_outline_changed && range_count==4 && int_at(p,PARAM_NATIVE_COUNT)==3);
+    assert(retarget_calls==1 && param_cards_in_order(p));
+    assert(pointer_at(native[2],VIEW_FRONT)==param_interval_card.view);
+    assert(int_at(param_interval_card.view,VIEW_FLAGS)&FLAG_EMBEDDED);
     check_card_style(param_interval_card,160,108,34);
-    assert(!strcmp(views[view_index(param_toggle_card.title)].text,"间隔拍摄"));
-    assert(!strcmp(views[view_index(param_interval_card.title)].text,"间隔时间"));
-    assert(!strcmp(views[view_index(param_toggle_card.value)].text,"开"));
+    assert(!strcmp(views[view_index(param_interval_card.title)].text,"间隔拍摄"));
     assert(!strcmp(views[view_index(param_interval_card.value)].text,"10 秒"));
 
     /* Native coordinates may move freely; an unchanged panel scan must not reset them. */
-    void *toggle=param_toggle_card.view,*interval=param_interval_card.view;
+    void *interval=param_interval_card.view;
     stub_panel_bounds(interval,(AcRect){356,284,516,392});
     changed=0;
     scan_param(&changed);
@@ -710,13 +712,12 @@ static void test_param_first_scan(int front,int video) {
     }
     assert(!param_cards_in_order(p));
     scan_param(&changed);
-    assert(changed && retarget_calls==2 && param_cards_in_order(p));
-    assert(pointer_at(native[2],VIEW_FRONT)==toggle && param_interval_card.view==interval);
+    assert(changed && retarget_calls==1 && param_cards_in_order(p));
+    assert(pointer_at(native[2],VIEW_FRONT)==interval && param_interval_card.view==interval);
     assert(bounds_of(interval).y1==284 && bounds_of(interval).x2==628);
-    assert(range_count==5 && range_updates==2 && int_at(p,PARAM_NATIVE_COUNT)==3);
-    check_card_style(param_toggle_card,272,116,38);
+    assert(range_count==4 && range_updates==2 && int_at(p,PARAM_NATIVE_COUNT)==3);
     check_card_style(param_interval_card,272,116,38);
-    assert(pointer_at(p,0x1f0+2*sizeof(void *))==native[2] && views[view_index(toggle)].type==ew.group_class);
+    assert(pointer_at(p,0x1f0+2*sizeof(void *))==native[2] && views[view_index(interval)].type==ew.group_class);
 
     /* A typography-only update must not move the grid or replace either card. */
     layout_stock_card(native[2],272,116,32);
@@ -726,7 +727,7 @@ static void test_param_first_scan(int front,int video) {
     check_card_style(param_interval_card,272,116,32);
 
     AcPoint origin={40,60};
-    ParamCard cards[]={param_toggle_card,param_interval_card};
+    ParamCard cards[]={param_interval_card};
     for(size_t i=0;i<sizeof(cards)/sizeof(*cards);i++) {
         ParamCard card=cards[i];
         send_touch(card,0xc0,origin,origin,1,0); /* Initial contact on the card. */
@@ -747,47 +748,34 @@ static void test_param_first_scan(int front,int video) {
         assert(atomic_load(&ml_status.param_clicks)==0);
         assert(atomic_load(&ml_status.enable_request)==-1 && atomic_load(&ml_status.interval_request)==0);
     }
-    send_touch(param_toggle_card,0xc0,origin,origin,1,0);
-    send_touch(param_toggle_card,0xb0,origin,(AcPoint){41,59},1,0);
     send_touch(param_interval_card,0xc0,origin,origin,1,0);
-    send_touch(param_interval_card,0xb0,origin,origin,1,0);
-    assert(atomic_load(&ml_status.param_clicks)==2 && atomic_load(&ml_status.enable_request)==0);
-    assert(atomic_load(&ml_status.interval_request)==20);
+    send_touch(param_interval_card,0xb0,origin,(AcPoint){41,59},1,0);
+    assert(atomic_load(&ml_status.param_clicks)==1);
+    assert(!atomic_load(&ml_status.interval_settings_request) && atomic_load(&ml_status.enable_request)==-1);
     if(front) {
         assert(atomic_load(&ml_status.root_ready) && atomic_load(&ml_status.root_width)==342);
-        assert(!strcmp(views[view_index(param_interval_card.value)].text,"10 秒"));
         assert(!format_button && raw_gate_fd<0 && !capture_badge);
         assert(shutter_page==&shutter_page && !atomic_load(&ml_status.shutter_hooked));
         assert(atomic_load(&ml_status.command)==4 && !gesture.active);
-        /* Rear-side or local edits are reflected only after publication by daemon. */
-        atomic_store(&ml_status.interval_request,0);
-        atomic_store(&ml_status.shoot_interval,20);
-        atomic_store(&ml_status.enable_cfg,0);
-        changed=0;
-        scan_param(&changed);
-        assert(changed && !strcmp(views[view_index(param_interval_card.value)].text,"20 秒"));
-        assert(!strcmp(views[view_index(param_toggle_card.value)].text,"关"));
-        atomic_store(&ml_status.shoot_interval,17);
-        changed=0;
-        scan_param(&changed);
-        assert(changed && !strcmp(views[view_index(param_interval_card.value)].text,"17 秒"));
-        atomic_store(&ml_status.shoot_running,1);
-        send_touch(param_interval_card,0xb0,origin,origin,1,0);
-        assert(atomic_load(&ml_status.interval_request)==0);
-        atomic_store(&ml_status.shoot_running,0);
-        atomic_store(&ml_status.param_config_ready,0);
-        send_touch(param_interval_card,0xb0,origin,origin,1,0);
-        assert(atomic_load(&ml_status.interval_request)==0 && atomic_load(&ml_status.param_clicks)==2);
-        atomic_store(&ml_status.param_config_ready,1);
     }
+    atomic_store(&ml_status.shoot_interval,17);
+    refresh_param_toggle(NULL);
+    assert(!strcmp(views[view_index(param_interval_card.value)].text,"17 秒"));
+    atomic_store(&ml_status.enable_cfg,0);
+    refresh_param_toggle(NULL);
+    assert(!strcmp(views[view_index(param_interval_card.value)].text,"关"));
+    atomic_store(&ml_status.shoot_running,1);
+    send_touch(param_interval_card,0xb0,origin,origin,1,0);
+    assert(atomic_load(&ml_status.param_clicks)==1);
+    atomic_store(&ml_status.shoot_running,0);
 
     normal_photo=0; /* Mode flipped before the next scan: old handlers must not act. */
     send_touch(param_interval_card,0xb0,origin,origin,1,0);
-    assert(atomic_load(&ml_status.param_clicks)==2);
+    assert(atomic_load(&ml_status.param_clicks)==1);
     changed=0;
     scan_param(&changed);
     assert(changed && !param_pannel && !atomic_load(&ml_status.param_visible));
-    assert(!pointer_at(toggle,VIEW_PARENT) && !pointer_at(interval,VIEW_PARENT));
+    assert(!pointer_at(interval,VIEW_PARENT));
     assert(observer.method==stub_native_outline_changed && range_count==3);
     assert(pointer_at(native[2],VIEW_FRONT)==tail);
 
@@ -1158,9 +1146,130 @@ static void test_front_badge(void) {
     assert(!capture_badge_layer && !atomic_load(&ml_status.root_ready));
 }
 
+static _Alignas(8) unsigned char interval_test_page[0x3400],interval_test_menu[0x100];
+
+static void *interval_menu_fixture(void *autoobject,void *type) {
+    (void)autoobject;(void)type;
+    return interval_test_menu;
+}
+static int interval_count_fixture(void *model) {assert(model==interval_test_menu);return 3;}
+static int interval_value_fixture(void *model,int selected) {
+    assert(model==interval_test_menu && selected==2);
+    return 20;
+}
+static void interval_confirm_fixture(void *page,void *sender) {
+    (void)sender;
+    assert(page==interval_test_page);
+    assert(!strcmp(label,"20 秒") && "card must show the confirmed draft before returning");
+    set_ptr(interval_test_menu,MENU_SUBPAGE,NULL);
+    native_presses++;
+}
+
+static void test_interval_confirmation(void) {
+    parameter_ew.auto_object=interval_menu_fixture;
+    interval_ew.count=interval_count_fixture;
+    interval_ew.value=interval_value_fixture;
+    interval_ew.confirm=interval_confirm_fixture;
+    ew.is_normal_photo=stub_normal_photo;
+    normal_photo=1;
+    atomic_store(&ml_status.param_config_ready,1);
+    atomic_store(&ml_status.shoot_interval,10);
+    param_interval_card.value=&label_color;
+    refresh_param_interval(NULL);
+    assert(!strcmp(label,"关"));
+    set_ptr(interval_test_page,INTERVAL_LEFT_MODEL,interval_test_menu);
+    set_int(interval_test_page+INTERVAL_LEFT_WHEEL,INTERVAL_WHEEL_SELECTED,2);
+    interval_test_page[INTERVAL_SWITCH+INTERVAL_SWITCH_SELECTED]=1;
+    /* Closing from stock navigation discards the staged row and switch. */
+    interval_settings_confirm(interval_test_page,NULL);
+    assert(!atomic_load(&ml_status.interval_settings_request) && !native_presses);
+    set_ptr(interval_test_menu,MENU_SUBPAGE,interval_test_page);
+    normal_photo=0;
+    interval_settings_confirm(interval_test_page,NULL);
+    assert(!atomic_load(&ml_status.interval_settings_request) && !native_presses);
+    normal_photo=1;
+    interval_settings_confirm(interval_test_page,NULL);
+    assert(atomic_load(&ml_status.interval_settings_request)==41 && native_presses==1);
+    assert(!atomic_load(&ml_status.enable_cfg) && atomic_load(&ml_status.shoot_interval)==10);
+
+    /* Worker publishes the authoritative values before clearing the request. */
+    atomic_store(&ml_status.shoot_interval,20);
+    atomic_store(&ml_status.enable_cfg,1);
+    atomic_store(&ml_status.interval_settings_request,0);
+    int32_t changed=0;
+    refresh_param_interval(&changed);
+    assert(!changed && !strcmp(label,"20 秒"));
+
+    /* Rejection leaves the authoritative values unchanged. */
+    atomic_store(&ml_status.interval_settings_request,40);
+    refresh_param_interval(NULL);
+    assert(!strcmp(label,"关"));
+    atomic_store(&ml_status.interval_settings_request,0);
+    refresh_param_interval(NULL);
+    assert(!strcmp(label,"20 秒"));
+}
+
+static uint8_t initial_switch_opacity[2];
+static int initial_switch_layouts;
+static void *inherited_switch_model;
+
+static void record_switch_opacity(void *view,int32_t opacity) {
+    unsigned char *toggle=interval_test_page+INTERVAL_SWITCH;
+    if(view==toggle+INTERVAL_SWITCH_LEFT_TEXT)initial_switch_opacity[0]=opacity;
+    else {
+        assert(view==toggle+INTERVAL_SWITCH_RIGHT_TEXT);
+        initial_switch_opacity[1]=opacity;
+    }
+}
+
+static void detach_switch_model(void *view,void *model) {
+    assert(view==interval_test_page+INTERVAL_SWITCH && !model);
+    inherited_switch_model=model;
+}
+
+static void detach_switch_observer(void *observer,EwIntRef outlet) {
+    assert(observer==interval_test_page+INTERVAL_SWITCH+INTERVAL_SWITCH_OBSERVER);
+    assert(!outlet.object && !outlet.get && !outlet.set);
+}
+
+static void check_initial_switch_layout(void *view) {
+    unsigned char *toggle=view;
+    int enabled=toggle[INTERVAL_SWITCH_SELECTED];
+    assert(!inherited_switch_model);
+    assert(initial_switch_opacity[0]==(enabled?153:255));
+    assert(initial_switch_opacity[1]==(enabled?255:153));
+    initial_switch_layouts++;
+}
+
+static void test_interval_reopen(void) {
+    void *menu=interval_test_menu,*parent=interval_test_page;
+    ew.cast=stub_color_cast;
+    set_ptr(parent,VIEW_PARENT,menu);
+    set_int(parent,VIEW_FLAGS,FLAG_VISIBLE);
+    set_ptr(menu,MENU_SUBPAGE,parent);
+    assert(interval_parent_current(menu,parent));
+    set_ptr(menu,MENU_SUBPAGE,NULL);  /* Stock return reinstates the visible page. */
+    assert(interval_parent_current(menu,parent));
+    set_ptr(menu,MENU_SUBPAGE,menu);
+    assert(!interval_parent_current(menu,parent));
+    set_ptr(menu,MENU_SUBPAGE,NULL);
+    set_int(parent,VIEW_FLAGS,0);
+    assert(!interval_parent_current(menu,parent));
+
+    interval_ew.text_opacity=record_switch_opacity;
+    interval_ew.switch_layout=check_initial_switch_layout;
+    interval_ew.switch_option=detach_switch_model;
+    interval_ew.observer_outlet=detach_switch_observer;
+    inherited_switch_model=parent;
+    unsigned char *toggle=interval_test_page+INTERVAL_SWITCH;
+    initialize_interval_switch(toggle,1);
+    assert(toggle[INTERVAL_SWITCH_SELECTED]==1 && initial_switch_layouts==1);
+    initialize_interval_switch(toggle,0);
+    assert(toggle[INTERVAL_SWITCH_SELECTED]==0 && initial_switch_layouts==2);
+}
+
 int main(int argc,char **argv) {
     assert(argc==2);
-    param_toggle_card.value=&label_color;
     param_ew.text_string=stub_text;
     param_ew.text_color=stub_color;
     shutter_page=&shutter_page;
@@ -1180,10 +1289,10 @@ int main(int argc,char **argv) {
     else if(!strcmp(argv[1],"dlog-fast-confirm"))test_dlog_fast_confirm();
     else if(!strcmp(argv[1],"shared-raw"))test_shared_raw();
     else if(!strcmp(argv[1],"front-badge"))test_front_badge();
+    else if(!strcmp(argv[1],"interval-reopen"))test_interval_reopen();
     else if(!strcmp(argv[1],"live-start-status")) {
         param_pannel=&param_pannel;
         param_live_card.value=&label_color;
-        param_shown=param_display_state();
         atomic_store(&ml_status.live_enabled,1);
         refresh_param_toggle(NULL);
         assert(!strcmp(label,"准备中"));
@@ -1202,19 +1311,14 @@ int main(int argc,char **argv) {
         assert(!strcmp(label,"开"));
     }
     else if(!strcmp(argv[1],"running-tap")) {
-        atomic_store(&ml_status.enable_cfg,1);
+        atomic_store(&ml_status.param_config_ready,1);
+        ew.is_normal_photo=stub_normal_photo;
+        normal_photo=1;
         atomic_store(&ml_status.shoot_running,1);
-        param_show_state(param_display_state());
-        param_toggle();
-        assert(!strcmp(label,"拍摄中"));
-        assert(atomic_load(&ml_status.enable_request)==-1);
+        assert(!interval_settings_editable());
         atomic_store(&ml_status.shoot_running,0);
         atomic_store(&ml_status.shoot_busy,1);
-        param_toggle();
-        assert(atomic_load(&ml_status.enable_request)==-1);
-        atomic_store(&ml_status.shoot_busy,0);
-        param_show_state(param_display_state());
-        assert(!strcmp(label,"开"));
+        assert(!interval_settings_editable());
     } else if(!strcmp(argv[1],"shutter")) {
         ew.is_normal_photo=stub_normal_photo;
         normal_photo=1;
@@ -1235,18 +1339,7 @@ int main(int argc,char **argv) {
         snapshot_hook(shutter_page,NULL);
         assert(native_presses==2 && atomic_load(&ml_status.start_request)==ML_START_SHUTTER);
     } else if(!strcmp(argv[1],"idle-tap")) {
-        param_show_state(param_display_state());
-        assert(!strcmp(label,"关"));
-        param_toggle();
-        assert(atomic_load(&ml_status.enable_request)==1 && !strcmp(label,"关"));
-        atomic_store(&ml_status.enable_cfg,1);
-        param_show_state(param_display_state());
-        assert(!strcmp(label,"开"));
-        param_toggle();
-        assert(atomic_load(&ml_status.enable_request)==0 && !strcmp(label,"开"));
-        atomic_store(&ml_status.enable_cfg,0);
-        param_show_state(param_display_state());
-        assert(!strcmp(label,"关"));
+        test_interval_confirmation();
     } else if(!strcmp(argv[1],"capture-badge")) {
         test_capture_badge();
     } else if(!strcmp(argv[1],"param-first-scan")) {

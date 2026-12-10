@@ -241,6 +241,7 @@ int ml_ui_prepare(int front_only) {
         ew.front_param_icon_class=dlsym(RTLD_DEFAULT,"__vmt_LiveviewImageSettingIcon");
     }
     prepare_parameter_options();
+    prepare_interval_settings();
     prepare_video_color_list();
     prepare_photo_format();
     prepare_param_style();

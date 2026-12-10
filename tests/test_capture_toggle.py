@@ -533,10 +533,11 @@ class CaptureToggleTest(unittest.TestCase):
             front.sendto(b"interval 20", endpoint)
             control.send_command(root, "startdelay")
             rear.sendto(b"video-color dlog", endpoint)
+            rear.sendto(b"interval-settings 1 20", endpoint)
             control.send_command(root, "stop")
-            self.assertEqual([control.receive_command(server) for _ in range(5)],
+            self.assertEqual([control.receive_command(server) for _ in range(6)],
                              [("interval 20", None), ("startdelay", None), ("video-color dlog", rear_address),
-                              ("stop", None), ("", None)])
+                              ("interval-settings 1 20", rear_address), ("stop", None), ("", None)])
             self.assertEqual((Path(root) / "cmd").read_text(), "profile")
 
     def test_removed_commands_do_not_change_camera_settings(self):
@@ -561,6 +562,38 @@ class CaptureToggleTest(unittest.TestCase):
             set_interval.assert_not_called()
             set_format.assert_not_called()
             camera.return_value.connect.assert_not_called()
+
+    def test_interval_settings_commit_publishes_both_values_and_preserves_them_on_rejection(self):
+        for busy, expected in ((False, (20, True)), (True, (10, False))):
+            with (
+                self.subTest(busy=busy),
+                patch.object(ml, "Camera") as camera,
+                patch.object(ml, "open", mock_open(read_data='{"interval": 10, "enabled": 0}'), create=True),
+                patch.object(ml, "receive_command", side_effect=[("interval-settings 1 20", "rear"), EndOfInput]),
+                patch.object(ml, "native_heif_busy", return_value=busy),
+                patch.object(ml, "write_status") as report,
+                patch.object(ml, "log"),
+                patch.object(ml.threading, "Thread"),
+                patch.object(ml.select, "select"),
+                patch.object(ml.os, "replace") as save,
+                patch.object(photo_session, "direct_app_geometry", return_value=None),
+                patch.object(photo_session, "disable_native_heif") as disable_heif,
+            ):
+                camera.return_value.device = None
+                control_sock = Mock()
+
+                def verify_before_ack(payload, address):
+                    self.assertEqual((payload, address), (b"ack", "rear"))
+                    self.assertEqual((report.call_args.args[2], report.call_args.args[4]), expected)
+
+                control_sock.sendto.side_effect = verify_before_ack
+                with self.assertRaises(EndOfInput):
+                    ml.run(control_sock)
+                self.assertEqual((report.call_args.args[2], report.call_args.args[4]), expected)
+                self.assertEqual(save.call_count, 0 if busy else 1)
+                # PhotoSession also clears transient native buffers on startup.
+                self.assertEqual(disable_heif.call_count, 1 if busy else 2)
+                control_sock.sendto.assert_called_once_with(b"ack", "rear")
 
     def test_video_color_ack_follows_apply_and_camera_close(self):
         for error in (None, RuntimeError("Camera busy")):
