@@ -68,7 +68,7 @@ install_capture_daemon() {
         done
     '
     for relative in camera_control.py control_socket.py \
-        photo/interval.py photo/media.py photo/preview.py photo/resources.py photo/session.py photo/settings.py \
+        photo/interval.py photo/interval_power.py photo/media.py photo/preview.py photo/resources.py photo/session.py photo/settings.py \
         photo/bracket/photo_bracket.py photo/bracket/burst_profiles.py photo/heic/heif_dng.py photo/heic/heif_service.py \
         photo/live_photo/live_photo_pair.py photo/live_photo/live_photo_service.py \
         photo/raw/preview_compactor.py photo/raw/selection.py \

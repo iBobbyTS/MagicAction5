@@ -219,7 +219,7 @@ void refresh_param_interval(int32_t *changed) {
     int pending=atomic_load(&ml_status.interval_settings_request);
     int enabled=pending?pending&1:atomic_load(&ml_status.enable_cfg);
     int state=atomic_load(&ml_status.shoot_running)?2:!!enabled;
-    int seconds=state==1?(pending?pending>>1:atomic_load(&ml_status.shoot_interval)):0;
+    int seconds=state==1?(pending?pending>>2:atomic_load(&ml_status.shoot_interval)):0;
     if(state==param_shown && seconds==param_iv_shown)return;
     char duration[24];
     if(state==1)interval_label(duration,sizeof(duration),seconds);

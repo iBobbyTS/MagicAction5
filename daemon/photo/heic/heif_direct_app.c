@@ -6,6 +6,7 @@
 #include "heif_direct_raw.h"
 #include "heif_raw_blocks.h"
 #include "../live_photo/live_photo_capture.h"
+#include "../photo_interval_preview.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -29,6 +30,8 @@
 #define CAMERA_COMMON "/usr/lib/libdcam_cs_cbb.so"
 #define TOPMODE_COMMON "/usr/lib/libdcam_topmode_comm.so"
 #define CAMDEV "/usr/lib/libdcam_camdev.so"
+#define CAMERA_FRAMEWORK "/usr/lib/libdcam_frwk.so"
+#define AUDIO_DEVICE "/usr/lib/libdcam_audiodev.so"
 #define GST_ENGINE "/usr/lib/libdcam_frwk_gst_eng.so"
 #define DCAM_BASE "/usr/lib/libdcam_base.so"
 #define STORAGE "/usr/lib/libdcam_storage_dev.so"
@@ -1046,6 +1049,175 @@ static bool known_symbol(const void *symbol, const char *path, uintptr_t offset)
     return symbol && caller_is(path, symbol, offset, &base);
 }
 
+#define INTERVAL_AUDIO_LEASE ML_LIVE_RECORD_DIR "/interval-audio"
+enum { AUDIO_SUSPEND=0x502001b, AUDIO_RESUME=0x502001c };
+typedef int (*audio_set_fn)(void *,unsigned,const void *,int);
+static _Atomic(void *) audio_device;
+static _Atomic(void *) interval_audio_held;
+
+__attribute__((visibility("default"), noinline))
+int cs_audiodev_uni_set(void *device,unsigned command,const void *value,int length)
+{
+    audio_set_fn stock=dlsym(RTLD_NEXT,"cs_audiodev_uni_set");
+    if (!stock || stock==cs_audiodev_uni_set)
+        return -ENOSYS;
+    if (device && known_symbol((const void *)stock,AUDIO_DEVICE,0x1b4a0)) {
+        atomic_store(&audio_device,device);
+        if (command==AUDIO_RESUME && atomic_load(&interval_audio_held)==device)
+            return 0;
+    }
+    return stock(device,command,value,length);
+}
+
+int ml_interval_audio_sync(int allow_pause)
+{
+    audio_set_fn set=dlsym(RTLD_NEXT,"cs_audiodev_uni_set");
+    unsigned char (*suspended)(void *)=dlsym(RTLD_DEFAULT,"cs_audiodev_get_system_suspend");
+    void *device=atomic_load(&audio_device), *held=atomic_load(&interval_audio_held);
+    struct stat st;
+    bool pause=allow_pause && !lstat(INTERVAL_AUDIO_LEASE,&st) && S_ISREG(st.st_mode) &&
+        st.st_uid==geteuid() && (st.st_mode&0777)==0600 && st.st_size==0;
+    if ((pause && held==device && held) || (!pause && !held))
+        return 0;
+    if (!device || !known_symbol((const void *)set,AUDIO_DEVICE,0x1b4a0) ||
+        !known_symbol((const void *)suspended,AUDIO_DEVICE,0x1edd0))
+        return pause?0:-EAGAIN;
+    if (pause && suspended(device))
+        return 0;
+    atomic_store(&interval_audio_held,pause?device:NULL);
+    int result=set(device,pause?AUDIO_SUSPEND:AUDIO_RESUME,NULL,0);
+    if (result)
+        atomic_store(&interval_audio_held,held);
+    return result;
+}
+
+typedef int (*imu_start_fn)(void *, void *);
+static _Atomic(void *) imu_bus, imu_publish;
+static _Atomic bool interval_stop_imu, interval_imu_paused;
+
+__attribute__((visibility("default"), noinline))
+int cam_ssc_client_start_gyro_process(void *bus, void *publish)
+{
+    imu_start_fn start=dlsym(RTLD_NEXT,"cam_ssc_client_start_gyro_process");
+    if (!start || start==cam_ssc_client_start_gyro_process)
+        return -ENOSYS;
+    int result=start(bus,publish);
+    const void *caller=__builtin_extract_return_addr(__builtin_return_address(0));
+    if (!result && bus && publish && known_symbol((const void *)start,CAMERA_FRAMEWORK,0x23cd0) &&
+        known_symbol(caller,CAMERA_FRAMEWORK,0x1c75c)) {
+        atomic_store(&imu_bus,bus);
+        atomic_store(&imu_publish,publish);
+    }
+    return result;
+}
+
+/* Do the SSC changes on the camera looper, alongside the stock ISP change. */
+__attribute__((visibility("default"), noinline))
+int stream_group_mgr_stop_streaming(void *manager)
+{
+    int (*stop)(void *)=dlsym(RTLD_NEXT,"stream_group_mgr_stop_streaming");
+    if (!stop || stop==stream_group_mgr_stop_streaming)
+        return -ENOSYS;
+    int result=stop(manager);
+    const void *caller=__builtin_extract_return_addr(__builtin_return_address(0));
+    if (!result && atomic_load(&interval_stop_imu) && atomic_load(&imu_publish) &&
+        known_symbol((const void *)stop,CAMERA_FRAMEWORK,0x15110) && known_symbol(caller,CAMERA_FRAMEWORK,0xbe64)) {
+        int (*pause)(void)=dlsym(RTLD_DEFAULT,"cam_ssc_client_stop_gyro_process");
+        void **active=dlsym(RTLD_DEFAULT,"camera_gravity_ptr");
+        if (known_symbol((const void *)pause,CAMERA_FRAMEWORK,0x24190) &&
+            known_symbol(active,CAMERA_FRAMEWORK,0x48040) && *active && !pause())
+            atomic_store(&interval_imu_paused,true);
+    }
+    return result;
+}
+
+__attribute__((visibility("default"), noinline))
+int stream_group_mgr_start_streaming(void *manager, const void *params, void **group)
+{
+    int (*start)(void *,const void *,void **)=dlsym(RTLD_NEXT,"stream_group_mgr_start_streaming");
+    if (!start || start==stream_group_mgr_start_streaming)
+        return -ENOSYS;
+    const void *caller=__builtin_extract_return_addr(__builtin_return_address(0));
+    if (atomic_load(&interval_imu_paused) && known_symbol((const void *)start,CAMERA_FRAMEWORK,0x14df0) &&
+        known_symbol(caller,CAMERA_FRAMEWORK,0xc3a0)) {
+        int result=cam_ssc_client_start_gyro_process(atomic_load(&imu_bus),atomic_load(&imu_publish));
+        if (result)
+            return result;
+        atomic_store(&interval_imu_paused,false);
+    }
+    return start(manager,params,group);
+}
+
+/* `camdev_*_streaming` stops and restarts the native photo graph. The
+   controller calls it on the same Binder path as a stock format update. */
+static int change_photo_preview(void *device, bool start)
+{
+    int (*stop)(void *) = dlsym(RTLD_DEFAULT, "camdev_stop_streaming");
+    int (*run)(void *, const void *) = dlsym(RTLD_DEFAULT, "camdev_start_streaming");
+    int (*state)(void *) = dlsym(RTLD_DEFAULT, "camdev_get_streaming_state");
+    if (!device || !known_symbol((const void *)stop, CAMDEV, 0x603b0) ||
+        !known_symbol((const void *)run, CAMDEV, 0x5feb0) ||
+        !known_symbol((const void *)state, CAMDEV, 0x29e90))
+        return -EAGAIN;
+    int current=state(device);
+    if (start)
+        return current==2 ? 0 : run(device, NULL);
+    return current==2 ? stop(device) : -EAGAIN;
+}
+
+#define INTERVAL_PREVIEW_REQUEST ML_LIVE_RECORD_DIR "/interval-preview"
+static pthread_mutex_t interval_preview_lock = PTHREAD_MUTEX_INITIALIZER;
+static void *interval_paused_device;
+
+int ml_interval_preview_resume(void)
+{
+    pthread_mutex_lock(&interval_preview_lock);
+    void *dev=interval_paused_device;
+    int rc=0;
+    if (dev && dev==atomic_load(&photo_device))
+        rc=change_photo_preview(dev,true);
+    if (!rc)
+        interval_paused_device=NULL;
+    pthread_mutex_unlock(&interval_preview_lock);
+    return rc;
+}
+
+int ml_interval_preview_apply(const void *format)
+{
+    struct {
+        uint64_t pid, deadline;
+        uint32_t size, aspect;
+    } request;
+    int fd=open(INTERVAL_PREVIEW_REQUEST,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    if(fd<0)
+        return errno==ENOENT ? 0 : -errno;
+    struct stat info, current;
+    bool valid=!fstat(fd,&info) && S_ISREG(info.st_mode) && info.st_uid==geteuid() &&
+        (info.st_mode&0777)==0600 && read(fd,&request,sizeof(request))==sizeof(request);
+    close(fd);
+    uint64_t now=clock_ns(CLOCK_MONOTONIC);
+    if(!valid || request.pid!=(uint64_t)getpid() || !now || request.deadline<=now ||
+       request.deadline-now>UINT64_C(2000000000) || request.size!=number_at(format,8) ||
+       request.aspect!=number_at(format,0) || access(ML_HEIF_NATIVE_ENABLE,F_OK)==0 ||
+       access(ML_HEIF_NATIVE_STAMP,F_OK)==0 || access(ML_LIVE_ENABLE,F_OK)==0 ||
+       lstat(INTERVAL_PREVIEW_REQUEST,&current) || current.st_ino!=info.st_ino ||
+       current.st_dev!=info.st_dev)
+        return 0;
+
+    pthread_mutex_lock(&interval_preview_lock);
+    void *device=atomic_load(&photo_device);
+    int rc=-EAGAIN;
+    if(device && !interval_paused_device && !unlink(INTERVAL_PREVIEW_REQUEST)) {
+        atomic_store(&interval_stop_imu,true);
+        rc=change_photo_preview(device,false);
+        atomic_store(&interval_stop_imu,false);
+        if(!rc)
+            interval_paused_device=device;
+    }
+    pthread_mutex_unlock(&interval_preview_lock);
+    return rc;
+}
+
 static void *photo_storage_device(void *still)
 {
     void *(*current_device)(void *) = dlsym(RTLD_DEFAULT, "cs_storage_manager_get_current_storage_dev");
@@ -1104,16 +1276,9 @@ int ml_heif_refresh_preview(const void *format)
     if (!active || access(ML_HEIF_NATIVE_STAMP, F_OK) == 0 || unlink(ML_HEIF_DIRECT_REFRESH))
         return -EAGAIN;
 
-    int (*stop)(void *) = dlsym(RTLD_DEFAULT, "camdev_stop_streaming");
-    int (*start)(void *, const void *) = dlsym(RTLD_DEFAULT, "camdev_start_streaming");
-    int (*state)(void *) = dlsym(RTLD_DEFAULT, "camdev_get_streaming_state");
     void *device = atomic_load(&photo_device);
-    if (!device || !known_symbol((const void *)stop, CAMDEV, 0x603b0) ||
-        !known_symbol((const void *)start, CAMDEV, 0x5feb0) ||
-        !known_symbol((const void *)state, CAMDEV, 0x29e90) || state(device) != 2)
-        return -EAGAIN;
-    int status = stop(device);
-    return status ? status : start(device, NULL);
+    int status = change_photo_preview(device,false);
+    return status ? status : change_photo_preview(device,true);
 }
 
 /* The normal storage callback sends this pair on the still controller's

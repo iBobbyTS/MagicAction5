@@ -9,11 +9,12 @@
 enum {
     MENU_SUBPAGE=0xb8,
     NATIVE_CARD_DISMISS_SLOT=0x190, NATIVE_CARD_RETURN_SLOT=0x1a0, PAGE_RETURN_SLOT=0xf8,
-    INTERVAL_LEFT_MODEL=0x6d0, INTERVAL_LEFT_WHEEL=0x6f8,
+    INTERVAL_LEFT_MODEL=0x6d0, INTERVAL_RIGHT_MODEL=0x6d8, INTERVAL_LEFT_WHEEL=0x6f8,
     INTERVAL_RIGHT_WHEEL=0xe38, INTERVAL_LEFT_STATUS=0x1578, INTERVAL_RIGHT_STATUS=0x1a00,
     INTERVAL_CONFIRM=0x1e88, INTERVAL_SWITCH=0x24c0,
-    INTERVAL_LEFT_STATUS_TINT=0x3158, INTERVAL_RIGHT_TINT_TOP=0x31f0, INTERVAL_RIGHT_TINT_BOTTOM=0x3288,
+    INTERVAL_LEFT_STATUS_TINT=0x3158,
     INTERVAL_RIGHT_STATUS_TINT=0x3320,
+    INTERVAL_STATUS_VALUE=0xb8,
     INTERVAL_SWITCH_LEFT_TEXT=0x1f0, INTERVAL_SWITCH_RIGHT_TEXT=0x530,
     INTERVAL_SWITCH_OBSERVER=0xa88,
     INTERVAL_SWITCH_SELECTED=0xb15, INTERVAL_WHEEL_SELECTED=0x724,
@@ -32,7 +33,8 @@ static struct {
     void *model_class,*int_vessel_class,*text_vessel_class,*menu_auto,*menu_class;
     void (*show)(void *,void *),(*confirm)(void *,void *);
     void (*post_signal)(AcSlot,void *);
-    void (*bind_left)(void *,void *),(*int_vessel)(void *,void *),(*text_vessel)(void *,void *);
+    void (*bind_left)(void *,void *),(*bind_right)(void *,void *),(*status_caption)(void *,void *);
+    void (*int_vessel)(void *,void *),(*text_vessel)(void *,void *);
     void (*model_outlet)(void *,EwIntRef);
     void (*int_length)(void *,int),(*text_length)(void *,int);
     void (*set_int)(void *,int,int),(*set_text)(void *,int,void *);
@@ -64,6 +66,8 @@ void prepare_interval_settings(void) {
     BIND(confirm,"ImageSettingUniversalListPage_onTouchConfirm");
     BIND(post_signal,"EwPostSignal");
     BIND(bind_left,"ImageSettingUniversalListPage_OnSetLeftListOption");
+    BIND(bind_right,"ImageSettingUniversalListPage_OnSetRightListOption");
+    BIND(status_caption,"ImageSettingMiniStatusWin_OnSetCaptionContext");
     BIND(model_outlet,"DjiDataIntegerItem_OnSetOutletInt");
     BIND(int_vessel,"DjiDataIntItemOption_OnSetIntVessel");
     BIND(text_vessel,"DjiDataIntItemOption_OnSetStrVessel");
@@ -104,15 +108,21 @@ static void interval_settings_confirm(void *self,void *sender) {
     void *menu=parameter_ew.auto_object(interval_ew.menu_auto,interval_ew.menu_class);
     if(!menu || pointer_at(menu,MENU_SUBPAGE)!=page)return;
     void *model=pointer_at(page,INTERVAL_LEFT_MODEL);
+    void *power_model=pointer_at(page,INTERVAL_RIGHT_MODEL);
     int selected=int_at(page+INTERVAL_LEFT_WHEEL,INTERVAL_WHEEL_SELECTED);
-    if(!interval_settings_editable() || !model || selected<0 || selected>=interval_ew.count(model))
+    int power_row=int_at(page+INTERVAL_RIGHT_WHEEL,INTERVAL_WHEEL_SELECTED);
+    if(!interval_settings_editable() || !model || selected<0 || selected>=interval_ew.count(model)
+       || !power_model || power_row<0 || power_row>=interval_ew.count(power_model))
         return;
     int seconds=interval_ew.value(model,selected);
-    if(seconds<1 || seconds>3600)return;
+    int power=interval_ew.value(power_model,power_row);
+    if(seconds<1 || seconds>3600 || (power!=0 && power!=1))return;
     int enable=!!page[INTERVAL_SWITCH+INTERVAL_SWITCH_SELECTED];
-    if(enable!=atomic_load(&ml_status.enable_cfg) || seconds!=atomic_load(&ml_status.shoot_interval)) {
+    if(enable!=atomic_load(&ml_status.enable_cfg) || seconds!=atomic_load(&ml_status.shoot_interval)
+       || power!=atomic_load(&ml_status.interval_power_cfg)) {
         int empty=0;
-        if(!atomic_compare_exchange_strong(&ml_status.interval_settings_request,&empty,(seconds<<1)|enable))
+        if(!atomic_compare_exchange_strong(&ml_status.interval_settings_request,&empty,
+                                           (seconds<<2)|(power<<1)|enable))
             return;
         refresh_param_interval(NULL);
         ml_wake_command_worker();
@@ -128,6 +138,13 @@ static void interval_draft_updated(void *model,int32_t value) {
     /* DjiDataIntegerItem_SetInt has already stored value before calling its outlet. */
     (void)model;
     (void)value;
+}
+
+static void set_draft_vessels(void *model,void *values,void *labels,int selected) {
+    interval_ew.int_vessel(model,values);
+    interval_ew.text_vessel(model,labels);
+    interval_ew.model_outlet(model,(EwIntRef){model,interval_draft_value,interval_draft_updated});
+    interval_ew.set_index(model,selected);
 }
 
 /* Retain a nonstandard value set through the daemon so opening and confirming
@@ -148,10 +165,17 @@ static void populate_interval_vessels(void *values,void *labels,void *model,int 
         interval_ew.set_int(values,i,options[i]);
         interval_ew.set_text(labels,i,string(label));
     }
-    interval_ew.int_vessel(model,values);
-    interval_ew.text_vessel(model,labels);
-    interval_ew.model_outlet(model,(EwIntRef){model,interval_draft_value,interval_draft_updated});
-    interval_ew.set_index(model,selected);
+    set_draft_vessels(model,values,labels,selected);
+}
+
+static void populate_power_vessels(void *values,void *labels,void *model,int enabled) {
+    interval_ew.int_length(values,2);
+    interval_ew.text_length(labels,2);
+    interval_ew.set_int(values,0,0);
+    interval_ew.set_int(values,1,1);
+    interval_ew.set_text(labels,0,string("关"));
+    interval_ew.set_text(labels,1,string("开"));
+    set_draft_vessels(model,values,labels,enabled);
 }
 
 static int interval_parent_current(void *menu,void *parent) {
@@ -205,17 +229,25 @@ int open_interval_settings(void *panel) {
         void *model=ew.new_object(interval_ew.model_class,NULL);
         void *values=ew.new_object(interval_ew.int_vessel_class,NULL);
         void *labels=ew.new_object(interval_ew.text_vessel_class,NULL);
-        if(model && values && labels) {
+        void *power_model=ew.new_object(interval_ew.model_class,NULL);
+        void *power_values=ew.new_object(interval_ew.int_vessel_class,NULL);
+        void *power_labels=ew.new_object(interval_ew.text_vessel_class,NULL);
+        if(model && values && labels && power_model && power_values && power_labels) {
             populate_interval_vessels(values,labels,model,seconds);
+            populate_power_vessels(power_values,power_labels,power_model,atomic_load(&ml_status.interval_power_cfg));
             interval_ew.bind_left(page,model);
+            interval_ew.bind_right(page,power_model);
             ew.group_visible(left,1);
             interval_ew.enabled(left,1);
-            ew.group_visible(right,0);
+            ew.group_visible(right,1);
+            interval_ew.enabled(right,1);
             ew.group_visible(left_status,0);
-            ew.group_visible(right_status,0);
+            interval_ew.status_caption(right_status,string("节电模式"));
+            void *power_value=pointer_at(right_status,INTERVAL_STATUS_VALUE);
+            if(power_value && ew.shadow_text_class && ew.cast(power_value,ew.shadow_text_class))
+                ew.group_visible(power_value,0);
+            ew.group_visible(right_status,1);
             interval_ew.tint_visible(page+INTERVAL_LEFT_STATUS_TINT,0);
-            interval_ew.tint_visible(page+INTERVAL_RIGHT_TINT_TOP,0);
-            interval_ew.tint_visible(page+INTERVAL_RIGHT_TINT_BOTTOM,0);
             interval_ew.tint_visible(page+INTERVAL_RIGHT_STATUS_TINT,0);
             /* The generated caption setters target the opposite rendered halves. */
             interval_ew.switch_left(toggle,string("开"));

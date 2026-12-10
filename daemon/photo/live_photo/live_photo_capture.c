@@ -1,6 +1,7 @@
 /* Observe the original still viewfinder. No pad is added to the camera graph. */
 #define _GNU_SOURCE
 #include "live_photo_capture.h"
+#include "../photo_interval_preview.h"
 #include "../heic/heif_burst.h"
 #include "../heic/heif_native_capture.h"
 #include "../bracket/photo_burst_capture.h"
@@ -621,6 +622,8 @@ int cam_event_handler_set_mode_profile(void *camera,int profile)
     if(!camera || !settings_call(caller,(const void *)stock,CAMERA_SERVER,0x150850,0x9b840))
         return stock(camera,profile);
     int result=pause_live_preview();
+    if(!result)result=ml_interval_audio_sync(0);
+    if(!result)result=ml_interval_preview_resume();
     if(!result)result=stock(camera,profile);
     atomic_fetch_sub(&preview_pauses,1);
     return result;
@@ -643,8 +646,13 @@ int cam_event_handler_set_picture_format(void *camera,const void *format)
         return stock(camera,format);
 
     int result=pause_live_preview();
+    if(!result)result=ml_interval_audio_sync(atomic_load(&photo_profile));
+    if(!result)result=ml_interval_preview_resume();
     if(!result)result=stock(camera,format);
-    if(!result && atomic_load(&photo_profile))result=ml_heif_refresh_preview(format);
+    if(!result && atomic_load(&photo_profile)) {
+        result=ml_heif_refresh_preview(format);
+        if(!result)result=ml_interval_preview_apply(format);
+    }
     atomic_fetch_sub(&preview_pauses,1);
     return result;
 }
@@ -741,6 +749,10 @@ int cam_event_handler_start_capture(void *camera)
         atomic_store(&original,stock);
     }
     const void *caller=__builtin_extract_return_addr(__builtin_return_address(0));
+    if(settings_call(caller,(const void *)stock,CAMERA_SERVER,0x14b800,0x91df0)) {
+        int resume=ml_interval_preview_resume();
+        if(resume)return resume;
+    }
     int ready=admit_heic_capture(camera,caller,(const void *)stock,0x14b800,0x91df0);
     return ready<0?ready:stock(camera);
 }
@@ -756,6 +768,10 @@ int cam_event_handler_start_shooting(void *camera)
         atomic_store(&original,stock);
     }
     const void *caller=__builtin_extract_return_addr(__builtin_return_address(0));
+    if(settings_call(caller,(const void *)stock,CAMERA_SERVER,0x14ca00,0x93160)) {
+        int resume=ml_interval_preview_resume();
+        if(resume)return resume;
+    }
     int ready=admit_heic_capture(camera,caller,(const void *)stock,0x14ca00,0x93160);
     return ready<0?ready:stock(camera);
 }

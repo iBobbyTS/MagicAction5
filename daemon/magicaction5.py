@@ -21,6 +21,7 @@ if __package__:
     from .photo.bracket.photo_bracket import run_bracket
     from .photo.heic.heif_service import hdr_output_mode, native_heif_busy, native_heif_ready, watch_native_heif
     from .photo.interval import PHOTO_MODE, key_monitor, prepare_interval
+    from .photo.interval_power import IntervalPower, IntervalPreview
     from .photo.live_photo.live_photo_service import (
         ENABLE as LIVE_ENABLE, FAILED as LIVE_FAILED, HEIC_ENCODING, WARM as LIVE_WARM,
         enable_live_photo, live_photo_ready, watch_live_photos,
@@ -37,6 +38,7 @@ else:
     from photo.bracket.photo_bracket import run_bracket
     from photo.heic.heif_service import hdr_output_mode, native_heif_busy, native_heif_ready, watch_native_heif
     from photo.interval import PHOTO_MODE, key_monitor, prepare_interval
+    from photo.interval_power import IntervalPower, IntervalPreview
     from photo.live_photo.live_photo_service import (
         ENABLE as LIVE_ENABLE, FAILED as LIVE_FAILED, HEIC_ENCODING, WARM as LIVE_WARM,
         enable_live_photo, live_photo_ready, watch_live_photos,
@@ -86,7 +88,7 @@ def main():
 
 
 def run(control_sock):
-    cfg = {"interval": 5, "enabled": 0, "computational_photo": 0, "live_photo": 0}
+    cfg = {"interval": 5, "enabled": 0, "interval_power": 0, "computational_photo": 0, "live_photo": 0}
     try:
         with open(CFG_DIR + "/config.json") as stream:
             stored = json.load(stream)
@@ -97,6 +99,9 @@ def run(control_sock):
     except (OSError, ValueError):
         pass
     interval = cfg["interval"]
+    interval_power = cfg["interval_power"] == 1
+    power_session = IntervalPower(RUN, log)
+    interval_preview = IntervalPreview(RUN, log)
     photo = PhotoSession(cfg, log)
     bracket = {"bracket_running": 0, "bracket_frames": 0, "bracket_result": 0}
     live_worker = None
@@ -106,6 +111,12 @@ def run(control_sock):
     photo_format_target = -1
     bracket_finished = 0
     cam = Camera(log)
+    if power_session.lease.exists():
+        power_session.restore(cam)
+        cam.close()
+    if interval_preview.ownership.exists():
+        interval_preview.finish(cam)
+        cam.close()
     running = False
     frames = 0
     next_deadline = 0.0
@@ -115,8 +126,13 @@ def run(control_sock):
     profile_at = 0.0      # 档位实读时的 monotonic 秒（GUI 采纳判定用）
     last_profile_poll = 0.0
 
+    def stop_power_session():
+        power_session.restore(cam)
+        interval_preview.finish(cam)
+
     def save_cfg():
         cfg["interval"], cfg["enabled"] = interval, int(photo.interval_enabled)
+        cfg["interval_power"] = int(interval_power)
         cfg["computational_photo"] = int(photo.bracket_requested)
         cfg["live_photo"] = int(photo.live_requested)
         with open(CFG_DIR + "/config.json.tmp", "w") as f:
@@ -131,6 +147,7 @@ def run(control_sock):
             message = "照片设置恢复失败"
         write_status(running, frames, interval, message, enabled, *args, **kwargs, bracket={
             **bracket, "bracket_enabled": int(photo.bracket_requested and not photo.transition_failed),
+            "interval_power": int(interval_power),
             "burst_blocked": int(not single),
             "live_ready": int(ready), "live_blocked": int(ready and not single),
             "live_photo": int(effective_live),
@@ -203,9 +220,9 @@ def run(control_sock):
                 pass
         elif cmd.startswith("interval-settings "):
             try:
-                _, enable, seconds = cmd.split()
+                _, enable, seconds, power = cmd.split()
                 seconds = int(seconds)
-                if enable not in ("0", "1") or not 1 <= seconds <= 3600:
+                if enable not in ("0", "1") or power not in ("0", "1") or not 1 <= seconds <= 3600:
                     raise ValueError("无效的间隔设置")
                 if running or bracket["bracket_running"] or native_heif_busy():
                     raise RuntimeError("相机还在拍摄或写入")
@@ -213,6 +230,7 @@ def run(control_sock):
                 if enabled != photo.interval_enabled:
                     photo.set_interval(cam, enabled)
                 interval = seconds
+                interval_power = power == "1"
                 state["enabled"] = photo.interval_enabled
                 save_cfg()
                 sync_live()
@@ -391,13 +409,18 @@ def run(control_sock):
                 # 物理快门由原厂拍第一张，其余入口由间隔拍摄引擎拍第一张。
                 native_first_shot = cmd == "startdelay"
                 running = True; frames = int(native_first_shot); state["running"] = True
-                next_deadline = time.monotonic() + (interval if native_first_shot else 0.5)
+                profile, profile_at = PHOTO_MODE, time.monotonic()
+                next_deadline = profile_at + (interval if native_first_shot else 0.5)
                 next_at = next_deadline
+                if interval_power:
+                    power_session.start(cam)
+                    interval_preview.begin()
                 log("%s interval=%d" % (cmd, interval))
         elif cmd == "stop":
             if running:
                 running = False; state["running"] = False
                 log("stop frames=%d" % frames)
+            stop_power_session()
             # 空闲即断开：保持零 dcam 连接，关机流程不被相机服务逆转
             cam.close()
         if reply_peer:
@@ -427,9 +450,28 @@ def run(control_sock):
                 profile = p
             profile_at = time.monotonic()
         if running:
+            if interval_power and profile == PHOTO_MODE:
+                try:
+                    interval_preview.tick(cam, next_deadline)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    log(f"间隔拍摄取景: {exc}")
+                    running = state["running"] = False
+                    stop_power_session()
+                    cam.close()
+                    publish(False, frames, interval, "取景未恢复", photo.interval_enabled, 0.0, profile)
+                    continue
+            elif interval_power and (profile >= 0 or interval_preview.ownership.exists()):
+                running = state["running"] = False
+                stop_power_session()
+                cam.close()
+                publish(False, frames, interval, "已离开照片模式" if profile >= 0 else "读取拍摄模式失败",
+                        photo.interval_enabled, profile=profile, profile_at=profile_at)
+                continue
+            now = time.monotonic()
             if now >= next_deadline:
                 if not cam.connect():
                     cam.close(); running = False; state["running"] = False
+                    stop_power_session()
                     publish(False, frames, interval, "camera连接失败", photo.interval_enabled, 0.0, profile)
                     continue
                 profile = cam.profile()
@@ -437,6 +479,7 @@ def run(control_sock):
                 if profile != PHOTO_MODE:
                     cam.close()
                     running = state["running"] = False
+                    stop_power_session()
                     publish(False, frames, interval, "已离开照片模式" if profile is not None else "读取拍摄模式失败",
                             photo.interval_enabled, profile=profile if profile is not None else -1, profile_at=profile_at)
                     profile = profile if profile is not None else -1
@@ -445,6 +488,8 @@ def run(control_sock):
                 if cs != 0:
                     next_deadline = now + 0.5  # 忙：半秒后重试，不补拍
                 else:
+                    if interval_power:
+                        interval_preview.before_shot()
                     ok, rc = cam.shoot_once()
                     if ok:
                         frames += 1

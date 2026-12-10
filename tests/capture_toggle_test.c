@@ -1154,8 +1154,9 @@ static void *interval_menu_fixture(void *autoobject,void *type) {
 }
 static int interval_count_fixture(void *model) {assert(model==interval_test_menu);return 3;}
 static int interval_value_fixture(void *model,int selected) {
-    assert(model==interval_test_menu && selected==2);
-    return 20;
+    assert(model==interval_test_menu);
+    assert(selected==1 || selected==2);
+    return selected==2?20:1;
 }
 static void interval_confirm_fixture(void *page,void *sender) {
     (void)sender;
@@ -1178,7 +1179,9 @@ static void test_interval_confirmation(void) {
     refresh_param_interval(NULL);
     assert(!strcmp(label,"关"));
     set_ptr(interval_test_page,INTERVAL_LEFT_MODEL,interval_test_menu);
+    set_ptr(interval_test_page,INTERVAL_RIGHT_MODEL,interval_test_menu);
     set_int(interval_test_page+INTERVAL_LEFT_WHEEL,INTERVAL_WHEEL_SELECTED,2);
+    set_int(interval_test_page+INTERVAL_RIGHT_WHEEL,INTERVAL_WHEEL_SELECTED,1);
     interval_test_page[INTERVAL_SWITCH+INTERVAL_SWITCH_SELECTED]=1;
     /* Closing from stock navigation discards the staged row and switch. */
     interval_settings_confirm(interval_test_page,NULL);
@@ -1189,19 +1192,20 @@ static void test_interval_confirmation(void) {
     assert(!atomic_load(&ml_status.interval_settings_request) && !native_presses);
     normal_photo=1;
     interval_settings_confirm(interval_test_page,NULL);
-    assert(atomic_load(&ml_status.interval_settings_request)==41 && native_presses==1);
+    assert(atomic_load(&ml_status.interval_settings_request)==83 && native_presses==1);
     assert(!atomic_load(&ml_status.enable_cfg) && atomic_load(&ml_status.shoot_interval)==10);
 
     /* Worker publishes the authoritative values before clearing the request. */
     atomic_store(&ml_status.shoot_interval,20);
     atomic_store(&ml_status.enable_cfg,1);
+    atomic_store(&ml_status.interval_power_cfg,1);
     atomic_store(&ml_status.interval_settings_request,0);
     int32_t changed=0;
     refresh_param_interval(&changed);
     assert(!changed && !strcmp(label,"20 秒"));
 
     /* Rejection leaves the authoritative values unchanged. */
-    atomic_store(&ml_status.interval_settings_request,40);
+    atomic_store(&ml_status.interval_settings_request,82);
     refresh_param_interval(NULL);
     assert(!strcmp(label,"关"));
     atomic_store(&ml_status.interval_settings_request,0);

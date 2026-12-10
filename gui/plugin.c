@@ -311,7 +311,7 @@ static void *report_worker(void *unused) {
         int settings=atomic_load(&ml_status.interval_settings_request);
         if(settings && atomic_load(&ml_status.param_config_ready)) {
             char command[32];
-            snprintf(command,sizeof(command),"interval-settings %d %d",settings&1,settings>>1);
+            snprintf(command,sizeof(command),"interval-settings %d %d %d",settings&1,settings>>2,(settings>>1)&1);
             (void)send_daemon(command,1);
         }
         /* Leave failed nonblocking sends for the diagnostic controls pending. */
@@ -393,7 +393,7 @@ static void *report_worker(void *unused) {
         }
         /* 5) 轮询 daemon 状态（running/frames/interval/enabled）；
               连续读失败 >3s（daemon 死亡）→ 状态归零，角标不残留 */
-        char dbuf[768];
+        char dbuf[1024];
         int nread=read_small(ML_DAEMON_DIR "/status.json",dbuf,sizeof(dbuf));
         if(nread>0) {
             status_fail=0;
@@ -404,6 +404,9 @@ static void *report_worker(void *unused) {
                 atomic_store(&ml_status.shoot_interval,interval);
                 int have_enabled=parse_status(dbuf,"enabled",&enabled)==0;
                 if(have_enabled)atomic_store(&ml_status.enable_cfg,enabled?1:0);
+                int interval_power=0;
+                parse_status(dbuf,"interval_power",&interval_power);
+                atomic_store(&ml_status.interval_power_cfg,!!interval_power);
                 int b_enabled=0,b_running=0,b_frames=0,b_result=0;
                 parse_status(dbuf,"bracket_enabled",&b_enabled);
                 parse_status(dbuf,"bracket_running",&b_running);
