@@ -6,10 +6,7 @@ import os
 import stat
 import struct
 
-if __package__:
-    from .preview_compactor import entries, tiff
-else:
-    from preview_compactor import entries, tiff
+from ..raw.preview_compactor import entries, tiff
 
 HEADER_BYTES = 8192
 GAIN_POINTS = (13, 17, 3)

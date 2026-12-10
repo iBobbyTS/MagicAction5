@@ -4,8 +4,8 @@
 #define _GNU_SOURCE
 #include "magiclapse.h"
 #include "sha256.h"
-#include "../daemon/live_photo_capture.h"
-#include "../daemon/video_color_state.h"
+#include "../daemon/photo/live_photo/live_photo_capture.h"
+#include "../daemon/video/color/video_color_state.h"
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>

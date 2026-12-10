@@ -1,4 +1,4 @@
-#include "../daemon/live_photo_cache.h"
+#include "../daemon/photo/live_photo/live_photo_cache.h"
 
 #include <assert.h>
 #include <errno.h>

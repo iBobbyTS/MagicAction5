@@ -54,10 +54,29 @@ update_live_photo() {
     adb -s "$SER" shell -T "sh -s -- $replace_sensor" < live-photo-update.sh
 }
 
-install_live_photo_processing() {
-    install_payload ../daemon/live_photo_pair.py /data/magiclapse/live_photo_pair.py
-    install_payload ../daemon/live_photo_service.py /data/magiclapse/live_photo_service.py
-    install_payload ../daemon/magiclapse-live-mux /data/magiclapse/magiclapse-live-mux 755
+install_capture_daemon() {
+    local root=/data/magiclapse relative
+    # Install all daemon imports before replacing any of the service entry points.
+    adb -s "$SER" shell '
+        set -e
+        cd /data/magiclapse
+        for dir in photo photo/bracket photo/heic photo/live_photo photo/raw video video/color video/frame_rate; do
+            test ! -L "$dir"
+            mkdir -p "$dir"
+        done
+    '
+    for relative in camera_control.py control_socket.py \
+        photo/interval.py photo/media.py photo/preview.py photo/resources.py photo/session.py photo/settings.py \
+        photo/bracket/photo_bracket.py photo/heic/heif_dng.py photo/heic/heif_service.py \
+        photo/live_photo/live_photo_pair.py photo/live_photo/live_photo_service.py \
+        photo/raw/preview_compactor.py photo/raw/selection.py \
+        video/color/video_color.py video/frame_rate/integer_fps_profiles.py; do
+        install_payload "../daemon/$relative" "$root/$relative"
+    done
+    install_payload ../daemon/photo/heic/heif_grid.py "$root/heif_grid.py"
+    install_payload ../daemon/photo/raw/preview_compactor.py "$root/preview_compactor.py"
+    install_payload ../daemon/video/frame_rate/integer_fps_profiles.py "$root/integer_fps_profiles.py"
+    install_payload ../daemon/magiclapse.py "$root/magiclapse.py"
 }
 
 clear_standby_debug_bit() {
@@ -164,15 +183,10 @@ echo "== 1/5 build GUI and recording color profiles"
 if [ "$MODE" = --live-photo-only ]; then
     adb -s "$SER" shell -T 'sh -s preflight' < dlog-runtime.sh
     adb -s "$SER" shell 'test ! -L /data/magiclapse && test -f /data/magiclapse/libmagiclapse_live_photo.so'
-    install_payload ../daemon/photo_bracket.py /data/magiclapse/photo_bracket.py
-    install_payload ../daemon/magiclapse.py /data/magiclapse/magiclapse.py
-    install_payload ../daemon/preview_compactor.py /data/magiclapse/preview_compactor.py
-    install_payload ../daemon/heif_grid.py /data/magiclapse/heif_grid.py
-    install_payload ../daemon/heif_dng.py /data/magiclapse/heif_dng.py
+    install_capture_daemon
     install_payload ../daemon/libmagiclapse_heif.so /data/magiclapse/libmagiclapse_heif.so 755
-    install_payload ../daemon/heif_service.py /data/magiclapse/heif_service.py
+    install_payload ../daemon/magiclapse-live-mux /data/magiclapse/magiclapse-live-mux 755
     install_payload dlog-runtime.sh /data/magiclapse/dlog-runtime.sh
-    install_live_photo_processing
     update_live_photo
     adb -s "$SER" shell 'systemctl try-restart magiclapse-preview.service magiclapse.service'
     exit 0
@@ -208,7 +222,7 @@ adb -s "$SER" shell '
     exit 1
 }
 adb -s "$SER" shell -T 'timeout 4 /usr/bin/python3 -I -B - --check-idle' < ../daemon/camera_control.py
-adb -s "$SER" shell -T '/usr/bin/python3 -I -B - --check-device' < ../daemon/preview_compactor.py
+adb -s "$SER" shell -T '/usr/bin/python3 -I -B - --check-device' < ../daemon/photo/raw/preview_compactor.py
 gui_config check
 dlog_hash=$(shasum -a 256 ../daemon/libmagiclapse_dlog.so | cut -d' ' -f1)
 if ! adb -s "$SER" shell "sha256sum /data/magiclapse/libmagiclapse_dlog.so 2>/dev/null | grep -q '^$dlog_hash '"; then
@@ -224,13 +238,8 @@ echo "== 3/5 install both GUI plugins and camera services"
 adb -s "$SER" shell 'test ! -L /data/magiclapse && mkdir -p /data/magiclapse /data/local/tmp'
 install_payload ../gui/libmagiclapse_gui.so /data/magiclapse/libmagiclapse_gui.so 755
 install_payload ../gui/libmagiclapse_gui.so /data/magiclapse/libmagiclapse_gui_front.so 755
-install_payload ../daemon/camera_control.py /data/magiclapse/camera_control.py
-install_payload ../daemon/control_socket.py /data/magiclapse/control_socket.py
-install_payload ../daemon/photo_bracket.py /data/magiclapse/photo_bracket.py
-install_live_photo_processing
-install_payload ../daemon/heif_grid.py /data/magiclapse/heif_grid.py
-install_payload ../daemon/heif_dng.py /data/magiclapse/heif_dng.py
-install_payload ../daemon/heif_service.py /data/magiclapse/heif_service.py
+install_capture_daemon
+install_payload ../daemon/magiclapse-live-mux /data/magiclapse/magiclapse-live-mux 755
 install_payload ../daemon/libmagiclapse_heif.so /data/magiclapse/libmagiclapse_heif.so 755
 if adb -s "$SER" shell 'pid=$(systemctl show -P MainPID dji_camera3.service) &&
     test "$pid" -gt 1 && test "$(cat /run/magiclapse-photo/live.pid 2>/dev/null)" = "$pid"'; then
@@ -240,15 +249,11 @@ else
 fi
 install_payload ../daemon/libmagiclapse_integer_sensor.so /data/magiclapse/libmagiclapse_integer_sensor.so 755
 install_payload ../daemon/libmagiclapse_integer_video.so /data/magiclapse/libmagiclapse_integer_video.so 755
-install_payload ../daemon/integer_fps_profiles.py /data/magiclapse/integer_fps_profiles.py
-install_payload ../daemon/video_color.py /data/magiclapse/video_color.py
-install_payload ../daemon/magiclapse.py /data/magiclapse/magiclapse.py
 install_payload ../daemon/libmagiclapse_dlog.so /data/magiclapse/libmagiclapse_dlog.so 755
 install_payload dlog-runtime.sh /data/magiclapse/dlog-runtime.sh
 install_payload live-photo-runtime.sh /data/magiclapse/live-photo-runtime.sh
 install_payload integer-fps-runtime.sh /data/magiclapse/integer-fps-runtime.sh
 install_payload ../daemon/magiclapse.service /etc/systemd/system/magiclapse.service
-install_payload ../daemon/preview_compactor.py /data/magiclapse/preview_compactor.py
 install_payload ../daemon/magiclapse-preview.service /etc/systemd/system/magiclapse-preview.service
 gui_config install
 

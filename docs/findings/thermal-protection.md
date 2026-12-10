@@ -14,10 +14,10 @@
 
 | 功能 | 原厂与项目的职责 |
 |---|---|
-| 计算摄影（1L + 3M） | 每次曝光由原厂拍摄接口发起，整组的调度、等待与收尾由项目控制。原厂拒绝某次曝光时，整组能否有序结束仍待验证。 [拍摄调度](../../daemon/photo_bracket.py) |
-| HEIC／HEIC+RAW | 直出单拍在原厂拍照入口处转入项目的直接捕获分支。连拍仍调用原厂拍照主体，Bayer 暂存和后续 HEIC 编码由项目控制。 [捕获分支](../../daemon/heif_direct_app.c) |
-| HDR HEIC | 通过 HEIC 直出路径取帧，另由项目分条渲染 Gain Map。 [渲染流程](../../daemon/heif_grid.py) |
-| Live Photo | 项目从取景帧获取数据并持续运行单独的编码任务，原厂静态快门只负责照片。 [捕获与编码调度](../../daemon/live_photo_capture.c) |
+| 计算摄影（1L + 3M） | 每次曝光由原厂拍摄接口发起，整组的调度、等待与收尾由项目控制。原厂拒绝某次曝光时，整组能否有序结束仍待验证。 [拍摄调度](../../daemon/photo/bracket/photo_bracket.py) |
+| HEIC／HEIC+RAW | 直出单拍在原厂拍照入口处转入项目的直接捕获分支。连拍仍调用原厂拍照主体，Bayer 暂存和后续 HEIC 编码由项目控制。 [捕获分支](../../daemon/photo/heic/heif_direct_app.c) |
+| HDR HEIC | 通过 HEIC 直出路径取帧，另由项目分条渲染 Gain Map。 [渲染流程](../../daemon/photo/heic/heif_grid.py) |
+| Live Photo | 项目从取景帧获取数据并持续运行单独的编码任务，原厂静态快门只负责照片。 [捕获与编码调度](../../daemon/photo/live_photo/live_photo_capture.c) |
 
 整机温控继续作用于设备。原厂热状态能否及时停止额外捕获、编码或整组拍摄，并保留已经完成的文件，尚未经过真机高温验证。因此保留 Live Photo 的 62°C 检查及计算摄影的 65°C 检查。若将来改用原厂温控状态，需要确认可订阅的状态及其语义，再验证各任务收到状态变化后的取消和文件收尾。
 

@@ -51,7 +51,7 @@ bash deploy/deploy.sh 123456789ABCDEF
 | 目录 | 职责 |
 |---|---|
 | `gui/` | 前后屏共用的 C 插件和 Zig 交叉构建脚本 |
-| `daemon/` | 相机控制、间隔拍摄、RAW 预览压缩与 Log 录像和取景调校 |
+| `daemon/` | 相机控制与后台入口。照片功能见 `daemon/photo/`，录像色彩与帧率见 `daemon/video/` |
 | `deploy/` | 应用安装、停用与启动取证 |
 | `tools/` | 调试、探测和验收脚本 |
 | `tests/` | 主机侧测试 |

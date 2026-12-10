@@ -1,6 +1,6 @@
 /* Keep the first preview frame when the stock perf session has no thread. */
 #define _GNU_SOURCE
-#include "live_photo_capture.h"
+#include "live_photo/live_photo_capture.h"
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <stdatomic.h>

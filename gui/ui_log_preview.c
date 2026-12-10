@@ -2,7 +2,7 @@
  * native D-Log M display mode stays active across all three color choices. */
 #define _GNU_SOURCE
 #include "ui_internal.h"
-#include "../daemon/video_color_state.h"
+#include "../daemon/video/color/video_color_state.h"
 #include <dlfcn.h>
 #include <stdio.h>
 

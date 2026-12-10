@@ -1,4 +1,4 @@
-#include "../daemon/photo_preview_drain.h"
+#include "../daemon/photo/photo_preview_drain.h"
 #ifdef NDEBUG
 #undef NDEBUG
 #endif

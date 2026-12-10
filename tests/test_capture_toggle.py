@@ -9,7 +9,9 @@ import threading
 import unittest
 from unittest.mock import Mock, mock_open, patch
 
-from daemon import control_socket as control, magiclapse as ml, video_color as vc
+from daemon import control_socket as control, magiclapse as ml
+from daemon.photo import interval as interval_capture, session as photo_session
+from daemon.video.color import video_color as vc
 
 
 class EndOfInput(BaseException):
@@ -191,6 +193,78 @@ class VideoColorTest(unittest.TestCase):
             self.assertEqual(saved.read_bytes(), original)
 
 
+
+class PhotoSessionTest(unittest.TestCase):
+    def test_failed_raw_selection_restores_heic_hdr_and_stock_settings(self):
+        camera = Mock()
+        mode = (3648, 2736, 2, 2)
+        settings = {"mode": mode, "hdr": 2, "storage": 2, "preview": mode, "picture": b"original"}
+        camera.picture_format.side_effect = lambda: settings["picture"]
+        camera.set_picture_format.side_effect = lambda value: settings.update(picture=value)
+        camera.picture_storage_format.side_effect = lambda: settings["storage"]
+        camera.set_picture_storage_format.side_effect = lambda value: settings.update(storage=value)
+        camera.burst_parameters.return_value = (0, 1)
+
+        def set_stock_preview(_):
+            settings.update(mode=None, hdr=0, preview=None, picture=b"changed")
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(photo_session, "RAW_PREFERENCE", Path(directory) / "raw.selected"),
+            patch.object(photo_session, "native_capture_mode", side_effect=lambda: settings["mode"]),
+            patch.object(photo_session, "hdr_output_mode", side_effect=lambda: settings["hdr"]),
+            patch.object(photo_session, "native_heif_busy", return_value=False),
+            patch.object(photo_session, "read_burst_selection", return_value=False),
+            patch.object(photo_session, "enable_live_photo") as enable_live,
+            patch.object(photo_session, "wait_live_photo_drained") as drained,
+            patch.object(photo_session, "exit_direct_heif_preview", side_effect=set_stock_preview),
+            patch.object(photo_session, "select_computational_raw", side_effect=RuntimeError("RAW 格式未生效")),
+            patch.object(photo_session, "write_native_capture_mode",
+                         side_effect=lambda *value: settings.update(mode=value)),
+            patch.object(photo_session, "set_hdr_output_mode",
+                         side_effect=lambda value: settings.update(hdr=value)),
+            patch.object(photo_session, "refresh_native_heif_preview",
+                         side_effect=lambda _: settings.update(preview=settings["mode"])) as refresh,
+            patch("daemon.photo.settings.time.sleep"),
+        ):
+            photo = photo_session.PhotoSession(
+                {"enabled": 0, "computational_photo": 0, "live_photo": 1}, Mock())
+            with self.assertRaisesRegex(RuntimeError, "RAW 格式未生效"):
+                photo.set_bracket(camera, True)
+            enable_live.assert_called_once_with(False)
+            drained.assert_called_once_with()
+            self.assertEqual(settings, {"mode": mode, "hdr": 2, "storage": 2, "preview": mode,
+                                        "picture": b"original"})
+            self.assertEqual(photo.heic, 2)
+            self.assertTrue(photo.hdr_requested)
+            self.assertTrue(photo.live_available(True, photo.single_shot()))
+            self.assertFalse(photo.bracket_requested)
+            self.assertFalse(photo.transition_failed)
+
+            refresh.side_effect = OSError("取景无响应")
+            with self.assertRaisesRegex(RuntimeError, "RAW 格式未生效"):
+                photo.set_bracket(camera, True)
+            self.assertTrue(photo.transition_failed)
+            self.assertFalse(photo.interval_available())
+            self.assertFalse(photo.live_available(True, photo.single_shot()))
+
+    def test_burst_suspends_and_restores_live_and_bracket_preferences(self):
+        for chosen in ("live_photo", "computational_photo"):
+            config = {"enabled": 0, "computational_photo": 0, "live_photo": 0}
+            config[chosen] = 1
+            with (self.subTest(chosen=chosen),
+                  patch.object(photo_session, "native_capture_mode", side_effect=FileNotFoundError),
+                  patch.object(photo_session, "disable_native_heif"),
+                  patch.object(photo_session, "read_burst_selection") as selection):
+                photo = photo_session.PhotoSession(config, Mock())
+                for burst in (False, True, None, False):
+                    selection.return_value = burst
+                    self.assertEqual(photo.bracket_available(), chosen == "computational_photo" and burst is False)
+                    self.assertEqual(photo.live_available(True, photo.single_shot()),
+                                     chosen == "live_photo" and burst is False)
+                self.assertEqual(photo.bracket_requested, chosen == "computational_photo")
+                self.assertEqual(photo.live_requested, chosen == "live_photo")
+
 class CaptureToggleTest(unittest.TestCase):
     def test_manual_interval_start_respects_selected_live_photo(self):
         camera = Mock()
@@ -215,15 +289,15 @@ class CaptureToggleTest(unittest.TestCase):
         camera.picture_storage_format.return_value = 2
         camera.picture_format.return_value = bytes.fromhex("000000000000000003000000") + bytes(20)
 
-        with patch.object(ml, "native_heif_busy", return_value=True), patch.object(
-            ml, "wait_live_photo_drained"
+        with patch.object(interval_capture, "native_heif_busy", return_value=True), patch.object(
+            interval_capture, "wait_live_photo_drained"
         ) as wait:
-            self.assertFalse(ml.prepare_interval(camera)[0])
+            self.assertFalse(ml.prepare_interval(camera, Mock())[0])
             wait.assert_not_called()
-        with patch.object(ml, "native_heif_busy", return_value=False), patch.object(
-            ml, "wait_live_photo_drained", side_effect=RuntimeError("Live Photo 编码器尚未释放")
+        with patch.object(interval_capture, "native_heif_busy", return_value=False), patch.object(
+            interval_capture, "wait_live_photo_drained", side_effect=RuntimeError("Live Photo 编码器尚未释放")
         ):
-            self.assertFalse(ml.prepare_interval(camera)[0])
+            self.assertFalse(ml.prepare_interval(camera, Mock())[0])
         camera.set_picture_storage_format.assert_not_called()
         camera.set_picture_format.assert_not_called()
 
@@ -231,10 +305,10 @@ class CaptureToggleTest(unittest.TestCase):
             camera.set_picture_storage_format.assert_not_called()
             camera.set_picture_format.assert_not_called()
 
-        with patch.object(ml, "native_heif_busy", return_value=False), patch.object(
-            ml, "wait_live_photo_drained", side_effect=check_before_rebuild
+        with patch.object(interval_capture, "native_heif_busy", return_value=False), patch.object(
+            interval_capture, "wait_live_photo_drained", side_effect=check_before_rebuild
         ), patch.object(ml.time, "sleep"):
-            self.assertTrue(ml.prepare_interval(camera)[0])
+            self.assertTrue(ml.prepare_interval(camera, Mock())[0])
         camera.set_picture_storage_format.assert_called_once_with(2)
         camera.set_picture_format.assert_called_once()
 
@@ -278,9 +352,9 @@ class CaptureToggleTest(unittest.TestCase):
                 patch.object(ml, "Camera", return_value=camera),
                 patch.object(ml, "open", mock_open(read_data='{"enabled":1}'), create=True),
                 patch.object(ml, "receive_command", side_effect=[("startdelay", None), ("", None), EndOfInput]),
-                patch.object(ml, "native_heif_busy", return_value=False),
-                patch.object(ml, "wait_live_photo_drained"),
-                patch.object(ml, "disable_native_heif"),
+                patch.object(interval_capture, "native_heif_busy", return_value=False),
+                patch.object(interval_capture, "wait_live_photo_drained"),
+                patch.object(photo_session, "disable_native_heif"),
                 patch.object(ml, "log"),
                 patch.object(ml, "write_status") as report,
                 patch.object(ml.threading, "Thread"),
@@ -408,7 +482,7 @@ class CaptureToggleTest(unittest.TestCase):
                     worker.result(timeout=4)
 
     def test_record_key_can_stop_with_config_off(self):
-        event = ml.struct.pack("<qqHHI", 0, 0, 1, 0x163, 1)
+        event = interval_capture.struct.pack("<qqHHI", 0, 0, 1, 0x163, 1)
         for running, enabled, expected in (
             (False, False, None), (False, True, "startdelay"),
             (True, False, "stop"), (True, True, "stop"),
@@ -424,15 +498,15 @@ class CaptureToggleTest(unittest.TestCase):
                 with (
                     patch.object(ml.os, "open", side_effect=open_input),
                     patch.object(ml.os, "read", return_value=event),
-                    patch.object(ml, "send_command") as send,
-                    patch.object(ml, "open", files, create=True),
+                    patch.object(interval_capture, "send_command") as send,
+                    patch.object(interval_capture, "open", files, create=True),
                     patch.object(ml, "log"),
                     patch.object(ml.time, "time", return_value=100.0),
                     patch.object(ml.time, "monotonic", return_value=100.0),
                     patch.object(ml.select, "select", side_effect=[([10], [], []), EndOfInput]),
                     self.assertRaises(EndOfInput),
                 ):
-                    ml.key_monitor({"enabled": enabled, "running": running})
+                    ml.key_monitor({"enabled": enabled, "running": running}, ml.RUN, ml.CFG_DIR, ml.log)
 
                 if expected is None:
                     send.assert_not_called()

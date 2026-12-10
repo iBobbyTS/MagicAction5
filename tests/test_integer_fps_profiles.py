@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from daemon import integer_fps_profiles as fps
+from daemon.video.frame_rate import integer_fps_profiles as fps
 
 
 def fractional_format(resolution, rate):

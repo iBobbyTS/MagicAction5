@@ -16,8 +16,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'daemon'))
-import preview_compactor as pc
+from daemon.photo.raw import preview_compactor as pc
 
 
 STEM = 'DJI_20261125160000_0421_D_A00'

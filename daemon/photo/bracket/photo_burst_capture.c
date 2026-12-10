@@ -15,7 +15,7 @@
 #include <unistd.h>
 
 #include "photo_burst_capture.h"
-#include "live_photo_codec.h"
+#include "../live_photo/live_photo_codec.h"
 #include "photo_burst_metadata.inc"
 
 static const char source[] = "/usr/lib/gstreamer-1.0/libgstdjiqmmfsrc.so";

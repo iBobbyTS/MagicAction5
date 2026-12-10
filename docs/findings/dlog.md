@@ -12,7 +12,7 @@
 
 ### 保留的 D-Log 校准
 
-基线中，未裁切的中高调相对 Pocket 4P 普遍偏亮。拟合 10-bit 有限范围 Y′ 460–800 之间的平滑补偿，最多降低 8 码。服务启动时把补偿合入 Gamma151 录像和取景表，并把对应的线性输入补偿合入 SDR 还原表。257 个录像表节点仍单调，暗端与白端的表值保持原样。录像和取景继续由原厂 ISP 应用表，录像仍交给原厂 Main10 编码。原厂 WB211 与 CS201 的调用槽实机回读一致。见 [Gamma 表初始化](../../daemon/dlog_native.c)。
+基线中，未裁切的中高调相对 Pocket 4P 普遍偏亮。拟合 10-bit 有限范围 Y′ 460–800 之间的平滑补偿，最多降低 8 码。服务启动时把补偿合入 Gamma151 录像和取景表，并把对应的线性输入补偿合入 SDR 还原表。257 个录像表节点仍单调，暗端与白端的表值保持原样。录像和取景继续由原厂 ISP 应用表，录像仍交给原厂 Main10 编码。原厂 WB211 与 CS201 的调用槽实机回读一致。见 [Gamma 表初始化](../../daemon/video/color/dlog_native.c)。
 
 验收要求留出样本的中高调 Y′ 误差 P90 至少下降 30%，暗部与高光端差异控制在 2 码内，肤色色差增量最多 3 码，彩块色度误差 P90 增量最多 1 码。21 个留出中性样本的 Y′ 误差中位数由 5.64 降至 1.73 码，P90 由 7.45 降至 3.89 码。暗部 Y′ 最大变化 1 码，11 个已裁切中性样本的 Y′ 都保持 804，Cb、Cr 各最多变化 1 码。留出彩块的色度误差 P90 由 13.88 降至 13.79 码，受测肤色的色度误差均未增加。这轮 D-Log 色域矩阵保持原值，平顶读数与高光细节的分离范围仍由原厂上游处理决定。
 
@@ -28,7 +28,7 @@
 
 实现见提交 `3d7fa91`。在普通 Video Pro 4K59.94 档，「预览还原」关闭时，D-Log 和 C-Log2 各自的曲线和色彩矩阵作用于取景 ISP。打开时，前后屏继续使用原厂 D-Log M 的 SDR 显示调校，取景 ISP 加载所选档位的监看曲线。两条监看曲线对齐中灰，高光过渡各自调校。
 
-待机取景使用 `DjiLowpowerPreview_IPE0`，录像中的取景使用 `DjiCommonRealtimeEISPreview_IPE0`。两条取景分支均通过主 pass 的 Gamma151 和 CC141 调校。录像的 Gamma151 和 CC141 属于独立的 `DjiCommonOfflineEISVideo_IPE1` 主 pass，输出交给原厂 HEVC Main10 编码器。[ISP 调校源码](../../daemon/dlog_native.c)
+待机取景使用 `DjiLowpowerPreview_IPE0`，录像中的取景使用 `DjiCommonRealtimeEISPreview_IPE0`。两条取景分支均通过主 pass 的 Gamma151 和 CC141 调校。录像的 Gamma151 和 CC141 属于独立的 `DjiCommonOfflineEISVideo_IPE1` 主 pass，输出交给原厂 HEVC Main10 编码器。[ISP 调校源码](../../daemon/video/color/dlog_native.c)
 
 旧版从开启还原的 D-Log M 切到 D-Log 时，后屏显示色彩表比新取景 Gamma 早约 317 毫秒切换，期间露出灰平画面。修复后切档期间保持原厂 SDR 还原模式，两个自定义档位的 SDR 补偿在服务启动时合入 Gamma 表。补偿取自前后屏实测的视频平面与显示输出 3D LUT 的中性灰响应，适用于机内监看，验证范围为灰阶近似。计算在启动时完成，逐帧转色由已有 ISP 和显示硬件完成。
 

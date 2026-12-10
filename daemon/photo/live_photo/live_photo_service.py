@@ -5,24 +5,16 @@ import re
 import stat
 import struct
 import subprocess
-import sys
 import tempfile
 import time
 from contextlib import contextmanager
 
-if __package__:
-    from .camera_control import Camera, picture_geometry
-    from .live_photo_pair import pair_live_photo
-    from .photo_bracket import THERMAL, media_folders
-else:
-    from camera_control import Camera, picture_geometry
-    from live_photo_pair import pair_live_photo
-    from photo_bracket import THERMAL, media_folders
+from .live_photo_pair import pair_live_photo
+from ..media import media_folders
 
 RUNTIME = Path("/run/magiclapse-photo")
 ENABLE = RUNTIME / "live.enabled"
 LOADED = RUNTIME / "live.pid"
-BURST = RUNTIME / "live.burst"
 WARM = RUNTIME / "live.warm"
 FAILED = RUNTIME / "live.failed"
 ACTIVE = RUNTIME / "live.encoder"
@@ -44,14 +36,6 @@ def live_photo_ready():
                 and MUX.is_file())
     except (OSError, ValueError):
         return False
-
-
-def live_photo_burst_selection():
-    try:
-        value = BURST.read_bytes()
-    except OSError:
-        return None
-    return {b"0": False, b"1": True}.get(value)
 
 
 def enable_live_photo(enable):
@@ -83,38 +67,6 @@ def pause_for_heic():
         yield
     finally:
         HEIC_ENCODING.unlink(missing_ok=True)
-
-
-def prepare_photo_preview(log, minimum, label, *, heic=False):
-    # Older full deployments import STOCK_NAME from this module. Load the
-    # shared preview release only when needed, after both modules are ready.
-    if __package__:
-        from .heif_service import DIMENSIONS, memory_available, release_native_photo_memory
-        from .photo_bracket import rebuild_photo_preview
-    else:
-        from heif_service import DIMENSIONS, memory_available, release_native_photo_memory
-        from photo_bracket import rebuild_photo_preview
-    available = memory_available()
-    if available >= minimum or int(THERMAL.read_text()) >= 62_000:
-        return
-    wait_live_photo_drained()
-    camera = Camera()
-    try:
-        if not camera.connect() or not camera.photo_idle():
-            return
-        original = camera.picture_format()
-        dimensions = DIMENSIONS.get(picture_geometry(original))
-        storage = camera.picture_storage_format()
-        if not dimensions or storage not in (1, 2):
-            return
-        if heic:
-            release_native_photo_memory(dimensions, storage, minimum)
-        else:
-            rebuild_photo_preview(camera, original, storage, preserve_aspect=True)
-    finally:
-        camera.close()
-    if log is not None:
-        log(f"{label} 准备缓冲 {available} → {memory_available()} KiB")
 
 
 def selected_still(wall_ns):

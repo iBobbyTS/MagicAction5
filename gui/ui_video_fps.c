@@ -1,6 +1,6 @@
 /* Map camera rate aliases to the existing front and rear GUI choices. */
 #define _GNU_SOURCE
-#include "../daemon/integer_fps_rates.h"
+#include "../daemon/video/frame_rate/integer_fps_rates.h"
 #include <dlfcn.h>
 #include <stdint.h>
 #include <string.h>

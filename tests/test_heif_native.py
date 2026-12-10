@@ -11,8 +11,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from daemon import heif_dng as dng, heif_service as heif, live_photo_service as live
-from daemon import live_photo_pair as pair
+from daemon.photo.heic import heif_dng as dng, heif_service as heif
+from daemon.photo.live_photo import live_photo_pair as pair, live_photo_service as live
 
 
 class LensGainTest(unittest.TestCase):

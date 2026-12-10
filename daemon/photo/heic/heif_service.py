@@ -18,20 +18,20 @@ from contextlib import nullcontext
 from datetime import datetime
 from fractions import Fraction
 
-if __package__:
-    from . import heif_dng
-    from .camera_control import Camera, picture_geometry
-    from .live_photo_service import (HEIC_ENCODING, HEIC_READY, LOADED, STOCK_NAME, VISIBLE_NS,
-                                     pause_for_heic, spool_header, stage_live_photo)
-    from .live_photo_pair import write_paired_movie
-    from .photo_bracket import ShotFiles, health, media_folders, wait_for_photo_preview
-else:
-    import heif_dng
+from . import heif_dng
+from ..live_photo.live_photo_service import (
+    HEIC_ENCODING, HEIC_READY, LOADED, STOCK_NAME, VISIBLE_NS,
+    pause_for_heic, spool_header, stage_live_photo,
+)
+from ..live_photo.live_photo_pair import write_paired_movie
+from ..media import ShotFiles, media_folders
+from ..preview import wait_for_photo_preview
+from ..resources import health, memory_available
+
+if __package__ == "photo.heic":
     from camera_control import Camera, picture_geometry
-    from live_photo_service import (HEIC_ENCODING, HEIC_READY, LOADED, STOCK_NAME, VISIBLE_NS,
-                                    pause_for_heic, spool_header, stage_live_photo)
-    from live_photo_pair import write_paired_movie
-    from photo_bracket import ShotFiles, health, media_folders, wait_for_photo_preview
+else:
+    from ...camera_control import Camera, picture_geometry
 
 WORKER = Path("/data/magiclapse/heif_grid.py")
 PACKER = Path("/data/magiclapse/libmagiclapse_heif.so")
@@ -486,11 +486,6 @@ def exit_direct_heif_preview(camera):
         if previous is not None:
             write_native_capture_mode(*previous)
         raise
-
-
-def memory_available():
-    with open("/proc/meminfo") as stream:
-        return next(int(row.split()[1]) for row in stream if row.startswith("MemAvailable:"))
 
 
 class MemoryRange(ctypes.Structure):

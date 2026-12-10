@@ -1,4 +1,4 @@
-#include "../daemon/live_photo_retry.h"
+#include "../daemon/photo/live_photo/live_photo_retry.h"
 
 #include <assert.h>
 

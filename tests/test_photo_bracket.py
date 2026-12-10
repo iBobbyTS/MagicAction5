@@ -5,7 +5,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from daemon import photo_bracket
+from daemon.photo import preview as preview_module, resources
+from daemon.photo.bracket import photo_bracket
 
 
 class PhotoBracketTest(unittest.TestCase):
@@ -69,7 +70,7 @@ class PhotoBracketTest(unittest.TestCase):
             return [Path("new.JPG"), Path("new.DNG")], error
 
         with (patch.object(photo_bracket, "ShotFiles") as files,
-              patch.object(photo_bracket, "health"),
+              patch.object(photo_bracket, "health"), patch.object(resources, "health"),
               patch.object(photo_bracket.time, "sleep"),
               patch.object(photo_bracket, "capture", side_effect=capture)):
             if pressure:
@@ -93,7 +94,7 @@ class PhotoBracketTest(unittest.TestCase):
         files = [Path("new.JPG"), Path("new.DNG")]
         progress = Mock()
         with (patch.object(photo_bracket, "ShotFiles"),
-              patch.object(photo_bracket, "health"),
+              patch.object(photo_bracket, "health"), patch.object(resources, "health"),
               patch.object(photo_bracket, "native_middle_burst_ready", return_value=False),
               patch.object(photo_bracket.time, "sleep"),
               patch.object(photo_bracket, "capture", side_effect=[
@@ -119,7 +120,7 @@ class PhotoBracketTest(unittest.TestCase):
             order.append("M")
 
         progress = Mock()
-        with (patch.object(photo_bracket, "health"), patch.object(photo_bracket, "ShotFiles") as files,
+        with (patch.object(photo_bracket, "health"), patch.object(resources, "health"), patch.object(photo_bracket, "ShotFiles") as files,
               patch.object(photo_bracket, "native_middle_burst_ready", return_value=True),
               patch.object(photo_bracket, "capture", side_effect=capture_large) as single,
               patch.object(photo_bracket, "capture_middle_burst", side_effect=capture_middle) as burst):
@@ -147,8 +148,10 @@ class PhotoBracketTest(unittest.TestCase):
                              [(3, 0), (3, 1)])
 
         with (patch.object(photo_bracket, "health", side_effect=health),
-              patch.object(photo_bracket, "PHOTO_PREVIEW_PID", Mock(**{"read_text.return_value": "1234"})),
-              patch.object(photo_bracket, "wait_for_photo_preview"),
+              patch.object(resources, "health", side_effect=health),
+              patch.object(preview_module, "health", side_effect=health),
+              patch.object(preview_module, "PHOTO_PREVIEW_PID", Mock(**{"read_text.return_value": "1234"})),
+              patch.object(preview_module, "wait_for_photo_preview"),
               patch.object(photo_bracket, "ShotFiles"),
               patch.object(photo_bracket, "native_middle_burst_ready", return_value=True),
               patch.object(photo_bracket, "capture", return_value=([], None)),
@@ -158,13 +161,13 @@ class PhotoBracketTest(unittest.TestCase):
         self.assertEqual(self.size, self.original)
 
     def test_rebuild_requires_fresh_frames_before_switching_back(self):
-        with (patch.object(photo_bracket, "health"),
-              patch.object(photo_bracket, "PHOTO_PREVIEW_PID", Mock(**{"read_text.return_value": "1234"})),
-              patch.object(photo_bracket, "wait_for_photo_preview",
+        with (patch.object(preview_module, "health"), patch.object(resources, "health"),
+              patch.object(preview_module, "PHOTO_PREVIEW_PID", Mock(**{"read_text.return_value": "1234"})),
+              patch.object(preview_module, "wait_for_photo_preview",
                            side_effect=[None, RuntimeError("no fresh frames")]) as preview,
               patch.object(photo_bracket.time, "sleep")):
             with self.assertRaisesRegex(RuntimeError, "no fresh frames"):
-                photo_bracket.rebuild_photo_preview(self.camera, self.original, 2)
+                preview_module.rebuild_photo_preview(self.camera, self.original, 2)
         self.camera.set_picture_format.assert_called_once()
         self.assertEqual([call.args[0] for call in preview.call_args_list], [1234, 1234])
 
@@ -182,10 +185,10 @@ class PhotoBracketTest(unittest.TestCase):
                 attempts.append(producer)
                 preview.write_bytes(struct.pack("<QQQ", nonce, producer, stamp))
 
-            with (patch.object(photo_bracket, "BURST_READY", ready),
-                  patch.object(photo_bracket, "BURST_PREVIEW", preview),
+            with (patch.object(preview_module, "BURST_READY", ready),
+                  patch.object(preview_module, "BURST_PREVIEW", preview),
                   patch.object(photo_bracket.time, "sleep", side_effect=answer)):
-                photo_bracket.wait_for_burst_preview()
+                preview_module.wait_for_burst_preview()
             self.assertEqual(attempts, [1233, 1234, 1234])
             self.assertFalse(preview.exists())
 
@@ -193,7 +196,7 @@ class PhotoBracketTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             shot = Path(directory) / "shot"
             receipt = Path(directory) / "receipt"
-            with (patch.object(photo_bracket, "health"),
+            with (patch.object(photo_bracket, "health"), patch.object(resources, "health"),
                   patch.object(photo_bracket, "settle"),
                   patch.object(photo_bracket, "BURST_SHOT", shot),
                   patch.object(photo_bracket, "BURST_RECEIPT", receipt),
@@ -231,8 +234,9 @@ class PhotoBracketTest(unittest.TestCase):
                 self.assertEqual(floor, photo_bracket.ACTIVE_MEMORY)
 
         with (patch.object(photo_bracket, "health", side_effect=check_health) as guarded,
-              patch.object(photo_bracket, "PHOTO_PREVIEW_PID", Mock(**{"read_text.return_value": "1234"})),
-              patch.object(photo_bracket, "wait_for_photo_preview"),
+              patch.object(resources, "health", side_effect=guarded),
+              patch.object(preview_module, "PHOTO_PREVIEW_PID", Mock(**{"read_text.return_value": "1234"})),
+              patch.object(preview_module, "wait_for_photo_preview"),
               patch.object(photo_bracket, "native_middle_burst_ready", return_value=False),
               patch.object(photo_bracket, "ShotFiles"),
               patch.object(photo_bracket.time, "sleep"),
@@ -258,20 +262,20 @@ class PhotoBracketTest(unittest.TestCase):
 
     def test_declines_auto_at_limit_before_first_shot(self):
         self.bias = 0x17
-        with patch.object(photo_bracket, "health"), self.assertRaisesRegex(RuntimeError, "范围"):
+        with patch.object(photo_bracket, "health"), patch.object(resources, "health"), self.assertRaisesRegex(RuntimeError, "范围"):
             photo_bracket.run_bracket(self.camera, Mock())
         self.camera.set_picture_format.assert_not_called()
 
     def test_refuses_jpeg_only_before_taking_a_bracket(self):
         self.camera.picture_storage_format.return_value = 1
-        with (patch.object(photo_bracket, "health"),
+        with (patch.object(photo_bracket, "health"), patch.object(resources, "health"),
               self.assertRaisesRegex(RuntimeError, "需要 RAW 格式")):
             photo_bracket.run_bracket(self.camera, Mock())
         self.camera.set_picture_format.assert_not_called()
 
     def test_refuses_stock_burst_before_changing_capture_settings(self):
         self.camera.burst_parameters.return_value = (1000, 5)
-        with (patch.object(photo_bracket, "health"),
+        with (patch.object(photo_bracket, "health"), patch.object(resources, "health"),
               patch.object(photo_bracket, "capture") as capture,
               self.assertRaisesRegex(RuntimeError, "连拍档位")):
             photo_bracket.run_bracket(self.camera, Mock())

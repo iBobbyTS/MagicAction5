@@ -4,7 +4,7 @@ import os
 import tempfile
 
 if __package__:
-    from .integer_fps_profiles import integer_mode_selected, video_rate_variant
+    from ..frame_rate.integer_fps_profiles import integer_mode_selected, video_rate_variant
 else:
     from integer_fps_profiles import integer_mode_selected, video_rate_variant
 

@@ -6,8 +6,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from daemon import live_photo_pair as pair, live_photo_service as service
-from daemon import preview_compactor
+from daemon.photo import session
+from daemon.photo.live_photo import live_photo_pair as pair, live_photo_service as service
+from daemon.photo.raw import preview_compactor
 from tests.test_preview_compactor import sample_jpg
 
 
@@ -15,16 +16,16 @@ class LivePhotoWindowTest(unittest.TestCase):
     def test_burst_selection_requires_confirmed_single_shot(self):
         with tempfile.TemporaryDirectory() as folder:
             marker = Path(folder) / "live.burst"
-            with patch.object(service, "BURST", marker):
-                self.assertIsNone(service.live_photo_burst_selection())
+            with patch.object(session, "BURST_SELECTION", marker):
+                self.assertIsNone(session.read_burst_selection())
                 marker.write_bytes(b"0")
-                self.assertIs(service.live_photo_burst_selection(), False)
+                self.assertIs(session.read_burst_selection(), False)
                 marker.write_bytes(b"1")
-                self.assertIs(service.live_photo_burst_selection(), True)
+                self.assertIs(session.read_burst_selection(), True)
                 marker.write_bytes(b"0")
-                self.assertIs(service.live_photo_burst_selection(), False)
+                self.assertIs(session.read_burst_selection(), False)
                 marker.write_bytes(b"")
-                self.assertIsNone(service.live_photo_burst_selection())
+                self.assertIsNone(session.read_burst_selection())
 
     def test_deselecting_live_photo_clears_the_retry_failure(self):
         with tempfile.TemporaryDirectory() as folder:

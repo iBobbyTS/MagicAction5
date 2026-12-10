@@ -11,9 +11,11 @@ char ml_ui_debug[65536];
 _Atomic int ml_ui_debug_ready;
 const int ml_intervals[]={5,10,20};
 const int ml_interval_count=3;
+void ml_wake_command_worker(void) {}
 void ml_request_enable(int enabled) {atomic_store(&ml_status.enable_request,enabled);}
 void ml_request_bracket_enable(int enabled) {atomic_store(&ml_status.bracket_enable_request,enabled);}
 void ml_request_live_enable(int enabled) {atomic_store(&ml_status.live_enable_request,enabled);}
+void ml_request_photo_hdr(int enabled) {atomic_store(&ml_status.photo_hdr_request,enabled);}
 void ml_request_photo_format(int format) {atomic_store(&ml_status.photo_format_request,format);}
 void ml_request_fps_mode(int integer) {atomic_store(&ml_status.fps_mode_request,integer);}
 void ml_request_video_color(int selection) {atomic_store(&ml_status.dlog_request,selection);}
@@ -1160,12 +1162,14 @@ int main(int argc,char **argv) {
     assert(argc==2);
     param_toggle_card.value=&label_color;
     param_ew.text_string=stub_text;
+    param_ew.text_color=stub_color;
     shutter_page=&shutter_page;
     ew.native_snapshot=native_press;
     ew.new_string=stub_string;
     ew.text_string=stub_text;
     ew.text_color=stub_color;
     atomic_store(&ml_status.enable_request,-1);
+    atomic_store(&ml_status.photo_hdr_request,-1);
 
     if(!strcmp(argv[1],"raw-format"))test_raw_format_cycle();
     else if(!strcmp(argv[1],"photo-format"))test_native_photo_format_cycle(0);
@@ -1188,6 +1192,12 @@ int main(int argc,char **argv) {
         assert(!strcmp(label,"失败"));
         atomic_store(&ml_status.live_failed,0);
         atomic_store(&ml_status.live_warm,1);
+        refresh_param_toggle(NULL);
+        assert(!strcmp(label,"开"));
+        atomic_store(&ml_status.burst_blocked,1);
+        refresh_param_toggle(NULL);
+        assert(!strcmp(label,"不可用") && label_color==0xff9a9a9a);
+        atomic_store(&ml_status.burst_blocked,0);
         refresh_param_toggle(NULL);
         assert(!strcmp(label,"开"));
     }

@@ -776,6 +776,19 @@ def encode_jpeg(stream,out,packer):
         close(reader)
 
 
+def paired_exif(identifier, tiff):
+    if __package__:
+        from ..live_photo.live_photo_pair import live_photo_tiff
+    else:
+        directory = Path(__file__).resolve().parent
+        # The device installs this executable at the package root.
+        if directory.name == "heic" and directory.parent.name == "photo":
+            directory = directory.parent.parent
+        sys.path.insert(0, str(directory))
+        from photo.live_photo.live_photo_pair import live_photo_tiff
+    return live_photo_tiff(str(UUID(identifier)).upper(), tiff)
+
+
 if __name__=="__main__":
     burst_actions = {"--encode-burst-tiles": encode_burst_tiles, "--pack-burst-tiles": pack_burst_tiles,
                      "--spill-burst-frames": spill_burst_frames, "--encode-spilled-tiles": encode_burst_tiles,
@@ -801,9 +814,7 @@ if __name__=="__main__":
         with os.fdopen(os.dup(int(config)), "rb") as settings, os.fdopen(os.dup(int(metadata)), "rb") as exif:
             tiff, rotation = normalize_exif_tiff(exif.read(65528))
             if pairing:
-                sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-                from live_photo_pair import live_photo_tiff
-                tiff = live_photo_tiff(str(UUID(pairing[0])).upper(), tiff)
+                tiff = paired_exif(pairing[0], tiff)
             encode_raw_hdr(int(raw), settings.read(4096), int(width), int(height), out, packer, tiff, rotation)
         signal.alarm(0)
         sys.exit(0)
@@ -834,10 +845,7 @@ if __name__=="__main__":
                     raise ValueError("原厂 JPEG 缺少 EXIF")
                 if pairing:
                     identifier, = pairing
-                    identifier = str(UUID(identifier)).upper()
-                    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-                    from live_photo_pair import live_photo_tiff
-                    exif = live_photo_tiff(identifier, exif)
+                    exif = paired_exif(identifier, exif)
             encode_semiplanar(stream, out, packer, width, height, source[:4].upper(), exif, rotation)
             if exif:
                 # The grid writer places the Exif item last in mdat, with a

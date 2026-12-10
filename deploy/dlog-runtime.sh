@@ -255,7 +255,7 @@ import sys
 
 sys.path.insert(0, "/data/magiclapse")
 from camera_control import Camera
-from photo_bracket import wait_for_burst_preview
+from photo.preview import wait_for_burst_preview
 
 camera = Camera()
 if not camera.connect():

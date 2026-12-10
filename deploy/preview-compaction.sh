@@ -2,7 +2,7 @@
 # Optional Action 5 Pro companion. 'install' creates the files but does not enable it.
 set -euo pipefail
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
-CODE="$ROOT/daemon/preview_compactor.py"
+CODE="$ROOT/daemon/photo/raw/preview_compactor.py"
 UNIT="$ROOT/daemon/magiclapse-preview.service"
 SER=123456789ABCDEF
 remote() { adb -s "$SER" shell -T "$@"; }

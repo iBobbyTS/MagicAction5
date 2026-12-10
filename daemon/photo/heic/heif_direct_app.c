@@ -5,7 +5,7 @@
 #include "heif_direct_layout.h"
 #include "heif_direct_raw.h"
 #include "heif_raw_blocks.h"
-#include "live_photo_capture.h"
+#include "../live_photo/live_photo_capture.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>

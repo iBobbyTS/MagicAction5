@@ -1,7 +1,7 @@
 /* Shared native UI bindings, tree lifecycle and diagnostic controls. */
 #define _GNU_SOURCE
 #include "ui_internal.h"
-#include "../daemon/integer_fps_rates.h"
+#include "../daemon/video/frame_rate/integer_fps_rates.h"
 #include <dlfcn.h>
 #include <stdio.h>
 #include <string.h>

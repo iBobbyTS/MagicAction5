@@ -2,11 +2,11 @@
 
 ## 默认录像路径
 
-普通 Video Pro 4K 16:9 59.94 使用原厂 D-Log M 录像图。传感器、实时 IFE 的 WB211 和后续高光处理保持原厂调校。主录像 IPE1 在此基础上应用 D-Log 或 C-Log2 的 Gamma151 曲线及配套 CC141 色域矩阵，由原厂 HEVC Main10 编码。D-Log 和 C-Log2 曲线分别以 Pocket 4P 和 R6 Mark III 的参考白端重新归一化。双屏继续采用对应的 SDR 预览还原调校。见 [正式 Log 路径](../../daemon/dlog_native.c)。
+普通 Video Pro 4K 16:9 59.94 使用原厂 D-Log M 录像图。传感器、实时 IFE 的 WB211 和后续高光处理保持原厂调校。主录像 IPE1 在此基础上应用 D-Log 或 C-Log2 的 Gamma151 曲线及配套 CC141 色域矩阵，由原厂 HEVC Main10 编码。D-Log 和 C-Log2 曲线分别以 Pocket 4P 和 R6 Mark III 的参考白端重新归一化。双屏继续采用对应的 SDR 预览还原调校。见 [正式 Log 路径](../../daemon/video/color/dlog_native.c)。
 
 ## 高光实验的保留条件
 
-[封存源码](../../daemon/log_highlight_experiment.inc) 保留同时启用 WB211 高光余量和窄亮端 CS201 色度抑制的试验实现。源文件中的 `ML_EXPERIMENTAL_LOG_HIGHLIGHTS` 固定为 `0`，正常构建会排除此文件、两组额外的录像 Gamma 表和相机回调。这段代码不得因未被默认构建引用而随意删除。只有经过完整对照试验，确认它无助于保留额外高光或改善亮端偏色，才可以删除；复测结论和原片证据应先记录到本页。
+[封存源码](../../daemon/video/color/log_highlight_experiment.inc) 保留同时启用 WB211 高光余量和窄亮端 CS201 色度抑制的试验实现。源文件中的 `ML_EXPERIMENTAL_LOG_HIGHLIGHTS` 固定为 `0`，正常构建会排除此文件、两组额外的录像 Gamma 表和相机回调。这段代码不得因未被默认构建引用而随意删除。只有经过完整对照试验，确认它无助于保留额外高光或改善亮端偏色，才可以删除；复测结论和原片证据应先记录到本页。
 
 归档的白平衡钩子将实时 IFE 的三个 Bayer WB211 Q10 增益同比减半。主录像 Gamma151 使用随该输入重新归一化的数值，D-Log 为 16.2，C-Log2 为 24.8。取景在录像时使用对应补偿，待机继续使用原先的表。CS201 只接入主录像 pass，借用原厂命令列表做按亮度分段的色度抑制。默认原厂高光路径对应的归一化数值分别是 10.2 和 16.0。
 

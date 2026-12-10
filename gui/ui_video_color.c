@@ -1,7 +1,7 @@
 /* Native video color picker and its parameter card. */
 #define _GNU_SOURCE
 #include "ui_internal.h"
-#include "../daemon/video_color_state.h"
+#include "../daemon/video/color/video_color_state.h"
 #include <dlfcn.h>
 #include <string.h>
 

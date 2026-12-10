@@ -1,9 +1,9 @@
 /* Observe the original still viewfinder. No pad is added to the camera graph. */
 #define _GNU_SOURCE
 #include "live_photo_capture.h"
-#include "heif_burst.h"
-#include "heif_native_capture.h"
-#include "photo_burst_capture.h"
+#include "../heic/heif_burst.h"
+#include "../heic/heif_native_capture.h"
+#include "../bracket/photo_burst_capture.h"
 #include "live_photo_codec.h"
 #include "live_photo_retry.h"
 #include <dlfcn.h>

@@ -1,68 +1,32 @@
 """Three M exposures followed by one L still in ordinary Photo mode."""
 from fractions import Fraction
 import os
-from pathlib import Path
 import select
-import stat
 import struct
-import tempfile
 import time
 
-if __package__:
-    from .camera_control import picture_geometry, with_picture_geometry
-    from .integer_fps_profiles import MIDDLE_BURST
-    from .preview_compactor import CLOSE, CREATE, DCF_DIR, ISDIR, MEDIA, MOVED_TO, OPT_IN, RAW_GATE, Watch, open_raw_gate
-else:
+from ..media import ShotFiles
+from ..preview import BURST_READY, PHOTO_PREVIEW_PID, rebuild_photo_preview, wait_for_burst_preview
+from ..raw.selection import JPEG_RAW
+from ..resources import PhotoMemoryError, health, wait_for_photo_memory
+from ..settings import settle
+
+if __package__ == "photo.bracket":
     from camera_control import picture_geometry, with_picture_geometry
-    from integer_fps_profiles import MIDDLE_BURST
-    from preview_compactor import CLOSE, CREATE, DCF_DIR, ISDIR, MEDIA, MOVED_TO, OPT_IN, RAW_GATE, Watch, open_raw_gate
+    from video.frame_rate.integer_fps_profiles import MIDDLE_BURST
+else:
+    from ...camera_control import picture_geometry, with_picture_geometry
+    from ...video.frame_rate.integer_fps_profiles import MIDDLE_BURST
 
 EXPOSURE_STEP = 3
 START_MEMORY = 780_000
 BURST_MEMORY = 875_000
 MEDIUM_MEMORY = 735_000
 ACTIVE_MEMORY = 625_000
-THERMAL = Path("/sys/class/thermal/thermal_zone60/temp")
-RAW_PREFERENCE = Path("/data/magiclapse/raw.selected")
-JPEG_RAW = 2
-BURST_DIR = Path("/run/magiclapse-fps")
+BURST_DIR = BURST_READY.parent
 BURST_ENABLED = BURST_DIR / "computational-burst-profile"
-BURST_READY = BURST_DIR / "computational-burst.pid"
 BURST_SHOT = BURST_DIR / "computational-burst-shot"
 BURST_RECEIPT = BURST_DIR / "computational-burst.receipt"
-BURST_PREVIEW = Path("/run/magiclapse-photo/computational-preview")
-PHOTO_PREVIEW_PID = BURST_PREVIEW.with_name("live.pid")
-PREVIEW_REQUEST = struct.Struct("<Q")
-PREVIEW_REPLY = struct.Struct("<QQQ")  # nonce, camera PID, most recent frame on CLOCK_MONOTONIC
-PREVIEW_MAX_AGE = 150_000_000
-
-
-class PhotoMemoryError(RuntimeError):
-    pass
-
-
-def health(floor):
-    with open("/proc/meminfo") as stream:
-        available = next(int(row.split()[1]) for row in stream if row.startswith("MemAvailable:"))
-    if THERMAL.with_name("type").read_text().strip() != "camera-0":
-        raise RuntimeError("无法核对相机温度")
-    temperature = int(THERMAL.read_text())
-    if temperature >= 65_000:
-        raise RuntimeError(f"相机温度超限 ({temperature / 1000:.1f} °C)")
-    if available < floor:
-        raise PhotoMemoryError(f"相机内存不足 ({available} KiB)")
-
-
-def wait_for_photo_memory(floor, timeout):
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            health(floor)
-            return
-        except RuntimeError:
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(0.15)
 
 
 def shutter_fraction(payload):
@@ -95,59 +59,6 @@ def photo_settings(camera, mode):
     raise RuntimeError("包围曝光需要相机的自动或手动曝光模式")
 
 
-def settle(camera, getter, setter, value, *, confirmations=2):
-    if not camera.photo_idle():
-        raise RuntimeError("照片模式已退出或相机正在拍摄")
-    if getter() == value:
-        return False
-    code = setter(value)
-    if code:
-        raise RuntimeError(f"相机拒绝 {getattr(setter, '__name__', '照片设置')} ({code})")
-    deadline = time.monotonic() + 4
-    consecutive = 0
-    while time.monotonic() < deadline:
-        if camera.photo_idle() and getter() == value:
-            consecutive += 1
-            if consecutive == confirmations:
-                return True
-        else:
-            consecutive = 0
-        time.sleep(0.08)
-    raise RuntimeError("相机未确认照片设置")
-
-
-def rebuild_photo_preview(camera, original, storage, *, preserve_aspect=False):
-    if (not camera.photo_idle() or camera.picture_format() != original or
-            camera.picture_storage_format() != storage):
-        raise RuntimeError("照片格式已变更")
-    size, aspect = picture_geometry(original)
-    if size == 3 and not preserve_aspect:
-        alternate = with_picture_geometry(original, 3, 1 - aspect)
-    else:
-        # HEIC can recycle the stock graph with a different still size at the
-        # current aspect. The shutter stays blocked until we restore it.
-        alternate = with_picture_geometry(original, 4 if size == 3 else 3, aspect)
-    health(ACTIVE_MEMORY)
-    pid = int(PHOTO_PREVIEW_PID.read_text())
-    wait_for_photo_preview(pid)
-    try:
-        settle(camera, camera.picture_format, camera.set_picture_format, alternate)
-    finally:
-        if (camera.photo_idle() and camera.picture_format() == alternate and
-                camera.picture_storage_format() == storage):
-            wait_for_photo_memory(MEDIUM_MEMORY, 3)
-            # A format readback can succeed before the replacement graph has
-            # retired any frames. Let that graph produce a fresh preview before
-            # requesting another transition, and keep the request tied to its PID.
-            wait_for_photo_preview(pid)
-            settle(camera, camera.picture_format, camera.set_picture_format, original)
-            wait_for_photo_preview(pid)
-    if not camera.photo_idle() or camera.picture_format() != original:
-        raise RuntimeError("相机没有恢复原拍摄尺寸")
-    if camera.picture_storage_format() != storage:
-        raise RuntimeError("照片格式已变更")
-
-
 def select_large_after_middle(camera, large):
     """Permit one viewfinder restart during the handoff after all M files close."""
     recovery = None
@@ -173,96 +84,6 @@ def select_large_after_middle(camera, large):
     finally:
         if recovery is not None:
             recovery.unlink(missing_ok=True)
-
-
-def select_computational_raw(camera):
-    """Select the same RAW format and preview policy as the native Format card."""
-    if not camera.photo_idle() or not OPT_IN.is_file():
-        raise RuntimeError("计算摄影需要空闲的普通拍照与 RAW 预览服务")
-    previous = camera.picture_storage_format()
-    if previous not in (1, JPEG_RAW):
-        raise RuntimeError("无法读取原厂照片格式")
-    created = False
-    try:
-        settle(camera, camera.picture_storage_format, camera.set_picture_storage_format, JPEG_RAW)
-        try:
-            fd = os.open(RAW_PREFERENCE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        except FileExistsError:
-            info = RAW_PREFERENCE.lstat()
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size):
-                raise RuntimeError("RAW 格式状态无效")
-        else:
-            created = True
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-        deadline = time.monotonic() + 1.5
-        while time.monotonic() < deadline:
-            raw = open_raw_gate(RAW_GATE)
-            if raw is not None:
-                raw.close()
-                return
-            time.sleep(0.05)
-        raise RuntimeError("RAW 格式未生效")
-    except (OSError, RuntimeError):
-        if created:
-            RAW_PREFERENCE.unlink(missing_ok=True)
-        if previous != camera.picture_storage_format() and camera.photo_idle():
-            settle(camera, camera.picture_storage_format, camera.set_picture_storage_format, previous)
-        raise
-
-
-def confirm_computational_raw(camera):
-    raw = open_raw_gate(RAW_GATE)
-    if raw is None:
-        raise RuntimeError("计算摄影需要 RAW 格式")
-    raw.close()
-    if camera.picture_storage_format() != JPEG_RAW:
-        raise RuntimeError("计算摄影的 RAW 格式已变化")
-
-
-def media_folders():
-    # Watch both factory media stores so a storage change cannot be mistaken for a lost shot.
-    for volume in [MEDIA, *(p for p in MEDIA.parent.iterdir() if p.name != MEDIA.name)]:
-        root = volume / "DCIM"
-        if not root.is_dir() or root.is_symlink() or volume.is_symlink():
-            continue
-        yield root
-        yield from (folder for folder in root.iterdir()
-                    if DCF_DIR.fullmatch(folder.name) and folder.is_dir() and not folder.is_symlink())
-
-
-class ShotFiles:
-    def __init__(self):
-        self.watch = Watch()
-        self.known = {}
-        try:
-            for folder in media_folders():
-                self.add(folder)
-            if not self.known:
-                raise RuntimeError("找不到相机照片存储")
-        except BaseException:
-            self.watch.close()
-            raise
-
-    def add(self, folder):
-        self.known[folder] = set(os.listdir(folder))
-        self.watch.add(folder, CLOSE | CREATE | MOVED_TO)
-
-    def drain(self):
-        for folder, name, event in self.watch.read():
-            path = folder / name
-            if folder.name == "DCIM":
-                if event & ISDIR and event & (CREATE | MOVED_TO) and DCF_DIR.fullmatch(name):
-                    self.add(path)
-            elif event & CLOSE and name not in self.known[folder] and path.suffix.upper() in {".JPG", ".DNG"}:
-                self.known[folder].add(name)
-                yield path
-
-    def close(self):
-        self.watch.close()
 
 
 def capture(camera, files, required, timeout):
@@ -306,47 +127,6 @@ def native_middle_burst_ready():
                 os.readlink(f"/proc/{pid}/exe") == "/usr/bin/dji_camera3")
     except (OSError, ValueError):
         return False
-
-
-def wait_for_photo_preview(pid, timeout=1.2):
-    if pid <= 1:
-        raise RuntimeError("相机取景进程尚未就绪")
-    started = time.monotonic_ns()
-    fd, temporary = tempfile.mkstemp(dir=BURST_PREVIEW.parent, prefix=".computational-preview.")
-    staged = Path(temporary)
-    try:
-        request = PREVIEW_REQUEST.pack(started)
-        if os.write(fd, request) != len(request):
-            raise OSError("无法写入取景帧确认请求")
-        os.replace(staged, BURST_PREVIEW)
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            data = os.pread(fd, PREVIEW_REPLY.size, 0)
-            if len(data) == PREVIEW_REPLY.size:
-                nonce, producer, sample = PREVIEW_REPLY.unpack(data)
-                if nonce == started and producer == pid and sample >= started:
-                    if 0 <= time.monotonic_ns() - sample <= PREVIEW_MAX_AGE:
-                        return
-            time.sleep(0.025)
-        raise RuntimeError("照片取景尚未连续出帧")
-    finally:
-        staged.unlink(missing_ok=True)
-        try:
-            request_file = os.fstat(fd)
-            visible_file = BURST_PREVIEW.lstat()
-            if os.path.samestat(request_file, visible_file):
-                BURST_PREVIEW.unlink(missing_ok=True)
-        except FileNotFoundError:
-            pass
-        finally:
-            os.close(fd)
-
-
-def wait_for_burst_preview(timeout=1.2):
-    try:
-        wait_for_photo_preview(int(BURST_READY.read_text()), timeout)
-    except RuntimeError as error:
-        raise RuntimeError(f"{error}，暂未触发连拍") from error
 
 
 def capture_middle_burst(camera, files, progress, original_burst):
