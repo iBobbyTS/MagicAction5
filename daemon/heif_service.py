@@ -1106,9 +1106,6 @@ def publish_direct_dng(output, dimensions, record, exif_fields, raw_result):
 def publish_direct_heic(frame, output, dimensions, record, live_timing, *,
                         raw_result=None, raw_deadline=None, hdr_mode=0):
     fields = capture_exif_fields(record)
-    exif = frame.parent / "capture.tiff"
-    with exif.open("xb") as stream:
-        stream.write(heif_dng.encode_tiff({}, fields))
     hdr_source = None
     if hdr_mode:
         if raw_result is None:
@@ -1117,12 +1114,16 @@ def publish_direct_heic(frame, output, dimensions, record, live_timing, *,
             raw_result = wait_for_direct_raw(record, dimensions, raw_deadline)
             raw_deadline = None
         dng = output.with_suffix(".DNG") if hdr_mode == 2 else frame.parent / "render.DNG"
+        publish_direct_dng(dng, dimensions, record, fields, raw_result)
         calibration = heif_dng.parse_calibration(direct_receipt(DIRECT_RAW_PROFILE, 4096))
         settings = heif_dng.hdr_render_settings(calibration, record, raw_result[1])
-        publish_direct_dng(dng, dimensions, record, fields, raw_result)
         hdr_source = dng, settings
     elif raw_result is not None:
         publish_direct_dng(output.with_suffix(".DNG"), dimensions, record, fields, raw_result)
+
+    exif = frame.parent / "capture.tiff"
+    with exif.open("xb") as stream:
+        stream.write(heif_dng.encode_tiff({}, fields))
 
     def finish_raw():
         result = wait_for_direct_raw(record, dimensions, raw_deadline)
@@ -1533,11 +1534,12 @@ def watch_native_heif(log):
                                 direct_result = None
                     if ready and (direct_result or (not direct and complete)):
                         hdr_mode = hdr_output_mode()
-                        live_timing = wait_for_live_spool(live_wall, log) if live_wall is not None else None
-                        if live_wall is not None and live_timing is None:
-                            log("HEIC Live Photo: 动态缓冲未完成，保存 HEIC 静帧")
-                        with pause_for_heic() if live_wall is not None else nullcontext():
-                            try:
+                        publishing = False
+                        try:
+                            live_timing = wait_for_live_spool(live_wall, log) if live_wall is not None else None
+                            if live_wall is not None and live_timing is None:
+                                log("HEIC Live Photo: 动态缓冲未完成，保存 HEIC 静帧")
+                            with pause_for_heic() if live_wall is not None else nullcontext():
                                 output = direct_result[0] if direct_result else shots[0]
                                 directory, frame = stage_native_frame(output, captured_dimensions, packed)
                                 with directory:
@@ -1550,6 +1552,7 @@ def watch_native_heif(log):
                                         complete_direct_capture=bool(direct_result and storage == 1),
                                     )
                                     if direct_result:
+                                        publishing = True
                                         destination = publish_direct_heic(frame, output, captured_dimensions,
                                                                           direct_result[1], live_timing,
                                                                           raw_result=raw_result,
@@ -1565,8 +1568,22 @@ def watch_native_heif(log):
                                                                         source_jpeg=True)
                                 label = "HEIC Live Photo" if live_timing else "HEIC native"
                                 log(f"{label} {destination.name} (暂存={packed})")
-                            finally:
-                                finish_native_heif_shot(mode, captured_dimensions, log)
+                        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                            if direct_result and storage == 2 and hdr_mode != 1 and not publishing:
+                                output, record = direct_result
+                                try:
+                                    if raw_result is None:
+                                        raw_result = direct_raw_result(record, captured_dimensions)
+                                    if raw_result is not None:
+                                        dng = output.with_suffix(".DNG")
+                                        publish_direct_dng(dng, captured_dimensions, record,
+                                                           capture_exif_fields(record), raw_result)
+                                        log(f"HEIC 未完成，已保留 {dng.name}")
+                                except (OSError, RuntimeError, ValueError) as exc:
+                                    log(f"HEIC 失败后保存 DNG: {exc}")
+                            raise
+                        finally:
+                            finish_native_heif_shot(mode, captured_dimensions, log)
                             recent.clear()
                     elif (REJECT.exists() and (direct or complete)) or len(shots) > 1 or now - started > CAPTURE_TIMEOUT * 1_000_000_000:
                         captured, requested = READY.exists(), REQUEST.exists()

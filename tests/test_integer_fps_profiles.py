@@ -2,6 +2,7 @@ import copy
 import hashlib
 from pathlib import Path
 import struct
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -32,6 +33,50 @@ def factory_settings():
 
 
 class IntegerVideoFormatTest(unittest.TestCase):
+    def test_rollback_starts_services_even_if_restore_fails_after_stop(self):
+        script = (Path(__file__).resolve().parents[1] / "deploy/integer-fps-runtime.sh").read_text()
+        # All device commands are replaced. The overrides are reported as present.
+        stubs = """
+getprop() { echo qcs8550_ac204; }
+test() {
+    case "$1" in -f) return 0 ;; -e) return 1 ;; esac
+    builtin test "$@"
+}
+function [ {
+    case "$1" in -f) return 0 ;; esac
+    builtin [ "$@"
+}
+timeout() {
+    shift
+    case "$1:${5-}" in
+        /usr/bin/python3:--check-factory-formats) echo check; return "${CHECK_STATUS:-0}" ;;
+        /usr/bin/python3:--restore-factory-formats) echo restore; return 78 ;;
+        systemctl:*) "$@" ;;
+        *) return 126 ;;
+    esac
+}
+systemctl() { echo "$*"; }
+rm() { echo remove-overrides; }
+sh() { echo compose; }
+"""
+        for mode in ("rollback", "recover"):
+            with self.subTest(mode=mode):
+                result = subprocess.run(
+                    ["bash", "-s", "--", mode], input=stubs + script,
+                    text=True, capture_output=True,
+                )
+                self.assertEqual(result.returncode, 78, result.stderr)
+                events = result.stdout.splitlines()
+                self.assertEqual(events[:1], ["check"] if mode == "rollback" else ["stop dji_camera3.service"])
+                self.assertLess(events.index("restore"), events.index("remove-overrides"))
+                self.assertEqual(events[-2:], ["start qmmf-server.service", "start dji_camera3.service"])
+                self.assertIn("rollback incomplete", result.stderr)
+        rejected = subprocess.run(
+            ["bash", "-s", "--", "rollback"], input="CHECK_STATUS=77\n" + stubs + script,
+            text=True, capture_output=True,
+        )
+        self.assertEqual((rejected.returncode, rejected.stdout), (77, "check\n"))
+
     def test_night_rules_accept_exact_rates_and_keep_the_iso_limit(self):
         original = b"""{
             "first": {"fps": "5994,5000,4795,2997,2500,2397"},

@@ -12,9 +12,9 @@ adb -s "$SER" shell 'test ! -e /run/magiclapse-native-heif/shutter' || {
     exit 1
 }
 adb -s "$SER" shell 'set -e;
-    rm -f /data/magiclapse/native-heif.enabled;
     systemctl stop magiclapse-integer-fps-restore.timer 2>/dev/null || :;
     if [ -f /data/magiclapse/integer-fps-runtime.sh ]; then sh /data/magiclapse/integer-fps-runtime.sh rollback; fi;
+    rm -f /data/magiclapse/native-heif.enabled;
     rm -f /data/magiclapse/dlog.enabled /data/magiclapse/preview-compaction.enabled;
     systemctl stop magiclapse-live-photo-restore.timer 2>/dev/null || :;
     if [ -f /data/magiclapse/live-photo-runtime.sh ]; then sh /data/magiclapse/live-photo-runtime.sh rollback; fi;

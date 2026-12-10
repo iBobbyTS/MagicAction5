@@ -144,7 +144,8 @@ class Camera:
         if not self.device:
             return -9
         v = C.c_int(-9)
-        self.lib.camera_get_capture_state(self.device, C.byref(v))
+        if self.lib.camera_get_capture_state(self.device, C.byref(v)) != 0:
+            return -9
         return v.value
 
     def photo_idle(self):
@@ -257,12 +258,14 @@ class Camera:
         busy = False
         while time.monotonic() - t0 < timeout:
             cs = self.capture_state()
+            if cs < 0:
+                return False, cs
             if cs != 0:
                 busy = True
             if cs == 0 and busy:
                 return True, 0
             time.sleep(0.05)
-        return busy, -1
+        return False, -1
 
 
 if __name__ == "__main__":

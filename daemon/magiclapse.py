@@ -640,7 +640,7 @@ def run(control_sock):
             finally:
                 cam.close()
         # 档位轮询仅在有连接时进行（拍摄期间）；空闲零连接，不在此处 connect
-        if cam.device and now - last_profile_poll >= 0.5:
+        if cam.device and now - last_profile_poll >= 0.5 and not (running and now >= next_deadline):
             last_profile_poll = now
             p = cam.profile()
             if p is None:
@@ -654,6 +654,15 @@ def run(control_sock):
                 if not cam.connect():
                     cam.close(); running = False; state["running"] = False
                     publish(False, frames, interval, "camera连接失败", enabled, 0.0, profile)
+                    continue
+                profile = cam.profile()
+                profile_at = time.monotonic()
+                if profile != PHOTO_MODE:
+                    cam.close()
+                    running = state["running"] = False
+                    publish(False, frames, interval, "已离开照片模式" if profile is not None else "读取拍摄模式失败",
+                            enabled, profile=profile if profile is not None else -1, profile_at=profile_at)
+                    profile = profile if profile is not None else -1
                     continue
                 cs = cam.capture_state()
                 if cs != 0:

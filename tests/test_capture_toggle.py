@@ -1,4 +1,5 @@
 import concurrent.futures
+from itertools import chain, repeat
 import json
 from pathlib import Path
 import select
@@ -265,6 +266,46 @@ class CaptureToggleTest(unittest.TestCase):
                     camera.set_picture_storage_format.assert_not_called()
                     camera.close.assert_called_once_with()
                     self.assertTrue(all(not call.args[0] for call in report.call_args_list))
+
+    def test_active_interval_stops_before_shutter_after_leaving_photo(self):
+        for target in (1, None):
+            camera = Mock(device=None)
+            camera.profile.side_effect = [5, target]
+            camera.picture_storage_format.return_value = 2
+            camera.picture_format.return_value = None
+            with (
+                self.subTest(target=target),
+                patch.object(ml, "Camera", return_value=camera),
+                patch.object(ml, "open", mock_open(read_data='{"enabled":1}'), create=True),
+                patch.object(ml, "receive_command", side_effect=[("startdelay", None), ("", None), EndOfInput]),
+                patch.object(ml, "native_heif_busy", return_value=False),
+                patch.object(ml, "wait_live_photo_drained"),
+                patch.object(ml, "disable_native_heif"),
+                patch.object(ml, "log"),
+                patch.object(ml, "write_status") as report,
+                patch.object(ml.threading, "Thread"),
+                patch.object(ml.time, "sleep"),
+                patch.object(ml.time, "monotonic", side_effect=chain([10, 10, 10], repeat(30))),
+                patch.object(ml.select, "select"),
+                self.assertRaises(EndOfInput),
+            ):
+                ml.run(Mock())
+            camera.shoot_once.assert_not_called()
+            camera.close.assert_called_once()
+            self.assertEqual(report.call_args.args[:2], (False, 1))
+
+    def test_shoot_once_requires_confirmed_completion(self):
+        for states, times, expected in (
+            ([1, 0], [0, 1, 2], (True, 0)),
+            ([1], [0, 1, 16], (False, -1)),
+            ([-9, 0], [0, 1, 2], (False, -9)),
+        ):
+            with (self.subTest(states=states), patch.object(ml.time, "monotonic", side_effect=times),
+                  patch.object(ml.time, "sleep")):
+                camera = ml.Camera()
+                camera.start_capture = Mock(return_value=0)
+                camera.capture_state = Mock(side_effect=states)
+                self.assertEqual(camera.shoot_once(), expected)
 
     def test_enable_changes_only_when_idle(self):
         camera = Mock()

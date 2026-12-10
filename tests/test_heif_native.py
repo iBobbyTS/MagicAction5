@@ -3,7 +3,7 @@ import errno
 import io
 import json
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import stat
 import struct
@@ -363,6 +363,53 @@ class HeifJpegCleanupTest(unittest.TestCase):
 
 
 class HeifDirectCaptureTest(unittest.TestCase):
+    def test_watcher_saves_matching_raw_when_heic_preparation_fails(self):
+        class StopWatcher(Exception):
+            pass
+
+        for stage_failure, hdr_mode in ((True, 0), (False, 0), (False, 2), (False, 1)):
+            with self.subTest(stage_failure=stage_failure, hdr_mode=hdr_mode), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                enabled, stamp, ready = (root / name for name in ("enabled", "stamp", "ready"))
+                for path in (enabled, stamp, ready):
+                    path.touch()
+                output = root / "capture.HEIC"
+                dimensions = (7296, 5472)
+                record = {"timestamp_ns": 100}
+                bayer = ((1, 2, 3), (4, 5, 6))
+                events = []
+
+                def save(path, size, source, fields, result):
+                    self.assertEqual((size, source, result), (dimensions, record, bayer))
+                    path.write_bytes(b"verified RAW")
+                    events.append("raw")
+
+                detail = RuntimeError("injected HEIC failure")
+                with (
+                    patch.multiple(heif, ENABLED=enabled, STAMP=stamp, READY=ready, BURST=root / "burst"),
+                    patch.object(heif, "ShotFiles", return_value=Mock(drain=Mock(return_value=[]))),
+                    patch.object(heif, "native_capture_mode", return_value=(*dimensions, 2, 2)),
+                    patch.object(heif, "live_shutter", return_value=(1, None)),
+                    patch.object(heif, "direct_shutter_active", return_value=True),
+                    patch.object(heif, "disk_capture_dimensions", return_value=dimensions),
+                    patch.object(heif, "direct_photo", return_value=(output, record)),
+                    patch.object(heif, "direct_raw_result", return_value=bayer),
+                    patch.object(heif, "hdr_output_mode", return_value=hdr_mode),
+                    patch.object(heif, "stage_native_frame", side_effect=detail if stage_failure else None,
+                                 return_value=(nullcontext(), root / "frame")),
+                    patch.object(heif, "wait_for_native_encoder", side_effect=detail),
+                    patch.object(heif, "capture_exif_fields", return_value={}),
+                    patch.object(heif, "publish_direct_dng", side_effect=save),
+                    patch.object(heif, "finish_native_heif_shot", side_effect=lambda *_: events.append("finish")),
+                    patch.object(heif, "clear_native_heif_shot"),
+                    patch.object(heif.time, "sleep", side_effect=StopWatcher),
+                    self.assertRaises(StopWatcher),
+                ):
+                    heif.watch_native_heif(Mock())
+                self.assertEqual(events, ["finish"] if hdr_mode == 1 else ["raw", "finish"])
+                self.assertEqual(output.with_suffix(".DNG").is_file(), hdr_mode != 1)
+                self.assertFalse(output.exists())
+
     def test_direct_shutter_must_reference_the_active_receipt(self):
         with tempfile.TemporaryDirectory() as folder:
             stamp = Path(folder) / "shutter"

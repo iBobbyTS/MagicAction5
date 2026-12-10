@@ -20,24 +20,38 @@ for file in "$qmmf" "$camera"; do
 done
 
 stop_apps() {
-    timeout 15 systemctl stop dji_camera3.service
+    timeout 15 systemctl stop dji_camera3.service || return
     timeout 15 systemctl stop qmmf-server.service
 }
 
 start_apps() {
-    systemctl daemon-reload
-    systemctl reset-failed qmmf-server.service dji_camera3.service
-    timeout 15 systemctl start qmmf-server.service
+    systemctl daemon-reload || return
+    systemctl reset-failed qmmf-server.service dji_camera3.service || return
+    timeout 15 systemctl start qmmf-server.service || return
     timeout 15 systemctl start dji_camera3.service
 }
 
 if [ "$mode" = recover ] || [ "$mode" = rollback ]; then
     if [ -f "$qmmf" ] || [ -f "$camera" ]; then
-        stop_apps
-        timeout 8 /usr/bin/python3 -I -B "$profiles" --restore-factory-formats
-        rm -f "$qmmf" "$camera" "$run/timing-intent" "$run/project-integer-rate"
-        sh "$root/dlog-runtime.sh" fps-compose
-        start_apps
+        if [ "$mode" = rollback ]; then
+            timeout 8 /usr/bin/python3 -I -B "$profiles" --check-factory-formats
+        fi
+        if ! stop_apps; then
+            start_apps
+            exit 1
+        fi
+        restore_status=0
+        timeout 8 /usr/bin/python3 -I -B "$profiles" --restore-factory-formats || restore_status=$?
+        # The FPS drop-in runs the same restore in ExecStartPre. Remove it
+        # before starting even if the format restore failed.
+        status=$restore_status
+        rm -f "$qmmf" "$camera" "$run/timing-intent" "$run/project-integer-rate" || status=$?
+        sh "$root/dlog-runtime.sh" fps-compose || status=$?
+        start_apps || status=$?
+        if [ "$status" -ne 0 ]; then
+            echo 'Integer FPS rollback incomplete; camera service restart attempted' >&2
+            exit "$status"
+        fi
     elif [ "$mode" = recover ] && ! systemctl is-active --quiet dji_camera3.service; then
         start_apps
     fi

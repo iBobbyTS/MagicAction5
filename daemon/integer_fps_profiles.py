@@ -415,10 +415,20 @@ def prepare():
     receipt.write_text(f"{hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}:{int(burst_trial)}\n")
 
 
-def restore_factory_formats():
-    BURST_PROFILE.unlink(missing_ok=True)
+def restore_factory_formats(*, check_only=False):
+    current = factory = None
+    if CURRENT_SETTINGS.exists():
+        info = CURRENT_SETTINGS.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0:
+            raise ValueError("unexpected physical camera settings file")
+        current = json.loads(CURRENT_SETTINGS.read_bytes())
+        if current.get("version") != "0051":
+            raise ValueError("unexpected camera settings version")
+        factory = remove_video_formats(copy.deepcopy(current))
+        configure_middle_burst(factory, False)
     try:
-        descriptor = os.open(TIMECODE_SETTINGS, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
+        access = os.O_RDONLY if check_only else os.O_RDWR
+        descriptor = os.open(TIMECODE_SETTINGS, access | os.O_CLOEXEC | os.O_NOFOLLOW)
     except FileNotFoundError:
         descriptor = None
     if descriptor is not None:
@@ -427,7 +437,7 @@ def restore_factory_formats():
             if not stat.S_ISREG(owner.st_mode) or owner.st_uid != 0 or owner.st_gid != 0:
                 raise ValueError("unexpected timecode recovery file")
             data = os.pread(descriptor, 179, 0)
-            if owner.st_size == len(data) == 179:
+            if not check_only and owner.st_size == len(data) == 179:
                 numerator, denominator = struct.unpack_from("<II", data, 3)
                 if denominator == 1000 and any(numerator == hz * 1000 for hz, *_ in RATES):
                     if os.pwrite(descriptor, struct.pack("<I", 1001), 7) != 4:
@@ -435,21 +445,18 @@ def restore_factory_formats():
                     os.fsync(descriptor)
         finally:
             os.close(descriptor)
-    if not CURRENT_SETTINGS.exists():
-        return
-    current = json.loads(CURRENT_SETTINGS.read_bytes())
-    if current.get("version") != "0051":
-        raise ValueError("unexpected camera settings version")
-    factory = remove_video_formats(copy.deepcopy(current))
-    configure_middle_burst(factory, False)
-    if factory != current:
-        publish(CURRENT_SETTINGS, factory, preserve_existing=True)
+    if not check_only:
+        if factory != current:
+            publish(CURRENT_SETTINGS, factory, preserve_existing=True)
+        BURST_PROFILE.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--restore-factory-formats"]:
         restore_factory_formats()
+    elif sys.argv[1:] == ["--check-factory-formats"]:
+        restore_factory_formats(check_only=True)
     elif not sys.argv[1:]:
         prepare()
     else:
-        sys.exit("expected --restore-factory-formats or no arguments")
+        sys.exit("expected --check-factory-formats, --restore-factory-formats or no arguments")
