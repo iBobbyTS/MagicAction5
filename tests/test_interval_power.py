@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -114,3 +115,48 @@ class IntervalPowerTest(unittest.TestCase):
                 session.start(camera)
                 self.assertEqual(soft.read_text(), "0\n")
                 session.restore(camera)
+
+    def test_usb_pause_is_recoverable_after_daemon_restart(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            mode, online = root / "mode", root / "online"
+            mode.write_text("peripheral\n")
+            online.write_text("1\n")
+            (root / "f1").symlink_to("../functions/ffs.adb")
+            camera = Mock()
+            with (patch.object(interval_power, "USB_MODE", mode),
+                  patch.object(interval_power, "USB_ONLINE", online),
+                  patch.object(interval_power, "USB_CONFIG", root),
+                  patch.object(interval_power.IntervalPower, "switches", return_value={}),
+                  patch.object(interval_power.IntervalPower, "apply_audio")):
+                session = interval_power.IntervalPower(root, self.fail)
+                session.start(camera)
+                self.assertEqual(mode.read_text(), "none\n")
+                self.assertEqual(json.loads(session.lease.read_text())[interval_power.USB_LEASE], "peripheral")
+                interval_power.IntervalPower(root, self.fail).restore(camera)
+                self.assertEqual(mode.read_text(), "peripheral\n")
+                self.assertFalse(session.lease.exists())
+
+                session.start(camera)
+                mode.write_text("host\n")
+                session.restore(camera)
+                self.assertEqual(mode.read_text(), "host\n")
+
+    def test_usb_pause_preserves_mtp_or_disconnected_usb(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            mode, online = root / "mode", root / "online"
+            mode.write_text("peripheral\n")
+            (root / "f1").symlink_to("../functions/ffs.adb")
+            with (patch.object(interval_power, "USB_MODE", mode),
+                  patch.object(interval_power, "USB_ONLINE", online),
+                  patch.object(interval_power, "USB_CONFIG", root)):
+                session = interval_power.IntervalPower(root, self.fail)
+                online.write_text("0\n")
+                session.pause_usb({})
+                self.assertEqual(mode.read_text(), "peripheral\n")
+                online.write_text("1\n")
+                (root / "f2").symlink_to("../functions/ffs.mtp")
+                session.pause_usb({})
+                self.assertEqual(mode.read_text(), "peripheral\n")
+                self.assertFalse(session.lease.exists())

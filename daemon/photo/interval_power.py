@@ -21,6 +21,11 @@ WIFI_FLAGS = Path("/sys/class/net/wlan0/flags")
 RFKILL = Path("/sys/class/rfkill")
 WIFI_NAMES = {"phy0", "brcmfmac-wifi"}
 RECORDING_LEASE = "native-audio"
+USB_MODE = Path("/sys/devices/platform/soc/a600000.ssusb/mode")
+USB_ONLINE = Path("/sys/class/power_supply/usb/online")
+USB_CONFIG = Path("/sys/kernel/config/usb_gadget/g1/configs/c.1")
+USB_CHARGING_FUNCTIONS = {"ffs.adb", "ffs.bulk", "ffs.bulk1", "ffs.bulk4", "ffs.bulk5"}
+USB_LEASE = "usb-mode"
 CAMERA_RUNTIME = Path("/run/magicaction5-photo")
 START_BEFORE_SHOT = 1.8
 MIN_OFF_TIME = 5.0
@@ -149,7 +154,7 @@ class IntervalPreview:
 
 
 class IntervalPower:
-    """Suspend display, idle Wi-Fi and microphone for the whole session."""
+    """Suspend display, idle Wi-Fi, microphone and USB data for the whole session."""
 
     def __init__(self, runtime, log):
         self.lease = Path(runtime) / "interval-power.json"
@@ -196,6 +201,22 @@ class IntervalPower:
             except OSError:
                 continue
 
+    def save_lease(self, entries):
+        staged = self.lease.with_suffix(".tmp")
+        staged.write_text(json.dumps(entries))
+        staged.replace(self.lease)
+
+    def pause_usb(self, entries):
+        if USB_MODE.read_text().strip() != "peripheral" or USB_ONLINE.read_text().strip() != "1":
+            return
+        functions = {Path(os.readlink(path)).name for path in USB_CONFIG.iterdir() if path.is_symlink()}
+        # Keep storage, MTP and webcam sessions attached. Stock timelapse
+        # enters DWC3 runtime suspend by switching the charging link to none.
+        if functions and functions <= USB_CHARGING_FUNCTIONS:
+            entries[USB_LEASE] = "peripheral"
+            self.save_lease(entries)
+            USB_MODE.write_text("none\n")
+
     def start(self, camera):
         if self.lease.exists():
             return
@@ -208,9 +229,7 @@ class IntervalPower:
                 continue
         entries[RECORDING_LEASE] = "1"
         try:
-            staged = self.lease.with_suffix(".tmp")
-            staged.write_text(json.dumps(entries))
-            staged.replace(self.lease)
+            self.save_lease(entries)
             for name, off in entries.items():
                 if name != RECORDING_LEASE:
                     Path(name).write_text(off + "\n")
@@ -222,6 +241,12 @@ class IntervalPower:
             self.apply_audio(camera, True)
         except (OSError, RuntimeError) as exc:
             self.log(f"间隔拍摄录音输入暂停: {exc}")
+        try:
+            self.pause_usb(entries)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            self.log(f"间隔拍摄 USB 暂停: {exc}")
 
     def restore(self, camera):
         try:
@@ -243,6 +268,14 @@ class IntervalPower:
                 except (OSError, RuntimeError) as exc:
                     failed = True
                     self.log(f"间隔拍摄录音输入恢复: {exc}")
+                continue
+            if name == USB_LEASE and off == "peripheral":
+                try:
+                    if USB_MODE.read_text().strip() == "none":
+                        USB_MODE.write_text("peripheral\n")
+                except OSError as exc:
+                    failed = True
+                    self.log(f"间隔拍摄 USB 恢复: {exc}")
                 continue
             if allowed.get(name) != off:
                 continue

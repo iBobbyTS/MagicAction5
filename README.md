@@ -23,8 +23,8 @@
 - [ ] （整活性质的）codex同款Light, Medium, High, Extra High, Max码率GUI
 - [x] HEIC照片
 - [x] 间隔拍摄
-    - [ ] 类似延时模式里的低功耗设计（关闭屏幕、取景、无线连接之类的）
-    - [ ] “间隔拍摄”和“间隔时间”做进类似曝光调整的GUI。
+    - [x] 类似延时模式里的低功耗设计
+    - [x] “间隔拍摄”和“间隔时间”做进类似曝光调整的GUI。
 - [x] HDR照片 (苹果的 Gain Map 方案)
     - [ ] JPEG 10bit hdr照片
 - [ ] Live Photo
