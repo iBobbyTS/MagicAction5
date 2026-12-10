@@ -19,8 +19,8 @@ rate=../daemon/video/frame_rate
     -o libmagiclapse_gui.so plugin.c ui.c ui_interval.c ui_bracket.c ui_raw.c ui_video_color.c ui_video_fps.c ui_log_preview.c sha256.c -ldl
 echo "built: $(pwd)/libmagiclapse_gui.so"
 "$ZIG" cc -target aarch64-linux-gnu.2.35 -O3 -fPIC -shared \
-    -o ../daemon/libmagiclapse_dlog.so "$color/dlog_native.c" -ldl -lm -pthread
-echo "built: $(cd ../daemon && pwd)/libmagiclapse_dlog.so"
+    -o ../daemon/libmagiclapse_video_log_native.so "$color/video_log_native.c" -ldl -lm -pthread
+echo "built: $(cd ../daemon && pwd)/libmagiclapse_video_log_native.so"
 "$ZIG" cc -target aarch64-linux-gnu.2.35 -O2 -fPIC -fvisibility=hidden -shared \
     -o ../daemon/libmagiclapse_live_photo.so "$live_photo/live_photo_capture.c" "$bracket/photo_burst_capture.c" \
     "$heic/heif_direct_app.c" "$heic/heif_direct_raw.c" "$heic/heif_raw_blocks.c" "$heic/heif_burst.c" \

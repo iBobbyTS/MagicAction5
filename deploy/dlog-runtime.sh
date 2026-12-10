@@ -3,7 +3,13 @@
 set -eu
 conf=/run/systemd/system/qmmf-server.service.d/95-magic-action5-dlog.conf
 legacy=/run/systemd/system/dji_camera3.service.d/95-magic-action5-dlog.conf
-lib=/data/magiclapse/libmagiclapse_dlog.so
+lib=/data/magiclapse/libmagiclapse_video_log_native.so
+# Photo-only updates can install this script before a full deployment puts
+# the new library in place. Keep the previous preload usable in that case.
+if [ ! -e "$lib" ] && [ ! -L "$lib" ]; then
+    old_lib=/data/magiclapse/libmagiclapse_dlog.so
+    if [ -f "$old_lib" ] && [ ! -L "$old_lib" ]; then lib=$old_lib; fi
+fi
 fps_sensor=/data/magiclapse/libmagiclapse_integer_sensor.so
 fps_conf=/etc/systemd/system/qmmf-server.service.d/94-magic-action5-integer-fps.conf
 runtime=/run/magiclapse-dlog
@@ -179,6 +185,7 @@ remove_override() {
 }
 
 write_override() {
+    [ -f "$lib" ] && [ -r "$lib" ] && [ ! -L "$lib" ] || return 1
     preload="$lib:libqcom_adapter.so"
     if [ -f "$fps_conf" ] && [ -r "$fps_sensor" ]; then
         grep -qFx '# MagicAction5 integer fps' "$fps_conf"

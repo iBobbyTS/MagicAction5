@@ -224,8 +224,8 @@ adb -s "$SER" shell '
 adb -s "$SER" shell -T 'timeout 4 /usr/bin/python3 -I -B - --check-idle' < ../daemon/camera_control.py
 adb -s "$SER" shell -T '/usr/bin/python3 -I -B - --check-device' < ../daemon/photo/raw/preview_compactor.py
 gui_config check
-dlog_hash=$(shasum -a 256 ../daemon/libmagiclapse_dlog.so | cut -d' ' -f1)
-if ! adb -s "$SER" shell "sha256sum /data/magiclapse/libmagiclapse_dlog.so 2>/dev/null | grep -q '^$dlog_hash '"; then
+video_log_hash=$(shasum -a 256 ../daemon/libmagiclapse_video_log_native.so | cut -d' ' -f1)
+if ! adb -s "$SER" shell "sha256sum /data/magiclapse/libmagiclapse_video_log_native.so 2>/dev/null | grep -q '^$video_log_hash '"; then
     adb -s "$SER" shell 'test ! -e /run/magiclapse-dlog/armed && test ! -e /run/magiclapse-dlog/pending' || {
         echo 'Select a stock color before replacing the loaded recording color library' >&2
         exit 1
@@ -249,7 +249,7 @@ else
 fi
 install_payload ../daemon/libmagiclapse_integer_sensor.so /data/magiclapse/libmagiclapse_integer_sensor.so 755
 install_payload ../daemon/libmagiclapse_integer_video.so /data/magiclapse/libmagiclapse_integer_video.so 755
-install_payload ../daemon/libmagiclapse_dlog.so /data/magiclapse/libmagiclapse_dlog.so 755
+install_payload ../daemon/libmagiclapse_video_log_native.so /data/magiclapse/libmagiclapse_video_log_native.so 755
 install_payload dlog-runtime.sh /data/magiclapse/dlog-runtime.sh
 install_payload live-photo-runtime.sh /data/magiclapse/live-photo-runtime.sh
 install_payload integer-fps-runtime.sh /data/magiclapse/integer-fps-runtime.sh

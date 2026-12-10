@@ -70,12 +70,12 @@ python3 - <<'PY'
 from pathlib import Path
 import os,hashlib
 root=Path(os.environ['ROOT'])
-for rel in ['gui/libmagiclapse_gui.so', 'daemon/libmagiclapse_dlog.so',
+for rel in ['gui/libmagiclapse_gui.so', 'daemon/libmagiclapse_video_log_native.so',
             'daemon/magiclapse.py', 'daemon/camera_control.py', 'daemon/control_socket.py',
             'daemon/video/color/video_color.py', 'daemon/photo/raw/preview_compactor.py']:
     p=root/rel; print(hashlib.sha256(p.read_bytes()).hexdigest(),rel)
 PY
-adb -s "$SER" shell 'cd /data/magiclapse && sha256sum libmagiclapse_gui.so libmagiclapse_gui_front.so libmagiclapse_dlog.so magiclapse.py camera_control.py control_socket.py video/color/video_color.py preview_compactor.py'
+adb -s "$SER" shell 'cd /data/magiclapse && sha256sum libmagiclapse_gui.so libmagiclapse_gui_front.so libmagiclapse_video_log_native.so magiclapse.py camera_control.py control_socket.py video/color/video_color.py preview_compactor.py'
 adb -s "$SER" shell 'for status in /run/magiclapse-gui/status.json /run/magiclapse-gui-front/status.json /run/magiclapse/status.json; do cat "$status" && echo; done'
 ```
 

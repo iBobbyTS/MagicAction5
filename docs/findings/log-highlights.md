@@ -2,7 +2,7 @@
 
 ## 默认录像路径
 
-普通 Video Pro 4K 16:9 59.94 使用原厂 D-Log M 录像图。传感器、实时 IFE 的 WB211 和后续高光处理保持原厂调校。主录像 IPE1 在此基础上应用 D-Log 或 C-Log2 的 Gamma151 曲线及配套 CC141 色域矩阵，由原厂 HEVC Main10 编码。D-Log 和 C-Log2 曲线分别以 Pocket 4P 和 R6 Mark III 的参考白端重新归一化。双屏继续采用对应的 SDR 预览还原调校。见 [正式 Log 路径](../../daemon/video/color/dlog_native.c)。
+普通 Video Pro 4K 16:9 59.94 使用原厂 D-Log M 录像图。传感器、实时 IFE 的 WB211 和后续高光处理保持原厂调校。主录像 IPE1 在此基础上应用 D-Log 或 C-Log2 的 Gamma151 曲线及配套 CC141 色域矩阵，由原厂 HEVC Main10 编码。D-Log 和 C-Log2 曲线分别以 Pocket 4P 和 R6 Mark III 的参考白端重新归一化。双屏继续采用对应的 SDR 预览还原调校。见 [正式 Log 路径](../../daemon/video/color/video_log_native.c)。
 
 ## 高光实验的保留条件
 
