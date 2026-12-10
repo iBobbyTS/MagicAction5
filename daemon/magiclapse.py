@@ -27,9 +27,9 @@ if __package__:
         ENABLE as LIVE_ENABLE, FAILED as LIVE_FAILED, HEIC_ENCODING, WARM as LIVE_WARM,
         enable_live_photo, live_photo_ready, watch_live_photos,
     )
-    from .photo.raw.selection import confirm_computational_raw, select_computational_raw
+    from .photo.raw.selection import confirm_raw_only, select_raw_only
     from .photo.session import PhotoSession, read_burst_selection
-    from .video.color.video_color import select_dlog_color
+    from .video.color.video_color import select_video_color
     from .video.frame_rate.integer_fps_profiles import RUNTIME as FPS_RUNTIME, integer_mode_selected, select_video_rate_mode
 else:
     # The service uses -I. Resolve sibling modules from its installed directory.
@@ -43,9 +43,9 @@ else:
         ENABLE as LIVE_ENABLE, FAILED as LIVE_FAILED, HEIC_ENCODING, WARM as LIVE_WARM,
         enable_live_photo, live_photo_ready, watch_live_photos,
     )
-    from photo.raw.selection import confirm_computational_raw, select_computational_raw
+    from photo.raw.selection import confirm_raw_only, select_raw_only
     from photo.session import PhotoSession, read_burst_selection
-    from video.color.video_color import select_dlog_color
+    from video.color.video_color import select_video_color
     from video.frame_rate.integer_fps_profiles import RUNTIME as FPS_RUNTIME, integer_mode_selected, select_video_rate_mode
 
 
@@ -288,9 +288,9 @@ def run(control_sock):
                         if cam.burst_parameters() != (0, 1):
                             raise RuntimeError("当前连拍档位下计算摄影不可用")
                         try:
-                            confirm_computational_raw(cam)
+                            confirm_raw_only(cam)
                         except RuntimeError:
-                            select_computational_raw(cam)
+                            select_raw_only(cam)
                         run_bracket(cam, bracket_progress)
                         bracket["bracket_result"] = 1
                     except (OSError, RuntimeError, ValueError) as exc:
@@ -323,7 +323,7 @@ def run(control_sock):
             try:
                 if cam.connect():
                     selection = cmd[5:] if cmd.startswith("dlog ") else "toggle"
-                    select_dlog_color(cam, selection, CFG_DIR)
+                    select_video_color(cam, selection, CFG_DIR)
             except (OSError, ValueError, RuntimeError) as exc:
                 log("%s: %s" % (cmd, exc))
             finally:

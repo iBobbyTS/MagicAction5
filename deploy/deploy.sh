@@ -1,12 +1,13 @@
 #!/bin/bash
 # 部署全套到相机（ADB serial 固定，切勿指到 Pocket 4P）
-# 用法: ./deploy.sh [serial] [--rear-gui-only|--live-photo-only]，默认 123456789ABCDEF
+# 用法: ./deploy.sh [serial] [--rear-gui-only|--photo-runtime-only]，默认 123456789ABCDEF
 set -eo pipefail
 cd "$(dirname "$0")"
 SER="${1:-123456789ABCDEF}"
 MODE="${2:-}"
-if [ "$#" -gt 2 ] || { [ -n "$MODE" ] && [ "$MODE" != --rear-gui-only ] && [ "$MODE" != --live-photo-only ]; }; then
-    echo "usage: $0 [serial] [--rear-gui-only|--live-photo-only]" >&2
+if [ "$MODE" = --live-photo-only ]; then MODE=--photo-runtime-only; fi
+if [ "$#" -gt 2 ] || { [ -n "$MODE" ] && [ "$MODE" != --rear-gui-only ] && [ "$MODE" != --photo-runtime-only ]; }; then
+    echo "usage: $0 [serial] [--rear-gui-only|--photo-runtime-only]" >&2
     exit 2
 fi
 adb -s "$SER" get-state >/dev/null
@@ -31,9 +32,19 @@ gui_config() {
     adb -s "$SER" shell -T "/usr/bin/python3 -I -B - $1" < gui-config.py
 }
 
-update_live_photo() {
-    local source=../daemon/libmagiclapse_live_photo.so live=/data/magiclapse/libmagiclapse_live_photo.so
-    local sensor_source=../daemon/libmagiclapse_integer_sensor.so sensor=/data/magiclapse/libmagiclapse_integer_sensor.so
+# Existing systemd overrides and loaded mappings keep their original paths.
+# A fresh installation uses the names matching the host build artifacts.
+photo_app=/data/magiclapse/libmagiclapse_photo_app.so
+qmmf_capture=/data/magiclapse/libmagiclapse_qmmf_capture.so
+if adb -s "$SER" shell 'test -f /data/magiclapse/libmagiclapse_live_photo.so && test ! -L /data/magiclapse/libmagiclapse_live_photo.so'; then
+    photo_app=/data/magiclapse/libmagiclapse_live_photo.so
+fi
+if adb -s "$SER" shell 'test -f /data/magiclapse/libmagiclapse_integer_sensor.so && test ! -L /data/magiclapse/libmagiclapse_integer_sensor.so'; then
+    qmmf_capture=/data/magiclapse/libmagiclapse_integer_sensor.so
+fi
+update_photo_runtime() {
+    local source=../daemon/libmagiclapse_photo_app.so live="$photo_app"
+    local sensor_source=../daemon/libmagiclapse_qmmf_capture.so sensor="$qmmf_capture"
     local checksum sensor_checksum replace_sensor=0
     checksum=$(shasum -a 256 "$source" | cut -d' ' -f1)
     sensor_checksum=$(shasum -a 256 "$sensor_source" | cut -d' ' -f1)
@@ -51,7 +62,7 @@ update_live_photo() {
     if [ "$replace_sensor" = 1 ]; then
         install_payload "$sensor_source" "$sensor.candidate" 755
     fi
-    adb -s "$SER" shell -T "sh -s -- $replace_sensor" < live-photo-update.sh
+    adb -s "$SER" shell -T "sh -s -- $replace_sensor" < photo-runtime-update.sh
 }
 
 install_capture_daemon() {
@@ -67,7 +78,7 @@ install_capture_daemon() {
     '
     for relative in camera_control.py control_socket.py \
         photo/interval.py photo/media.py photo/preview.py photo/resources.py photo/session.py photo/settings.py \
-        photo/bracket/photo_bracket.py photo/heic/heif_dng.py photo/heic/heif_service.py \
+        photo/bracket/photo_bracket.py photo/bracket/burst_profiles.py photo/heic/heif_dng.py photo/heic/heif_service.py \
         photo/live_photo/live_photo_pair.py photo/live_photo/live_photo_service.py \
         photo/raw/preview_compactor.py photo/raw/selection.py \
         video/color/video_color.py video/frame_rate/integer_fps_profiles.py; do
@@ -75,7 +86,6 @@ install_capture_daemon() {
     done
     install_payload ../daemon/photo/heic/heif_grid.py "$root/heif_grid.py"
     install_payload ../daemon/photo/raw/preview_compactor.py "$root/preview_compactor.py"
-    install_payload ../daemon/video/frame_rate/integer_fps_profiles.py "$root/integer_fps_profiles.py"
     install_payload ../daemon/magiclapse.py "$root/magiclapse.py"
 }
 
@@ -98,7 +108,7 @@ clear_standby_debug_bit() {
     printf -v after '0x%x' "$((value & ~0x40000))"
     adb -s "$SER" shell "[ \"\$(getprop '$property')\" = '$before' ] &&
         setprop '$property' '$after' && [ \"\$(getprop '$property')\" = '$after' ]"
-    dlog_start_mode=refresh
+    video_log_start_mode=refresh
     printf 'Standby debug bit cleared (%s → %s)\n' "$before" "$after"
 }
 
@@ -180,14 +190,14 @@ reload_rear_gui() {
 
 echo "== 1/5 build GUI and recording color profiles"
 ( cd ../gui && ./build.sh )
-if [ "$MODE" = --live-photo-only ]; then
-    adb -s "$SER" shell -T 'sh -s preflight' < dlog-runtime.sh
-    adb -s "$SER" shell 'test ! -L /data/magiclapse && test -f /data/magiclapse/libmagiclapse_live_photo.so'
+if [ "$MODE" = --photo-runtime-only ]; then
+    adb -s "$SER" shell -T 'sh -s preflight' < video-log-runtime.sh
+    adb -s "$SER" shell "test ! -L /data/magiclapse && test -f '$photo_app'"
     install_capture_daemon
     install_payload ../daemon/libmagiclapse_heif.so /data/magiclapse/libmagiclapse_heif.so 755
     install_payload ../daemon/magiclapse-live-mux /data/magiclapse/magiclapse-live-mux 755
-    install_payload dlog-runtime.sh /data/magiclapse/dlog-runtime.sh
-    update_live_photo
+    install_payload video-log-runtime.sh /data/magiclapse/dlog-runtime.sh
+    update_photo_runtime
     adb -s "$SER" shell 'systemctl try-restart magiclapse-preview.service magiclapse.service'
     exit 0
 fi
@@ -203,7 +213,7 @@ if [ "$MODE" = --rear-gui-only ]; then
 fi
 
 echo "== 2/5 check firmware, idle camera, and original GUI configurations"
-adb -s "$SER" shell -T 'sh -s preflight' < dlog-runtime.sh
+adb -s "$SER" shell -T 'sh -s preflight' < video-log-runtime.sh
 adb -s "$SER" shell 'test ! -e /run/magiclapse-native-heif/shutter' || {
     echo 'Wait for the current HEIC photo to finish writing' >&2
     exit 1
@@ -231,7 +241,7 @@ if ! adb -s "$SER" shell "sha256sum /data/magiclapse/libmagiclapse_video_log_nat
         exit 1
     }
 fi
-dlog_start_mode=start
+video_log_start_mode=start
 clear_standby_debug_bit
 
 echo "== 3/5 install both GUI plugins and camera services"
@@ -239,19 +249,20 @@ adb -s "$SER" shell 'test ! -L /data/magiclapse && mkdir -p /data/magiclapse /da
 install_payload ../gui/libmagiclapse_gui.so /data/magiclapse/libmagiclapse_gui.so 755
 install_payload ../gui/libmagiclapse_gui.so /data/magiclapse/libmagiclapse_gui_front.so 755
 install_capture_daemon
+install_payload ../daemon/video/frame_rate/integer_fps_profiles.py /data/magiclapse/integer_fps_profiles.py
 install_payload ../daemon/magiclapse-live-mux /data/magiclapse/magiclapse-live-mux 755
 install_payload ../daemon/libmagiclapse_heif.so /data/magiclapse/libmagiclapse_heif.so 755
 if adb -s "$SER" shell 'pid=$(systemctl show -P MainPID dji_camera3.service) &&
     test "$pid" -gt 1 && test "$(cat /run/magiclapse-photo/live.pid 2>/dev/null)" = "$pid"'; then
-    update_live_photo
+    update_photo_runtime
 else
-    install_payload ../daemon/libmagiclapse_live_photo.so /data/magiclapse/libmagiclapse_live_photo.so 755
+    install_payload ../daemon/libmagiclapse_photo_app.so "$photo_app" 755
 fi
-install_payload ../daemon/libmagiclapse_integer_sensor.so /data/magiclapse/libmagiclapse_integer_sensor.so 755
+install_payload ../daemon/libmagiclapse_qmmf_capture.so "$qmmf_capture" 755
 install_payload ../daemon/libmagiclapse_integer_video.so /data/magiclapse/libmagiclapse_integer_video.so 755
 install_payload ../daemon/libmagiclapse_video_log_native.so /data/magiclapse/libmagiclapse_video_log_native.so 755
-install_payload dlog-runtime.sh /data/magiclapse/dlog-runtime.sh
-install_payload live-photo-runtime.sh /data/magiclapse/live-photo-runtime.sh
+install_payload video-log-runtime.sh /data/magiclapse/dlog-runtime.sh
+install_payload photo-app-runtime.sh /data/magiclapse/live-photo-runtime.sh
 install_payload integer-fps-runtime.sh /data/magiclapse/integer-fps-runtime.sh
 install_payload ../daemon/magiclapse.service /etc/systemd/system/magiclapse.service
 install_payload ../daemon/magiclapse-preview.service /etc/systemd/system/magiclapse-preview.service
@@ -264,7 +275,7 @@ adb -s "$SER" shell 'systemctl daemon-reload &&
 adb -s "$SER" shell 'set -e; umask 077; p=/data/magiclapse/preview-compaction.enabled;
     test ! -L "$p"; if [ -e "$p" ]; then test -f "$p"; else : > "$p"; fi;
     systemctl restart magiclapse-preview.service; systemctl is-active --quiet magiclapse-preview.service'
-adb -s "$SER" shell "sh /data/magiclapse/dlog-runtime.sh $dlog_start_mode"
+adb -s "$SER" shell "sh /data/magiclapse/dlog-runtime.sh $video_log_start_mode"
 adb -s "$SER" shell 'sh /data/magiclapse/live-photo-runtime.sh start'
 adb -s "$SER" shell 'sh /data/magiclapse/integer-fps-runtime.sh start'
 adb -s "$SER" shell 'set -e

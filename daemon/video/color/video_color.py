@@ -8,14 +8,14 @@ if __package__:
 else:
     from integer_fps_profiles import integer_mode_selected, video_rate_variant
 
-DLOG_RUN = "/run/magiclapse-dlog"
-DLOG_FORMAT = bytes.fromhex("1006000000")
-DLOG_SOURCE = (61, DLOG_FORMAT)
-_LOG_CARRIER_FORMATS = (DLOG_FORMAT, video_rate_variant(DLOG_FORMAT, True))
+VIDEO_LOG_RUNTIME = "/run/magiclapse-dlog"
+LOG_CARRIER_FORMAT = bytes.fromhex("1006000000")
+LOG_CARRIER = (61, LOG_CARRIER_FORMAT)
+_LOG_CARRIER_FORMATS = (LOG_CARRIER_FORMAT, video_rate_variant(LOG_CARRIER_FORMAT, True))
 STOCK_VIDEO_COLORS = (0, 60, 61, 63)
 
 
-def read_dlog_selection(path):
+def read_video_color_selection(path):
     try:
         with open(path) as f:
             value = json.load(f)
@@ -31,12 +31,12 @@ def read_dlog_selection(path):
     if type(color) is not int or color not in STOCK_VIDEO_COLORS or not isinstance(format_hex, str):
         raise ValueError("Invalid saved video color")
     video_format = bytes.fromhex(format_hex)
-    if len(video_format) != len(DLOG_FORMAT):
+    if len(video_format) != len(LOG_CARRIER_FORMAT):
         raise ValueError("Invalid saved video color")
     return profile, color, video_format.hex()
 
 
-def save_dlog_selection(path, selection):
+def save_video_color_selection(path, selection):
     if selection is None:
         try:
             os.unlink(path)
@@ -56,19 +56,19 @@ def save_dlog_selection(path, selection):
                 os.unlink(staged)
 
 
-def select_dlog_color(camera, selection, config_dir):
-    ready = os.path.join(DLOG_RUN, "ready")
-    armed = os.path.join(DLOG_RUN, "armed")
+def select_video_color(camera, selection, config_dir):
+    ready = os.path.join(VIDEO_LOG_RUNTIME, "ready")
+    armed = os.path.join(VIDEO_LOG_RUNTIME, "armed")
     saved_path = os.path.join(config_dir, "dlog-selection.json")
     with open(ready) as f:
         pid = int(f.read().strip())
     if pid <= 1 or os.readlink(f"/proc/{pid}/exe") != "/usr/bin/qmmf-server":
         raise RuntimeError("D-Log recorder unavailable")
     before = camera.video_settings()
-    previous = read_dlog_selection(armed)
-    saved = read_dlog_selection(saved_path)
+    previous = read_video_color_selection(armed)
+    saved = read_video_color_selection(saved_path)
     integer = integer_mode_selected()
-    active = previous is not None and before[0] == DLOG_SOURCE[0] and before[1] in _LOG_CARRIER_FORMATS
+    active = previous is not None and before[0] == LOG_CARRIER[0] and before[1] in _LOG_CARRIER_FORMATS
     if selection == "toggle":  # 已安装旧版 GUI 仍可使用
         selection = str(previous[1]) if active else "on"
     if selection == "restore":
@@ -80,9 +80,9 @@ def select_dlog_color(camera, selection, config_dir):
         restore = previous[1:] if active else (before[0], before[1].hex())
 
     if selection in ("on", "clog2"):
-        after = (DLOG_SOURCE[0], video_rate_variant(DLOG_SOURCE[1], integer))
+        after = (LOG_CARRIER[0], video_rate_variant(LOG_CARRIER[1], integer))
         desired = (selection, *restore)
-        if selection == "clog2" and not os.path.isfile(os.path.join(DLOG_RUN, "clog2-ready")):
+        if selection == "clog2" and not os.path.isfile(os.path.join(VIDEO_LOG_RUNTIME, "clog2-ready")):
             raise RuntimeError("C-Log2 recorder unavailable")
         # An unchanged carrier only updates the profile markers.
         if after != before:
@@ -102,14 +102,14 @@ def select_dlog_color(camera, selection, config_dir):
         if after != before:
             camera.set_video_settings(*after)
         if saved != desired:
-            save_dlog_selection(saved_path, desired)
+            save_video_color_selection(saved_path, desired)
             saved_changed = True
         if previous != desired:
-            save_dlog_selection(armed, desired)
+            save_video_color_selection(armed, desired)
     except Exception:
         try:
             if saved_changed:
-                save_dlog_selection(saved_path, saved)
+                save_video_color_selection(saved_path, saved)
         finally:
             if after != before:
                 camera.set_video_settings(*before)

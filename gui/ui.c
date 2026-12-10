@@ -241,7 +241,7 @@ int ml_ui_prepare(int front_only) {
         ew.front_param_icon_class=dlsym(RTLD_DEFAULT,"__vmt_LiveviewImageSettingIcon");
     }
     prepare_parameter_options();
-    prepare_dlog_list();
+    prepare_video_color_list();
     prepare_raw_format();
     prepare_param_style();
     return 0;
@@ -264,7 +264,7 @@ void *find(void *type) {int budget=4096;return find_group(root_object,type,0,&bu
 
 static void inspect_param(int32_t *changed) {
     void *p=find(ew.pannel_class);
-    update_dlog_color_card(p,changed);
+    update_video_color_card(p,changed);
     int visible=p && (int_at(p,VIEW_FLAGS)&FLAG_VISIBLE);
     int profile=fps_video_profile();
     static int prior_profile=-1;
@@ -341,8 +341,8 @@ void ml_ui_tick(void *context,int32_t *changed) {
         if(root!=root_object) {
             disarm_raw_format();
             unhook_format_button();
-            update_dlog_option(NULL,changed);
-            update_dlog_color_card(NULL,changed);
+            update_video_color_option(NULL,changed);
+            update_video_color_card(NULL,changed);
             update_capture_badge(NULL,changed);
             drop_param_cards(0);
             root_object=root;
@@ -358,7 +358,7 @@ void ml_ui_tick(void *context,int32_t *changed) {
             atomic_store(&ml_status.root_width,r.x2-r.x1);
             atomic_store(&ml_status.root_height,r.y2-r.y1);
             inspect_param(changed);
-            update_dlog_option(root,changed);
+            update_video_color_option(root,changed);
             void *liveview=NULL;
             if(atomic_load(&ml_status.param_config_ready) && !atomic_load(&ml_status.photo_mode))
                 liveview=find(ew.liveview_class);
@@ -368,8 +368,8 @@ void ml_ui_tick(void *context,int32_t *changed) {
         refresh_param_toggle(changed);
         return; /* 前屏不挂快门、不使用后屏调试手势。 */
     }
-    if(!root) {disarm_raw_format();unhook_format_button();update_dlog_option(NULL,changed);update_dlog_color_card(NULL,changed);return;}
-    if(root_object && root!=root_object) {disarm_raw_format();unhook_format_button();update_dlog_color_card(NULL,changed);hide_panel();}
+    if(!root) {disarm_raw_format();unhook_format_button();update_video_color_option(NULL,changed);update_video_color_card(NULL,changed);return;}
+    if(root_object && root!=root_object) {disarm_raw_format();unhook_format_button();update_video_color_card(NULL,changed);hide_panel();}
     root_object=root;
     uint32_t now=ew.ticks();
     if(!last_scan || now-last_scan>=50) {
@@ -381,7 +381,7 @@ void ml_ui_tick(void *context,int32_t *changed) {
         atomic_store(&ml_status.root_height,r.y2-r.y1);
         inspect_menu(page,control);inspect_param(changed);last_scan=now;
         update_capture_badge(liveview,changed);
-        update_dlog_option(root,changed);
+        update_video_color_option(root,changed);
     }
     if(gesture.active) {
         uint32_t elapsed=now-gesture.start;

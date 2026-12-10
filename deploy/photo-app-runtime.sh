@@ -1,12 +1,15 @@
 #!/bin/sh
-# The Live Photo injector observes the stock still viewfinder in dji_camera3.
+# Install the native still-photo hooks in dji_camera3.
 set -eu
 mode=${1:-start}
 unit=dji_camera3.service
 dir=/etc/systemd/system/$unit.d
 conf=$dir/96-magic-action5-live-photo.conf
 marker='# MagicAction5 Live Photo'
-lib=/data/magiclapse/libmagiclapse_live_photo.so
+lib="/data/magiclapse/libmagiclapse_photo_app.so"
+if [ -f "/data/magiclapse/libmagiclapse_live_photo.so" ] && [ ! -L "/data/magiclapse/libmagiclapse_live_photo.so" ]; then
+    lib="/data/magiclapse/libmagiclapse_live_photo.so"
+fi
 runtime=/run/magiclapse-photo
 timer=magiclapse-live-photo-restore
 original=libdcam_hook.so:libqcom_adapter.so:libdcam_prod_hook.so

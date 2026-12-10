@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from daemon.photo.bracket import burst_profiles as burst
 from daemon.video.frame_rate import integer_fps_profiles as fps
 
 
@@ -33,6 +34,39 @@ def factory_settings():
 
 
 class IntegerVideoFormatTest(unittest.TestCase):
+    def test_shared_settings_receipt_changes_when_photo_burst_profile_changes(self):
+        with patch.object(fps, "burst_profile_digest", side_effect=["old", "new", "new"]):
+            old = fps.settings_source(True)
+            updated = fps.settings_source(True)
+            disabled = fps.settings_source(False)
+        self.assertEqual(old.split(":")[1:], ["old", "1"])
+        self.assertEqual(updated.split(":")[1:], ["new", "1"])
+        self.assertEqual(disabled.split(":")[1:], ["new", "0"])
+
+    def test_photo_profile_round_trip_only_changes_middle_size(self):
+        def size(key):
+            return {"node_key": key + ";", "time_limited_burst_param": {
+                "nodes": [{"node_key": burst.BURST_FIVE + ";factory"}],
+                "cur_node": "0000000001;factory",
+            }}
+
+        middle = [size("0300") for _ in range(3)]
+        large = size("0400")
+        branch = {"node_key": "00;", "advance_mode": {"nodes": [
+            {"p_storage_format": {"nodes": [{"p_size": {"nodes": [*middle, large]}}]}},
+        ]}}
+        still = {"node_key": "05;", "custom_id": {"nodes": [
+            {"node_key": "00;", "camdev": {"nodes": [branch]}},
+        ]}}
+        settings = {"topmode": {"nodes": [still]}}
+        original = copy.deepcopy(settings)
+        burst.configure_middle_burst(settings, True)
+        for node in middle:
+            self.assertIn(burst.BURST_THREE, node["time_limited_burst_param"]["nodes"][0]["node_key"])
+        self.assertNotIn(burst.BURST_THREE, large["time_limited_burst_param"]["nodes"][0]["node_key"])
+        burst.configure_middle_burst(settings, False)
+        self.assertEqual(settings, original)
+
     def test_rollback_starts_services_even_if_restore_fails_after_stop(self):
         script = (Path(__file__).resolve().parents[1] / "deploy/integer-fps-runtime.sh").read_text()
         # All device commands are replaced. The overrides are reported as present.

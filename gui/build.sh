@@ -22,12 +22,12 @@ echo "built: $(pwd)/libmagiclapse_gui.so"
     -o ../daemon/libmagiclapse_video_log_native.so "$color/video_log_native.c" -ldl -lm -pthread
 echo "built: $(cd ../daemon && pwd)/libmagiclapse_video_log_native.so"
 "$ZIG" cc -target aarch64-linux-gnu.2.35 -O2 -fPIC -fvisibility=hidden -shared \
-    -o ../daemon/libmagiclapse_live_photo.so "$live_photo/live_photo_capture.c" "$bracket/photo_burst_capture.c" \
+    -o ../daemon/libmagiclapse_photo_app.so "$live_photo/live_photo_capture.c" "$bracket/photo_burst_capture.c" \
     "$heic/heif_direct_app.c" "$heic/heif_direct_raw.c" "$heic/heif_raw_blocks.c" "$heic/heif_burst.c" \
     "$bracket/photo_burst_meter.c" "$photo/photo_preview_drain.c" \
     "$photo/photo_preview_perf.c" "$photo/photo_preview_perf.S" "$heic/heif_shutter.c" \
     "$live_photo/live_photo_cache.c" "$live_photo/live_photo_codec.c" -ldl -pthread
-echo "built: $(cd ../daemon && pwd)/libmagiclapse_live_photo.so"
+echo "built: $(cd ../daemon && pwd)/libmagiclapse_photo_app.so"
 "$ZIG" cc -target aarch64-linux-gnu.2.35 -O2 \
     -o ../daemon/magiclapse-live-mux "$live_photo/live_photo_mux.c" "$live_photo/live_photo_movie.c" -ldl
 echo "built: $(cd ../daemon && pwd)/magiclapse-live-mux"
@@ -36,7 +36,7 @@ echo "built: $(cd ../daemon && pwd)/magiclapse-live-mux"
     "$heic/heif_hdr.c" -ldl -lm
 echo "built: $(cd ../daemon && pwd)/libmagiclapse_heif.so"
 "$ZIG" cc -target aarch64-linux-gnu.2.35 -O2 -fPIC -fvisibility=hidden -shared \
-    -o ../daemon/libmagiclapse_integer_sensor.so "$rate/integer_fps_sensor.c" "$heic/heif_native_capture.c" \
+    -o ../daemon/libmagiclapse_qmmf_capture.so "$rate/integer_fps_sensor.c" "$heic/heif_native_capture.c" \
     "$heic/heif_direct_qmmf.c" "$heic/heif_direct_dma.c" \
     "$heic/heif_disk_spool.c" "$heic/heif_burst.c" "$heic/heif_raw_blocks.c" "$photo/photo_preview_drain.c" -ldl -pthread
 "$ZIG" cc -target aarch64-linux-gnu.2.35 -O2 -fPIC -fvisibility=hidden -fno-omit-frame-pointer -shared \

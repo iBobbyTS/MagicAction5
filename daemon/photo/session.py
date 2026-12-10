@@ -12,7 +12,7 @@ from .live_photo.live_photo_service import (
     live_photo_ready, wait_live_photo_drained,
 )
 from .preview import prepare_photo_preview
-from .raw.selection import RAW_PREFERENCE, select_computational_raw
+from .raw.selection import RAW_PREFERENCE, select_raw_only
 from .resources import memory_available
 from .settings import settle
 
@@ -137,7 +137,7 @@ class PhotoSession:
         if enabled:
             with self.change_pipeline(camera, require_single=True):
                 exit_direct_heif_preview(camera)
-                select_computational_raw(camera)
+                select_raw_only(camera)
                 disable_native_heif()
             self.interval_enabled = self.live_requested = False
             self.heic = 0
@@ -201,7 +201,7 @@ class PhotoSession:
             else:
                 disable_native_heif()
                 if selected == 2:
-                    select_computational_raw(camera)
+                    select_raw_only(camera)
                 else:
                     settle(camera, camera.picture_storage_format, camera.set_picture_storage_format, storage)
             refresh_native_heif_preview(camera)

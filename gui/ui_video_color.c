@@ -34,11 +34,11 @@ static struct {
     void *page,*list,*model;
     int stock_count,custom_count,last_active,pending;
     uint32_t since;
-} dlog_list;
-static void *dlog_color_button,*dlog_color_text;
-static int dlog_card_profile;
+} video_color_list;
+static void *video_color_button,*video_color_text;
+static int video_color_card_profile;
 
-void prepare_dlog_list(void) {
+void prepare_video_color_list(void) {
 #define COLOR_SYMBOL(field,name) do {void *symbol=dlsym(RTLD_DEFAULT,name); if(!symbol)return; memcpy(&color_ew.field,&symbol,sizeof(symbol));} while(0)
     COLOR_SYMBOL(page_class,"__vmt_ImageSettingColorModePage");
     COLOR_SYMBOL(smart_class,"__vmt_ImageSettingSmartList");
@@ -76,15 +76,15 @@ static int color_slot_is(void *object,size_t offset,void *self,void (*method)(vo
 
 /* Use the native row's load callback to apply its layout, font and scrolling
    properties. The final stock index supplies the template for both custom rows. */
-static void dlog_load_row(void *self,void *sender) {
+static void video_color_load_row(void *self,void *sender) {
     int loading=int_at(self,SMART_LOADING_INDEX);
     int padding=int_at(self,SMART_PADDING)/2;
-    int custom=loading-padding-dlog_list.stock_count;
-    if(self!=dlog_list.list || custom<0 || custom>=dlog_list.custom_count) {
+    int custom=loading-padding-video_color_list.stock_count;
+    if(self!=video_color_list.list || custom<0 || custom>=video_color_list.custom_count) {
         color_ew.load(self,sender);
         return;
     }
-    int template_index=dlog_list.stock_count+padding-1;
+    int template_index=video_color_list.stock_count+padding-1;
     memcpy((char *)self+SMART_LOADING_INDEX,&template_index,sizeof(template_index));
     color_ew.load(self,sender);
     memcpy((char *)self+SMART_LOADING_INDEX,&loading,sizeof(loading));
@@ -110,17 +110,17 @@ static int stock_color_code(int value) {
 }
 
 static int stock_color_index(void) {
-    int index=color_ew.index(dlog_list.model);
-    return index>=0 && index<dlog_list.stock_count?index:-1;
+    int index=color_ew.index(video_color_list.model);
+    return index>=0 && index<video_color_list.stock_count?index:-1;
 }
 
-static int dlog_is_selected(int index) {
-    if(index>=0 && color_ew.value(dlog_list.model,index)==COLOR_DLOG_M_VALUE)
-        return atomic_load(&ml_status.dlog_active);
+static int video_color_is_selected(int index) {
+    if(index>=0 && color_ew.value(video_color_list.model,index)==COLOR_DLOG_M_VALUE)
+        return atomic_load(&ml_status.video_color_active);
     return ML_COLOR_STOCK;
 }
 
-static void *dlog_carrier_model(void) {
+static void *video_color_carrier_model(void) {
     if(!parameter_ew.ready || !color_ew.ready)return NULL;
     void *metadata=parameter_ew.auto_object(parameter_ew.metadata_auto,parameter_ew.metadata_class);
     if(!metadata)return NULL;
@@ -131,10 +131,10 @@ static void *dlog_carrier_model(void) {
     return model;
 }
 
-static void *find_dlog_color_card(void *panel,int profile) {
+static void *find_video_color_card(void *panel,int profile) {
     if(!panel || !(int_at(panel,VIEW_FLAGS)&FLAG_VISIBLE) || !color_ew.ready
        || !profile || !color_ew.video(NULL) || !color_ew.pro(NULL))return NULL;
-    void *model=dlog_carrier_model();
+    void *model=video_color_carrier_model();
     if(!model)return NULL;
     int count=int_at(panel,PARAM_NATIVE_COUNT);
     for(int i=0;i<count && i<16;i++) {
@@ -145,21 +145,21 @@ static void *find_dlog_color_card(void *panel,int profile) {
     return NULL;
 }
 
-void update_dlog_color_card(void *panel,int32_t *changed) {
-    int profile=atomic_load(&ml_status.dlog_active);
-    void *button=find_dlog_color_card(panel,profile);
-    if(button!=dlog_color_button) {
-        if(dlog_color_button) {
-            void *view=(char *)dlog_color_button+DTBTN_VALUE;
-            if(dlog_color_text && pointer_at(view,ADV_TEXT_FORMAT_STRING)==dlog_color_text) {
-                parameter_ew.update(dlog_color_button);
+void update_video_color_card(void *panel,int32_t *changed) {
+    int profile=atomic_load(&ml_status.video_color_active);
+    void *button=find_video_color_card(panel,profile);
+    if(button!=video_color_button) {
+        if(video_color_button) {
+            void *view=(char *)video_color_button+DTBTN_VALUE;
+            if(video_color_text && pointer_at(view,ADV_TEXT_FORMAT_STRING)==video_color_text) {
+                parameter_ew.update(video_color_button);
                 if(changed)*changed=1;
             }
-            ew.unlock(dlog_color_button);
+            ew.unlock(video_color_button);
         }
-        dlog_color_button=button;
-        dlog_color_text=NULL;
-        dlog_card_profile=ML_COLOR_STOCK;
+        video_color_button=button;
+        video_color_text=NULL;
+        video_color_card_profile=ML_COLOR_STOCK;
         if(button)ew.lock(button);
     }
     if(button) {
@@ -167,49 +167,49 @@ void update_dlog_color_card(void *panel,int32_t *changed) {
         void *before=pointer_at(view,ADV_TEXT_FORMAT_STRING);
         /* Stock refreshes can repopulate this field with D-Log M. Preserve the
            stock 10-bit icon and leave the choice model and touch slot intact. */
-        if(profile!=dlog_card_profile || !dlog_color_text || before!=dlog_color_text) {
+        if(profile!=video_color_card_profile || !video_color_text || before!=video_color_text) {
             parameter_ew.label(view,string(profile==ML_COLOR_CLOG2?"C-Log2{img0}":"D-Log{img0}"));
-            dlog_color_text=pointer_at(view,ADV_TEXT_FORMAT_STRING);
-            dlog_card_profile=profile;
-            if(changed && before!=dlog_color_text)*changed=1;
+            video_color_text=pointer_at(view,ADV_TEXT_FORMAT_STRING);
+            video_color_card_profile=profile;
+            if(changed && before!=video_color_text)*changed=1;
         }
     }
 }
 
 /* Return zero when the native picker can apply the stock option itself. */
-static int dlog_apply_index(int index,int confirming) {
-    if(index<0 || index>=dlog_list.stock_count+dlog_list.custom_count)return 1;
+static int video_color_apply_index(int index,int confirming) {
+    if(index<0 || index>=video_color_list.stock_count+video_color_list.custom_count)return 1;
     int request;
-    if(index>=dlog_list.stock_count) {
-        if(!atomic_load(&ml_status.dlog_ready))return 1;
-        int profile=index-dlog_list.stock_count+ML_COLOR_DLOG;
+    if(index>=video_color_list.stock_count) {
+        if(!atomic_load(&ml_status.video_color_ready))return 1;
+        int profile=index-video_color_list.stock_count+ML_COLOR_DLOG;
         if(profile==ML_COLOR_CLOG2 && !atomic_load(&ml_status.clog2_ready))return 1;
-        if(confirming && !dlog_list.pending && profile==atomic_load(&ml_status.dlog_active)
-           && profile==dlog_is_selected(stock_color_index()))return 1;
+        if(confirming && !video_color_list.pending && profile==atomic_load(&ml_status.video_color_active)
+           && profile==video_color_is_selected(stock_color_index()))return 1;
         request=profile;
-    } else if(atomic_load(&ml_status.dlog_active) || dlog_list.pending) {
-        int color=stock_color_code(color_ew.value(dlog_list.model,index));
+    } else if(atomic_load(&ml_status.video_color_active) || video_color_list.pending) {
+        int color=stock_color_code(color_ew.value(video_color_list.model,index));
         if(color<0)return 1;
         request=-color-1;
     } else {
         return 0;
     }
-    if(confirming && request==dlog_list.pending)return 1;
-    dlog_list.pending=request;
-    dlog_list.since=ew.ticks();
+    if(confirming && request==video_color_list.pending)return 1;
+    video_color_list.pending=request;
+    video_color_list.since=ew.ticks();
     ml_request_video_color(request);
     return 1;
 }
 
-static void dlog_apply_row(void *self,void *sender) {
-    if(self==dlog_list.page && !dlog_apply_index(int_at(self,COLOR_PENDING_INDEX),0))
+static void video_color_apply_row(void *self,void *sender) {
+    if(self==video_color_list.page && !video_color_apply_index(int_at(self,COLOR_PENDING_INDEX),0))
         color_ew.apply(self,sender);
 }
 
-static void dlog_confirm_row(void *self,void *sender) {
+static void video_color_confirm_row(void *self,void *sender) {
     /* Confirm can close the page before the 500 ms stock timer fires. Submit
        the row shown in the wheel before the native close tears down its timer. */
-    if(self==dlog_list.page && dlog_apply_index(int_at(dlog_list.list,SMART_SELECTED),1)) {
+    if(self==video_color_list.page && video_color_apply_index(int_at(video_color_list.list,SMART_SELECTED),1)) {
         /* CoreTimer_restart schedules this handle directly. */
         void *timer=pointer_at(self,COLOR_APPLY_TIMER+CORE_TIMER_HANDLE);
         if(timer)color_ew.reset_timer(timer);
@@ -217,15 +217,15 @@ static void dlog_confirm_row(void *self,void *sender) {
     color_ew.confirm(self,sender);
 }
 
-static void dlog_scroll_to(int index) {
+static void video_color_scroll_to(int index) {
     if(index<0)return;
-    memcpy((char *)dlog_list.list+SMART_SELECTED,&index,sizeof(index));
-    color_ew.scroll((char *)dlog_list.list+SMART_CORE_LIST,
-                    -index*int_at(dlog_list.list,SMART_ROW_HEIGHT));
+    memcpy((char *)video_color_list.list+SMART_SELECTED,&index,sizeof(index));
+    color_ew.scroll((char *)video_color_list.list+SMART_CORE_LIST,
+                    -index*int_at(video_color_list.list,SMART_ROW_HEIGHT));
 }
 
-static void dlog_stock_option_changed(void *self,void *sender) {
-    if(self==dlog_list.list && dlog_is_selected(stock_color_index())) {
+static void video_color_stock_option_changed(void *self,void *sender) {
+    if(self==video_color_list.list && video_color_is_selected(stock_color_index())) {
         unsigned char *list=self;
         /* D-Log M can notify while the native apply timer is still waiting.
            Keep the wheel at the user's new row and let the active profile
@@ -235,38 +235,38 @@ static void dlog_stock_option_changed(void *self,void *sender) {
     color_ew.option_changed(self,sender);
 }
 
-static void detach_dlog_list(void) {
-    void *page=dlog_list.page,*list=dlog_list.list;
+static void detach_video_color_list(void) {
+    void *page=video_color_list.page,*list=video_color_list.list;
     if(!page)return;
     void *button=(char *)page+COLOR_CONFIRM_BUTTON;
-    if(color_slot_is(button,BUTTON_TOUCH_SLOT,page,dlog_confirm_row))
+    if(color_slot_is(button,BUTTON_TOUCH_SLOT,page,video_color_confirm_row))
         color_ew.set_button_touch(button,(AcSlot){page,color_ew.confirm});
-    if(color_slot_is(list,SMART_LOAD_SLOT,list,dlog_load_row))
+    if(color_slot_is(list,SMART_LOAD_SLOT,list,video_color_load_row))
         set_color_slot(list,SMART_LOAD_SLOT,list,color_ew.load);
-    if(color_slot_is(list,SMART_CHANGE_SLOT,list,dlog_stock_option_changed))
+    if(color_slot_is(list,SMART_CHANGE_SLOT,list,video_color_stock_option_changed))
         set_color_slot(list,SMART_CHANGE_SLOT,list,color_ew.option_changed);
-    if(color_slot_is(list,SMART_REFRESH_SLOT,list,dlog_stock_option_changed))
+    if(color_slot_is(list,SMART_REFRESH_SLOT,list,video_color_stock_option_changed))
         set_color_slot(list,SMART_REFRESH_SLOT,list,color_ew.option_changed);
-    if(color_slot_is(page,COLOR_APPLY_SLOT,page,dlog_apply_row)) {
+    if(color_slot_is(page,COLOR_APPLY_SLOT,page,video_color_apply_row)) {
         /* A timer already queued for the appended row may still fire. */
         int index=int_at(page,COLOR_PENDING_INDEX);
-        if(index>=dlog_list.stock_count) {
+        if(index>=video_color_list.stock_count) {
             index=stock_color_index();
             if(index<0)index=0;
             memcpy((char *)page+COLOR_PENDING_INDEX,&index,sizeof(index));
         }
         set_color_slot(page,COLOR_APPLY_SLOT,page,color_ew.apply);
     }
-    if(pointer_at(list,SMART_MODEL)==dlog_list.model
-       && int_at(list,SMART_RANGE)==dlog_list.stock_count+dlog_list.custom_count-1) {
+    if(pointer_at(list,SMART_MODEL)==video_color_list.model
+       && int_at(list,SMART_RANGE)==video_color_list.stock_count+video_color_list.custom_count-1) {
         color_ew.range(list,-1);
-        dlog_scroll_to(stock_color_index());
+        video_color_scroll_to(stock_color_index());
     }
     ew.unlock(page);
-    memset(&dlog_list,0,sizeof(dlog_list));
+    memset(&video_color_list,0,sizeof(video_color_list));
 }
 
-static int mount_dlog_list(void *page,int custom_count) {
+static int mount_video_color_list(void *page,int custom_count) {
     void *list=(char *)page+COLOR_RIGHT_LIST;
     void *button=(char *)page+COLOR_CONFIRM_BUTTON;
     void *model=pointer_at(page,COLOR_MODEL);
@@ -286,23 +286,23 @@ static int mount_dlog_list(void *page,int custom_count) {
        || int_at(list,SMART_ROW_COUNT)!=count+padding-1)return 0;
     for(int i=0;i<count;i++)if(stock_color_code(color_ew.value(model,i))<0)return 0;
     ew.lock(page);
-    dlog_list.page=page;dlog_list.list=list;dlog_list.model=model;
-    dlog_list.stock_count=count;dlog_list.custom_count=custom_count;dlog_list.last_active=-1;
-    set_color_slot(list,SMART_LOAD_SLOT,list,dlog_load_row);
-    set_color_slot(list,SMART_CHANGE_SLOT,list,dlog_stock_option_changed);
-    set_color_slot(list,SMART_REFRESH_SLOT,list,dlog_stock_option_changed);
-    set_color_slot(page,COLOR_APPLY_SLOT,page,dlog_apply_row);
-    color_ew.set_button_touch(button,(AcSlot){page,dlog_confirm_row});
+    video_color_list.page=page;video_color_list.list=list;video_color_list.model=model;
+    video_color_list.stock_count=count;video_color_list.custom_count=custom_count;video_color_list.last_active=-1;
+    set_color_slot(list,SMART_LOAD_SLOT,list,video_color_load_row);
+    set_color_slot(list,SMART_CHANGE_SLOT,list,video_color_stock_option_changed);
+    set_color_slot(list,SMART_REFRESH_SLOT,list,video_color_stock_option_changed);
+    set_color_slot(page,COLOR_APPLY_SLOT,page,video_color_apply_row);
+    color_ew.set_button_touch(button,(AcSlot){page,video_color_confirm_row});
     color_ew.range(list,count+custom_count-1);
     return 1;
 }
 
-void update_dlog_option(void *root,int32_t *changed) {
+void update_video_color_option(void *root,int32_t *changed) {
     int eligible=root && color_ew.ready && color_ew.video(NULL) && color_ew.pro(NULL);
-    atomic_store(&ml_status.dlog_eligible,eligible);
+    atomic_store(&ml_status.video_color_eligible,eligible);
     if(eligible || ml_log_preview_mode())
-        ml_sync_log_preview(eligible && dlog_carrier_model()!=NULL);
-    void *page=eligible && atomic_load(&ml_status.dlog_ready)?find(color_ew.page_class):NULL;
+        ml_sync_log_preview(eligible && video_color_carrier_model()!=NULL);
+    void *page=eligible && atomic_load(&ml_status.video_color_ready)?find(color_ew.page_class):NULL;
     if(page) {
         AcRect r=bounds_of(page);
         int width=r.x2-r.x1,height=r.y2-r.y1;
@@ -311,28 +311,28 @@ void update_dlog_option(void *root,int32_t *changed) {
         if(!(int_at(page,VIEW_FLAGS)&FLAG_VISIBLE) || !geometry)page=NULL;
     }
     int custom_count=atomic_load(&ml_status.clog2_ready)?2:1;
-    if(page!=dlog_list.page || (page && (pointer_at(page,COLOR_MODEL)!=dlog_list.model
-        || custom_count!=dlog_list.custom_count))) {
-        detach_dlog_list();
-        if(page)mount_dlog_list(page,custom_count);
-        atomic_store(&ml_status.dlog_menu,dlog_list.page!=NULL);
+    if(page!=video_color_list.page || (page && (pointer_at(page,COLOR_MODEL)!=video_color_list.model
+        || custom_count!=video_color_list.custom_count))) {
+        detach_video_color_list();
+        if(page)mount_video_color_list(page,custom_count);
+        atomic_store(&ml_status.video_color_menu,video_color_list.page!=NULL);
         if(changed)*changed=1;
     }
-    if(!dlog_list.page)return;
+    if(!video_color_list.page)return;
     int index=stock_color_index();
-    int active=dlog_is_selected(index);
-    if(dlog_list.pending) {
-        int settled=dlog_list.pending>0?active==dlog_list.pending:
-            !atomic_load(&ml_status.dlog_active) && index>=0 &&
-            stock_color_code(color_ew.value(dlog_list.model,index))==-dlog_list.pending-1;
-        if(!settled && ew.ticks()-dlog_list.since<8000)return;
-        dlog_list.pending=0;
-        dlog_list.last_active=-1;
+    int active=video_color_is_selected(index);
+    if(video_color_list.pending) {
+        int settled=video_color_list.pending>0?active==video_color_list.pending:
+            !atomic_load(&ml_status.video_color_active) && index>=0 &&
+            stock_color_code(color_ew.value(video_color_list.model,index))==-video_color_list.pending-1;
+        if(!settled && ew.ticks()-video_color_list.since<8000)return;
+        video_color_list.pending=0;
+        video_color_list.last_active=-1;
     }
-    if(active!=dlog_list.last_active) {
-        dlog_list.last_active=active;
-        dlog_scroll_to(active && active<=dlog_list.custom_count?
-                       dlog_list.stock_count+active-ML_COLOR_DLOG:index);
+    if(active!=video_color_list.last_active) {
+        video_color_list.last_active=active;
+        video_color_scroll_to(active && active<=video_color_list.custom_count?
+                       video_color_list.stock_count+active-ML_COLOR_DLOG:index);
         if(changed)*changed=1;
     }
 }

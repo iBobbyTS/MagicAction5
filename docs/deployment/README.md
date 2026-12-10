@@ -37,7 +37,9 @@ bash deploy/deploy.sh "$SER" --rear-gui-only
 
 这一分支只写入后屏插件并尝试重载后屏，写入的插件会保留在设备上。若相机是在充电引导后熄屏，脚本仅写入插件，在下次后屏 GUI 启动时加载。前屏、后台、Log 录像或双屏取景有改动时用全量部署。
 
-部件级调试还有两个入口。[D-Log 运行时脚本](../../deploy/dlog-runtime.sh)负责加载和重载已安装的相机运行时，`refresh` 会检查相机空闲，必要时重启相机服务。[RAW 预览压缩脚本](../../deploy/preview-compaction.sh)支持单独检查、首次安装和启停预览压缩服务。两者平时随全量部署处理。
+拍照运行组件可用 `bash deploy/deploy.sh "$SER" --photo-runtime-only` 单独更新。旧参数 `--live-photo-only` 仍可用。新装使用 `libmagiclapse_photo_app.so` 和 `libmagiclapse_qmmf_capture.so`。已安装的设备沿用当前服务加载的旧库路径，使快速更新和回退继续匹配同一个文件。
+
+部件级调试还有两个入口。[录像 Log 运行时脚本](../../deploy/video-log-runtime.sh)负责加载和重载已安装的相机运行时，`refresh` 会检查相机空闲，必要时重启相机服务。[RAW 预览压缩脚本](../../deploy/preview-compaction.sh)支持单独检查、首次安装和启停预览压缩服务。两者平时随全量部署处理。
 
 ### 全量部署
 

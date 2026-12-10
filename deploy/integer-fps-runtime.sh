@@ -3,7 +3,14 @@
 set -eu
 mode=${1:-start}
 root=/data/magiclapse
-sensor="$root/libmagiclapse_integer_sensor.so"
+sensor="$root/libmagiclapse_qmmf_capture.so"
+if [ -f "$root/libmagiclapse_integer_sensor.so" ] && [ ! -L "$root/libmagiclapse_integer_sensor.so" ]; then
+    sensor="$root/libmagiclapse_integer_sensor.so"
+fi
+photo_app="$root/libmagiclapse_photo_app.so"
+if [ -f "$root/libmagiclapse_live_photo.so" ] && [ ! -L "$root/libmagiclapse_live_photo.so" ]; then
+    photo_app="$root/libmagiclapse_live_photo.so"
+fi
 video="$root/libmagiclapse_integer_video.so"
 profiles="$root/integer_fps_profiles.py"
 run=/run/magiclapse-fps
@@ -80,10 +87,8 @@ native_heif_state_matches() {
 
 if [ -f "$qmmf" ] && [ -f "$camera" ] && mapped qmmf-server.service "$sensor" &&
     mapped dji_camera3.service "$video" && native_heif_state_matches; then
-    expected=$(sha256sum "$profiles" | cut -d' ' -f1)
-    burst=0
-    if [ -f "$run/computational-burst-trial" ] || [ -f "$root/native-burst.enabled" ]; then burst=1; fi
-    if [ "$(cat "$run/settings-source" 2>/dev/null || true)" = "$expected:$burst" ]; then
+    if expected=$(timeout 8 /usr/bin/python3 -I -B "$profiles" --settings-source) &&
+        [ "$(cat "$run/settings-source" 2>/dev/null || true)" = "$expected" ]; then
         exit 0
     fi
 fi
@@ -117,7 +122,7 @@ $marker
 [Service]
 ExecStartPre=/usr/bin/python3 -I -B $profiles --restore-factory-formats
 ExecStartPre=/usr/bin/python3 -I -B $profiles
-Environment="LD_PRELOAD=$video:$root/libmagiclapse_live_photo.so:libdcam_hook.so:libqcom_adapter.so:libdcam_prod_hook.so"
+Environment="LD_PRELOAD=$video:$photo_app:libdcam_hook.so:libqcom_adapter.so:libdcam_prod_hook.so"
 UNIT
 }
 

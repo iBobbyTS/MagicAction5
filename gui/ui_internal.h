@@ -121,8 +121,8 @@ void inspect_raw_format(void *p,int visible,int32_t *changed);
 void disarm_raw_format(void);
 void unhook_format_button(void);
 
-void prepare_dlog_list(void);
-void update_dlog_option(void *root,int32_t *changed);
-void update_dlog_color_card(void *panel,int32_t *changed);
+void prepare_video_color_list(void);
+void update_video_color_option(void *root,int32_t *changed);
+void update_video_color_card(void *panel,int32_t *changed);
 
 #endif

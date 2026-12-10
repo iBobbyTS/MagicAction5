@@ -4,9 +4,15 @@ set -eu
 unit=dji_camera3.service
 recorder=qmmf-server.service
 root=/data/magiclapse
-lib=$root/libmagiclapse_live_photo.so
+lib="$root/libmagiclapse_photo_app.so"
+if [ -f "$root/libmagiclapse_live_photo.so" ] && [ ! -L "$root/libmagiclapse_live_photo.so" ]; then
+    lib="$root/libmagiclapse_live_photo.so"
+fi
 candidate=$lib.candidate
-sensor=$root/libmagiclapse_integer_sensor.so
+sensor="$root/libmagiclapse_qmmf_capture.so"
+if [ -f "$root/libmagiclapse_integer_sensor.so" ] && [ ! -L "$root/libmagiclapse_integer_sensor.so" ]; then
+    sensor="$root/libmagiclapse_integer_sensor.so"
+fi
 replace_sensor=${1:-0}
 timer=magiclapse-live-update-restore
 check_idle() {

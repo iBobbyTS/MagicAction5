@@ -153,7 +153,7 @@ void ml_request_photo_hdr(int enabled) {
 }
 
 void ml_request_video_color(int selection) {
-    atomic_store(&ml_status.dlog_request,selection);
+    atomic_store(&ml_status.video_color_request,selection);
     ml_wake_command_worker();
 }
 
@@ -199,7 +199,7 @@ static void *report_worker(void *unused) {
     if(!front_display && system("systemctl start magiclapse.service >/dev/null 2>&1")){}
     if(!front_display && access("/data/magiclapse/preview-compaction.enabled",F_OK)==0)
         (void)system("systemctl --no-block start magiclapse-preview.service >/dev/null 2>&1");
-    int dlog_boot_requested=0,dlog_restore_requested=0;
+    int video_color_boot_requested=0,video_color_restore_requested=0;
     for(;;) {
         if(front_display) {
             char rear[768];
@@ -233,7 +233,7 @@ static void *report_worker(void *unused) {
             atomic_load(&ml_status.param_visible),atomic_load(&ml_status.param_clicks),
             atomic_load(&ml_status.shutter_hooked),atomic_load(&ml_status.enable_cfg),
             atomic_load(&ml_status.shoot_next_us),atomic_load(&ml_status.photo_mode),
-            atomic_load(&ml_status.dlog_ready),atomic_load(&ml_status.dlog_active),atomic_load(&ml_status.dlog_menu),
+            atomic_load(&ml_status.video_color_ready),atomic_load(&ml_status.video_color_active),atomic_load(&ml_status.video_color_menu),
             atomic_load(&ml_status.clog2_ready),ml_log_preview_mode(),
             atomic_load(&ml_status.bracket_hooked),atomic_load(&ml_status.bracket_enabled),
             atomic_load(&ml_status.bracket_running),atomic_load(&ml_status.bracket_frames),
@@ -291,22 +291,22 @@ static void *report_worker(void *unused) {
         }
         int ready=access(ML_LOG_RUNTIME "ready",R_OK)==0;
         if(!front_display) {
-            if(!dlog_boot_requested && !ready && atomic_load(&ml_status.root_ready) &&
+            if(!video_color_boot_requested && !ready && atomic_load(&ml_status.root_ready) &&
                access("/data/magiclapse/dlog.enabled",F_OK)==0 &&
                access("/run/magiclapse-dlog-attempted",F_OK)!=0) {
                 char brightness[24];
                 if(read_small("/sys/class/backlight/panel0-backlight/brightness",brightness,sizeof(brightness))>0 &&
                    atoi(brightness)>0) {
-                    dlog_boot_requested=1;
+                    video_color_boot_requested=1;
                     (void)system("systemd-run --quiet --no-block --unit=magiclapse-dlog-boot "
                                  "/bin/sh /data/magiclapse/dlog-runtime.sh boot");
                 }
             }
         }
         int active=ready?ml_active_video_color():ML_COLOR_STOCK;
-        atomic_store(&ml_status.dlog_ready,ready);
+        atomic_store(&ml_status.video_color_ready,ready);
         atomic_store(&ml_status.clog2_ready,ready && access(ML_CLOG2_READY,R_OK)==0);
-        atomic_store(&ml_status.dlog_active,active);
+        atomic_store(&ml_status.video_color_active,active);
         ml_refresh_log_preview();
         /* Leave failed nonblocking sends pending for the next worker cycle. */
         int ival=atomic_load(&ml_status.interval_request);
@@ -362,7 +362,7 @@ static void *report_worker(void *unused) {
             if(send_daemon(command,0))
                 atomic_compare_exchange_strong(&ml_status.start_request,&req,0);
         }
-        int selection=atomic_load(&ml_status.dlog_request);
+        int selection=atomic_load(&ml_status.video_color_request);
         if(selection && ready) {
             char command[24];
             if(selection==ML_COLOR_DLOG)snprintf(command,sizeof(command),"dlog on");
@@ -371,18 +371,18 @@ static void *report_worker(void *unused) {
             if(send_daemon(command,1)) {
                 /* The ACK follows the marker update. A missing reply still
                    falls back to reading the current marker and periodic polling. */
-                atomic_store(&ml_status.dlog_active,ml_active_video_color());
-                atomic_compare_exchange_strong(&ml_status.dlog_request,&selection,0);
+                atomic_store(&ml_status.video_color_active,ml_active_video_color());
+                atomic_compare_exchange_strong(&ml_status.video_color_request,&selection,0);
             }
         } else if(!front_display) {
             int saved=access("/data/magiclapse/dlog-selection.json",R_OK)==0;
-            if(!ready || !atomic_load(&ml_status.dlog_eligible) || (active!=ML_COLOR_STOCK)==saved) {
-                dlog_restore_requested=0;
-            } else if(!dlog_restore_requested) {
+            if(!ready || !atomic_load(&ml_status.video_color_eligible) || (active!=ML_COLOR_STOCK)==saved) {
+                video_color_restore_requested=0;
+            } else if(!video_color_restore_requested) {
                 char brightness[24];
                 if(read_small("/sys/class/backlight/panel0-backlight/brightness",brightness,sizeof(brightness))>0 &&
                    atoi(brightness)>0 && send_daemon("dlog restore",0))
-                    dlog_restore_requested=1;
+                    video_color_restore_requested=1;
             }
         }
         /* 5) 轮询 daemon 状态（running/frames/interval/enabled）；

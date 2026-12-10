@@ -11,7 +11,7 @@ RAW_PREFERENCE = Path("/data/magiclapse/raw.selected")
 JPEG_RAW = 2
 
 
-def select_computational_raw(camera):
+def select_raw_only(camera):
     """Select the same RAW format and preview policy as the native Format card."""
     if not camera.photo_idle() or not OPT_IN.is_file():
         raise RuntimeError("计算摄影需要空闲的普通拍照与 RAW 预览服务")
@@ -50,7 +50,7 @@ def select_computational_raw(camera):
         raise
 
 
-def confirm_computational_raw(camera):
+def confirm_raw_only(camera):
     raw = open_raw_gate(RAW_GATE)
     if raw is None:
         raise RuntimeError("计算摄影需要 RAW 格式")

@@ -10,7 +10,10 @@ if [ ! -e "$lib" ] && [ ! -L "$lib" ]; then
     old_lib=/data/magiclapse/libmagiclapse_dlog.so
     if [ -f "$old_lib" ] && [ ! -L "$old_lib" ]; then lib=$old_lib; fi
 fi
-fps_sensor=/data/magiclapse/libmagiclapse_integer_sensor.so
+fps_sensor="/data/magiclapse/libmagiclapse_qmmf_capture.so"
+if [ -f "/data/magiclapse/libmagiclapse_integer_sensor.so" ] && [ ! -L "/data/magiclapse/libmagiclapse_integer_sensor.so" ]; then
+    fps_sensor="/data/magiclapse/libmagiclapse_integer_sensor.so"
+fi
 fps_conf=/etc/systemd/system/qmmf-server.service.d/94-magic-action5-integer-fps.conf
 runtime=/run/magiclapse-dlog
 enabled=/data/magiclapse/dlog.enabled

@@ -5,6 +5,7 @@ import select
 import struct
 import time
 
+from .burst_profiles import BURST_PROFILE, MIDDLE_BURST
 from ..media import ShotFiles
 from ..preview import BURST_READY, PHOTO_PREVIEW_PID, rebuild_photo_preview, wait_for_burst_preview
 from ..raw.selection import JPEG_RAW
@@ -13,10 +14,8 @@ from ..settings import settle
 
 if __package__ == "photo.bracket":
     from camera_control import picture_geometry, with_picture_geometry
-    from video.frame_rate.integer_fps_profiles import MIDDLE_BURST
 else:
     from ...camera_control import picture_geometry, with_picture_geometry
-    from ...video.frame_rate.integer_fps_profiles import MIDDLE_BURST
 
 EXPOSURE_STEP = 3
 START_MEMORY = 780_000
@@ -24,7 +23,6 @@ BURST_MEMORY = 875_000
 MEDIUM_MEMORY = 735_000
 ACTIVE_MEMORY = 625_000
 BURST_DIR = BURST_READY.parent
-BURST_ENABLED = BURST_DIR / "computational-burst-profile"
 BURST_SHOT = BURST_DIR / "computational-burst-shot"
 BURST_RECEIPT = BURST_DIR / "computational-burst.receipt"
 
@@ -123,7 +121,7 @@ def capture(camera, files, required, timeout):
 def native_middle_burst_ready():
     try:
         pid = int(BURST_READY.read_text())
-        return (BURST_ENABLED.is_file() and pid > 1 and
+        return (BURST_PROFILE.is_file() and pid > 1 and
                 os.readlink(f"/proc/{pid}/exe") == "/usr/bin/dji_camera3")
     except (OSError, ValueError):
         return False

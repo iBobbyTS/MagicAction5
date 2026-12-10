@@ -21,11 +21,11 @@ class EndOfInput(BaseException):
 class VideoColorTest(unittest.TestCase):
     def test_explicit_dlog_and_stock_selections(self):
         for current, saved, selection, expected, armed in (
-            ((61, vc.DLOG_FORMAT), None, "on", vc.DLOG_SOURCE, [61, "1006000000"]),
-            ((60, vc.DLOG_FORMAT), [63, "0a06000000"], "on", vc.DLOG_SOURCE, [60, "1006000000"]),
-            (vc.DLOG_SOURCE, [61, "0a06000000"], "on", vc.DLOG_SOURCE, [61, "0a06000000"]),
-            (vc.DLOG_SOURCE, [61, "0a06000000"], "60", (60, bytes.fromhex("0a06000000")), None),
-            (vc.DLOG_SOURCE, [60, "0a06000000"], "61", (61, bytes.fromhex("0a06000000")), None),
+            ((61, vc.LOG_CARRIER_FORMAT), None, "on", vc.LOG_CARRIER, [61, "1006000000"]),
+            ((60, vc.LOG_CARRIER_FORMAT), [63, "0a06000000"], "on", vc.LOG_CARRIER, [60, "1006000000"]),
+            (vc.LOG_CARRIER, [61, "0a06000000"], "on", vc.LOG_CARRIER, [61, "0a06000000"]),
+            (vc.LOG_CARRIER, [61, "0a06000000"], "60", (60, bytes.fromhex("0a06000000")), None),
+            (vc.LOG_CARRIER, [60, "0a06000000"], "61", (61, bytes.fromhex("0a06000000")), None),
         ):
             with self.subTest(current=current, saved=saved, selection=selection), tempfile.TemporaryDirectory() as root:
                 runtime = Path(root)
@@ -43,10 +43,10 @@ class VideoColorTest(unittest.TestCase):
                 camera = ml.Camera()
                 camera.video_settings = Mock(return_value=current)
                 camera.set_video_settings = Mock()
-                with (patch.object(vc, "DLOG_RUN", root),
+                with (patch.object(vc, "VIDEO_LOG_RUNTIME", root),
                       patch.object(vc.os, "readlink", return_value="/usr/bin/qmmf-server"),
                       patch.object(vc, "open", side_effect=read_file, create=True)):
-                    vc.select_dlog_color(camera, selection, root)
+                    vc.select_video_color(camera, selection, root)
                 if expected == current:
                     camera.set_video_settings.assert_not_called()
                 else:
@@ -64,14 +64,14 @@ class VideoColorTest(unittest.TestCase):
             saved = [60, "1003000000"]
             (Path(root) / "dlog-selection.json").write_text(json.dumps(saved))
             camera = ml.Camera()
-            camera.video_settings = Mock(return_value=vc.DLOG_SOURCE)
+            camera.video_settings = Mock(return_value=vc.LOG_CARRIER)
             camera.set_video_settings = Mock()
-            with (patch.object(vc, "DLOG_RUN", str(runtime)),
+            with (patch.object(vc, "VIDEO_LOG_RUNTIME", str(runtime)),
                   patch.object(vc.os, "readlink", return_value="/usr/bin/qmmf-server"),
                   patch.object(vc, "open", side_effect=lambda p, *a, **k:
                       mock_open(read_data="MemAvailable: 1000000 kB\n")() if p == "/proc/meminfo"
                       else open(p, *a, **k), create=True)):
-                vc.select_dlog_color(camera, "restore", root)
+                vc.select_video_color(camera, "restore", root)
             camera.set_video_settings.assert_not_called()
             self.assertEqual(json.loads((runtime / "armed").read_text()), saved)
 
@@ -88,23 +88,23 @@ class VideoColorTest(unittest.TestCase):
                     return mock_open(read_data=f"MemAvailable: {available} kB\n")()
                 return open(path, *args, **kwargs)
 
-            with (patch.object(vc, "DLOG_RUN", root),
+            with (patch.object(vc, "VIDEO_LOG_RUNTIME", root),
                   patch.object(vc.os, "readlink", return_value="/usr/bin/qmmf-server"),
                   patch.object(vc, "integer_mode_selected", return_value=False),
                   patch.object(vc, "open", side_effect=read_file, create=True)):
-                camera.video_settings.return_value = (0, vc.DLOG_FORMAT)
+                camera.video_settings.return_value = (0, vc.LOG_CARRIER_FORMAT)
                 with self.assertRaisesRegex(RuntimeError, "可用内存不足"):
-                    vc.select_dlog_color(camera, "clog2", root)
+                    vc.select_video_color(camera, "clog2", root)
                 camera.set_video_settings.assert_not_called()
                 available = 834_000
-                vc.select_dlog_color(camera, "clog2", root)
-                camera.set_video_settings.assert_called_once_with(*vc.DLOG_SOURCE)
+                vc.select_video_color(camera, "clog2", root)
+                camera.set_video_settings.assert_called_once_with(*vc.LOG_CARRIER)
                 camera.set_video_settings.reset_mock()
-                camera.video_settings.return_value = vc.DLOG_SOURCE
+                camera.video_settings.return_value = vc.LOG_CARRIER
                 available = 700_000
-                vc.select_dlog_color(camera, "on", root)
+                vc.select_video_color(camera, "on", root)
                 camera.set_video_settings.assert_not_called()
-                self.assertEqual(vc.read_dlog_selection(runtime / "armed")[0], "on")
+                self.assertEqual(vc.read_video_color_selection(runtime / "armed")[0], "on")
 
     def test_clog2_round_trip_retains_original_format_and_dlog_compatibility(self):
         with tempfile.TemporaryDirectory() as root:
@@ -131,28 +131,28 @@ class VideoColorTest(unittest.TestCase):
                 return open(path, *args, **kwargs)
 
             camera.set_video_settings.side_effect = set_video_settings
-            with (patch.object(vc, "DLOG_RUN", str(runtime)),
+            with (patch.object(vc, "VIDEO_LOG_RUNTIME", str(runtime)),
                   patch.object(vc.os, "readlink", return_value="/usr/bin/qmmf-server"),
                   patch.object(vc, "open", side_effect=read_file, create=True)):
                 with self.assertRaisesRegex(RuntimeError, "C-Log2 recorder unavailable"):
-                    vc.select_dlog_color(camera, "clog2", root)
+                    vc.select_video_color(camera, "clog2", root)
                 camera.set_video_settings.assert_not_called()
                 capability.touch()
-                vc.select_dlog_color(camera, "clog2", root)
-                self.assertEqual(current, vc.DLOG_SOURCE)
+                vc.select_video_color(camera, "clog2", root)
+                self.assertEqual(current, vc.LOG_CARRIER)
                 self.assertEqual(json.loads(saved.read_text()), ["clog2", 60, "0a06000000"])
                 self.assertEqual(armed.read_bytes(), b'["clog2",60,"0a06000000"]')
 
                 armed.unlink()
-                vc.select_dlog_color(camera, "restore", root)
+                vc.select_video_color(camera, "restore", root)
                 self.assertEqual(armed.read_bytes(), saved.read_bytes())
-                vc.select_dlog_color(camera, "on", root)
+                vc.select_video_color(camera, "on", root)
                 self.assertEqual(json.loads(saved.read_text()), [60, "0a06000000"])
-                vc.select_dlog_color(camera, "clog2", root)
+                vc.select_video_color(camera, "clog2", root)
                 self.assertEqual(json.loads(saved.read_text()), ["clog2", 60, "0a06000000"])
-                camera.set_video_settings.assert_called_once_with(*vc.DLOG_SOURCE)
+                camera.set_video_settings.assert_called_once_with(*vc.LOG_CARRIER)
 
-                vc.select_dlog_color(camera, "60", root)
+                vc.select_video_color(camera, "60", root)
                 self.assertEqual(current, stock)
                 self.assertFalse(saved.exists())
                 self.assertFalse(armed.exists())
@@ -169,8 +169,8 @@ class VideoColorTest(unittest.TestCase):
             armed.write_bytes(original)
             saved.write_bytes(original)
             camera = Mock()
-            camera.video_settings.return_value = vc.DLOG_SOURCE
-            real_save = vc.save_dlog_selection
+            camera.video_settings.return_value = vc.LOG_CARRIER
+            real_save = vc.save_video_color_selection
 
             def fail_runtime_write(path, selection):
                 if Path(path) == armed:
@@ -182,12 +182,12 @@ class VideoColorTest(unittest.TestCase):
                     return mock_open(read_data="MemAvailable: 1000000 kB\n")()
                 return open(path, *args, **kwargs)
 
-            with (patch.object(vc, "DLOG_RUN", str(runtime)),
+            with (patch.object(vc, "VIDEO_LOG_RUNTIME", str(runtime)),
                   patch.object(vc.os, "readlink", return_value="/usr/bin/qmmf-server"),
                   patch.object(vc, "open", side_effect=read_file, create=True),
-                  patch.object(vc, "save_dlog_selection", side_effect=fail_runtime_write)):
+                  patch.object(vc, "save_video_color_selection", side_effect=fail_runtime_write)):
                 with self.assertRaisesRegex(OSError, "runtime file write failed"):
-                    vc.select_dlog_color(camera, "clog2", root)
+                    vc.select_video_color(camera, "clog2", root)
             camera.set_video_settings.assert_not_called()
             self.assertEqual(armed.read_bytes(), original)
             self.assertEqual(saved.read_bytes(), original)
@@ -218,7 +218,7 @@ class PhotoSessionTest(unittest.TestCase):
             patch.object(photo_session, "enable_live_photo") as enable_live,
             patch.object(photo_session, "wait_live_photo_drained") as drained,
             patch.object(photo_session, "exit_direct_heif_preview", side_effect=set_stock_preview),
-            patch.object(photo_session, "select_computational_raw", side_effect=RuntimeError("RAW 格式未生效")),
+            patch.object(photo_session, "select_raw_only", side_effect=RuntimeError("RAW 格式未生效")),
             patch.object(photo_session, "write_native_capture_mode",
                          side_effect=lambda *value: settings.update(mode=value)),
             patch.object(photo_session, "set_hdr_output_mode",
@@ -538,7 +538,7 @@ class CaptureToggleTest(unittest.TestCase):
                 self.subTest(rejected=bool(error)),
                 patch.object(ml, "Camera") as camera,
                 patch.object(ml, "receive_command", side_effect=[("dlog clog2", "rear"), EndOfInput]),
-                patch.object(ml, "select_dlog_color", side_effect=error) as select_color,
+                patch.object(ml, "select_video_color", side_effect=error) as select_color,
                 patch.object(ml, "write_status"),
                 patch.object(ml, "log"),
                 patch.object(ml.threading, "Thread"),
