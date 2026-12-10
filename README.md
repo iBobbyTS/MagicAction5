@@ -1,10 +1,23 @@
 # MagicAction5
 
-为 DJI Osmo Action 5 Pro（AC204）增加间隔拍摄、仅 RAW、D-Log 和 C-Log2。前后屏使用原厂界面入口。
+为 DJI Osmo Action 5 Pro（AC204）二次开发功能。必须有高通工程线，可以让Agent辅助刷入，但是一定要做好安全准备，避免刷成砖。本人开发用的是GPT-6.2-Sol，目前还没成砖，大家刷的时候小心。
 
-在普通 Video Pro 的 4K59.94 档，可从前屏或后屏的原生色彩菜单选择 D-Log 或 C-Log2。「预览还原」关闭时，两块屏显示所选 Log 的平坦取景。打开时，使用对应的 SDR 监看曲线。录制按所选 Log 输出原厂 HEVC Main10。[双屏预览与实拍记录](docs/findings/dlog.md#2026-12-06-双屏-log-预览与灰闪修复)
+## 功能列表
 
-普通拍照支持用原厂定时档位连拍 HEIC 和 HEIC+RAW。选中连拍档位时，前后屏的 Live Photo 和计算摄影显示「不可用」，切回单拍后各自恢复原来的开关状态。[连拍实测与互斥行为](docs/findings/heic-burst.md)
+### 视频
+- [x] D-Log、C-Log2
+- [x] 24/30/48/60/120/180整数帧率
+
+### 照片
+- [ ] 机内HDR合成
+- [ ] 压缩RAW
+- [ ] heic/dng预览
+- [ ] 可调压缩质量的JPEG和HEIC照片
+- [x] HEIC照片
+- [x] 间隔拍摄
+- [x] HDR照片 (苹果的 Gain Map 方案)
+- [ ] Live Photo
+- [ ] 3M+1L高速连拍
 
 ## 快速开始
 
