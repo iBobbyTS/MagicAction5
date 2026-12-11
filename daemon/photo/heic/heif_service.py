@@ -59,6 +59,8 @@ DIRECT_RAW_FRAME = NATIVE / "direct-raw.frame"
 DIRECT_GAIN = NATIVE / "direct-gain.bin"
 DNG_PREVIEW = NATIVE / "dng-preview.nv21"
 DNG_PREVIEW_TEMP = NATIVE / "dng-preview.tmp"
+PHOTO_PUBLISHED = NATIVE / "photo-published"
+PHOTO_PUBLICATION = struct.Struct("<5Q")
 DNG_PREVIEW_YUV_LIMIT = DIRECT_FRAME_LAYOUT.size + 1280 * 720 * 3 // 2
 DIRECT_RAW_PROFILE = NATIVE / "direct-raw-profile.json"
 SAVED_RAW_PROFILE = NATIVE_ENABLE.with_name("raw-calibration.json")
@@ -232,7 +234,7 @@ def direct_receipt(path, limit):
         return content
 
 
-def direct_photo(dimensions):
+def direct_photo(dimensions, *, raw_only=False):
     try:
         payload = direct_receipt(DIRECT_FRAME, DIRECT_FRAME_LAYOUT.size)
         metadata = direct_receipt(DIRECT_METADATA, 96 * 1024)
@@ -250,18 +252,50 @@ def direct_photo(dimensions):
             raise ValueError("HEIC 直出曝光回执无效")
         if record.get("timestamp_ns") != timestamp:
             continue
-        return direct_photo_path(record.get("output"), set(media_folders())), record
+        return direct_photo_path(record.get("output"), set(media_folders()), raw_only=raw_only), record
     return None
 
 
-def direct_photo_path(name, folders):
+def direct_photo_path(name, folders, *, raw_only=False):
     if not isinstance(name, str):
         raise ValueError("HEIC 直出文件名无效")
     output = Path(name)
+    suffixes = (".HEIC", ".DNG") if raw_only else (".HEIC",)
     if (not output.is_absolute() or output.parent not in folders or output.parent.name == "DCIM"
-            or output.suffix != ".HEIC" or not STOCK_NAME.fullmatch(output.with_suffix(".JPG").name)):
+            or output.suffix not in suffixes or not STOCK_NAME.fullmatch(output.with_suffix(".JPG").name)):
         raise ValueError("HEIC 直出文件名无效")
     return output
+
+
+def report_photo_publication(requested, published, record):
+    # The camera owns the reserved name. A collision fallback preserves the
+    # RAW but must not confirm a different filename against that reservation.
+    if requested != published or requested.suffix != ".DNG":
+        return False
+    wall = record.get("requested_wall_ns")
+    if type(wall) is not int or not 0 < wall < 1 << 64:
+        raise ValueError("照片发布回执的拍摄标识无效")
+    return write_photo_publications(wall, [published])
+
+
+def write_photo_publications(wall, paths):
+    receipts = []
+    for path in paths:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("照片发布回执的文件无效")
+        receipts.append(PHOTO_PUBLICATION.pack(wall, info.st_dev, info.st_ino,
+                                               info.st_size, info.st_mtime_ns))
+    with tempfile.NamedTemporaryFile(dir=PHOTO_PUBLISHED.parent, prefix=".photo-published-",
+                                     delete=False) as ticket:
+        stage = Path(ticket.name)
+        try:
+            ticket.write(b"".join(receipts))
+            ticket.close()
+            os.replace(stage, PHOTO_PUBLISHED)
+        finally:
+            stage.unlink(missing_ok=True)
+    return True
 
 
 def capture_exif_fields(record):
@@ -1103,8 +1137,8 @@ def scale_dng_thumbnail(nv21, width, height):
     return out, out_w, out_h
 
 
-def encode_dng_preview(record, dimensions, *, log=None):
-    data = direct_receipt(DNG_PREVIEW, DNG_PREVIEW_YUV_LIMIT)
+def encode_dng_preview(record, dimensions, *, path=None, log=None):
+    data = direct_receipt(DNG_PREVIEW if path is None else path, DNG_PREVIEW_YUV_LIMIT)
     header = DIRECT_FRAME_LAYOUT.size
     if len(data) < header:
         raise ValueError("DNG 预览回执不完整")
@@ -1286,7 +1320,7 @@ def direct_burst_frames(directory, wall, count, metadata, folders, *, raw_only=F
     result = []
     for index, (timestamp, path) in enumerate(ordered, 1):
         record = records[timestamp]
-        output = direct_photo_path(record.get("output"), folders)
+        output = direct_photo_path(record.get("output"), folders, raw_only=raw_only)
         record["frame_wall_ns"] = timestamp + offset
         output = output.with_name(f"{output.stem}_{index:03d}.HEIC")
         result.append((path, output, record))
@@ -1417,7 +1451,7 @@ def burst_raw_directory(wall):
     return DISK_FRAME.parent / f".raw-burst-{wall}"
 
 
-def stage_burst_dngs(destination, frames, directory, dimensions):
+def stage_burst_dngs(destination, frames, directory, dimensions, *, raw_only=False, log=None):
     raw_names = {f"{record['timestamp_ns']}.rawz" for _, _, record in frames}
     if {path.name for path in directory.iterdir()} != raw_names:
         raise ValueError("DNG 连拍的 Bayer 数量或传感器时间戳错误")
@@ -1430,6 +1464,7 @@ def stage_burst_dngs(destination, frames, directory, dimensions):
     restore.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_size_t]
     restore.restype = ctypes.c_int
     extent = math.prod(dimensions) * 2
+    all_previews = True
     for frame, _, record in frames:
         stamp = record["timestamp_ns"]
         if stamp not in gains:
@@ -1442,11 +1477,21 @@ def stage_burst_dngs(destination, frames, directory, dimensions):
                 raise ValueError("DNG 连拍的 Bayer 暂存无效")
             if restore(fd, output.fileno(), extent):
                 raise ValueError("DNG 连拍的 Bayer 恢复失败")
-            heif_dng.write_header(output.fileno(), dimensions, record, capture_exif_fields(record),
-                                 calibration, gains[stamp])
+            preview = thumbnail = None
+            if raw_only:
+                try:
+                    preview, thumbnail = encode_dng_preview(record, dimensions,
+                                                            path=BURST / f"preview-{stamp}.nv21", log=log)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    if log is not None:
+                        log(f"仅 RAW 连拍: {stamp} 预览不可用，保留 Bayer ({exc})")
+            embedded = heif_dng.write_header(output.fileno(), dimensions, record, capture_exif_fields(record),
+                                             calibration, gains[stamp], preview=preview, thumbnail=thumbnail)
+            all_previews &= bool(embedded and thumbnail)
             if hasattr(os, "posix_fadvise"):
                 os.posix_fadvise(source.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
                 os.posix_fadvise(output.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    return all_previews
 
 
 def publish_direct_burst(args, spec, scratch, frames, log, *, raw, dimensions, raw_only=False):
@@ -1462,8 +1507,8 @@ def publish_direct_burst(args, spec, scratch, frames, log, *, raw, dimensions, r
         if not raw_only:
             run_burst_worker(args + ["--pack-burst-tiles", str(scratch), destination, *spec], scratch)
         stage = Path(destination)
-        if raw is not None:
-            stage_burst_dngs(stage, frames, raw, dimensions)
+        all_previews = raw is not None and stage_burst_dngs(stage, frames, raw, dimensions,
+                                                          raw_only=raw_only, log=log)
         folder = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
             for frame, output, record in frames:
@@ -1476,6 +1521,12 @@ def publish_direct_burst(args, spec, scratch, frames, log, *, raw, dimensions, r
             os.fsync(folder)
         finally:
             os.close(folder)
+        if raw_only and all_previews and frames[0][2]["output"].endswith(".DNG"):
+            try:
+                write_photo_publications(frames[0][2]["requested_wall_ns"],
+                                         [output.with_suffix(".DNG") for _, output, _ in frames])
+            except (OSError, ValueError, OverflowError) as exc:
+                log(f"仅 RAW 连拍: 入库回执不可用，已保留 DNG ({exc})")
 
 
 def finish_direct_burst():
@@ -1640,7 +1691,8 @@ def watch_native_heif(log):
                             time.sleep(0.08)
                             continue
                         captured = direct_app_geometry()
-                        result = direct_photo(captured) if captured and READY.exists() and direct_shutter_active() else None
+                        result = (direct_photo(captured, raw_only=True)
+                                  if captured and READY.exists() and direct_shutter_active() else None)
                         if result:
                             output, record = result
                             raw_result = direct_raw_result(record, captured)
@@ -1655,6 +1707,11 @@ def watch_native_heif(log):
                                     dng = publish_direct_dng(output.with_suffix(".DNG"), captured, record,
                                                              capture_exif_fields(record), raw_result, unique_name=True,
                                                              preview=preview, thumbnail=thumbnail, log=log)
+                                    if preview is not None and thumbnail is not None:
+                                        try:
+                                            report_photo_publication(output, dng, record)
+                                        except (OSError, ValueError) as exc:
+                                            log(f"仅 RAW: 入库交接失败，已保留 {dng.name} ({exc})")
                                     log(f"仅 RAW {dng.name} sensor_ns={record['timestamp_ns']}")
                                 finally:
                                     # Native idle follows ticket release. Reclaim below,

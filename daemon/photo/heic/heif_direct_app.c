@@ -37,7 +37,10 @@
 #define STORAGE "/usr/lib/libdcam_storage_dev.so"
 #define NAMES "/usr/lib/libdcam_fnm.so"
 #define DCF "/usr/lib/libdcam_fnm_ent2.so"
+#define DEMUX "/usr/lib/libdcam_demuxer.so"
+#define MEDIA_FILE_SERVICE "/usr/lib/libdcam_media_file_mgr_service.so"
 #define DCF_NAME_BYTES 768
+#define INTERNAL_DCIM "/mnt/media_rw/emulated/DCIM/"
 #define META_LIBRARY "/usr/lib/libcamera_metadata.so.0"
 #define CAMERA_SERVER "/usr/lib/libdcam_camera_service_server.so"
 
@@ -1293,6 +1296,9 @@ static struct {
     unsigned generation;
     uint64_t deadline;
     uint64_t burst_wall;
+    uint64_t catalog_wall;
+    unsigned catalog_count;
+    void *catalog_device;
     unsigned char *group;
     int (*event)(void *, unsigned, const void *, unsigned);
     int (*publish)(unsigned, const void *, unsigned);
@@ -1384,6 +1390,330 @@ static bool complete_stock_burst(void)
     return send(looper, 0xc8c, 0, NULL) == 0;
 }
 
+static const uint32_t dng_extension = 1;
+
+struct photo_publication {
+    uint64_t wall, device, inode, size, mtime_ns;
+};
+_Static_assert(sizeof(struct photo_publication) == 40, "photo publication ABI");
+
+static struct {
+    pthread_mutex_t lock;
+    struct photo_publication files[30];
+    unsigned count;
+    void *storage, *handler;
+    uint64_t expires;
+    bool running;
+    char path[DCF_NAME_BYTES];
+} catalog = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+static struct dcf_request dng_name_request(uint64_t wall)
+{
+    return (struct dcf_request){.image = dng_extension, .file = 1, .extension = 1,
+                               .wall_seconds = wall / UINT64_C(1000000000)};
+}
+
+static bool same_published_file(const struct photo_publication *file, const struct stat *st)
+{
+    uint64_t mtime = (uint64_t)st->st_mtim.tv_sec * UINT64_C(1000000000) + st->st_mtim.tv_nsec;
+    return S_ISREG(st->st_mode) && file->device == (uint64_t)st->st_dev &&
+           file->inode == st->st_ino && file->size == (uint64_t)st->st_size && file->mtime_ns == mtime;
+}
+
+struct dcf_subfile_request {
+    struct dcf_request name;
+    uint8_t type;
+    char parent[DCF_NAME_BYTES - 1];
+    uint8_t alternate;
+};
+_Static_assert(offsetof(struct dcf_subfile_request, parent) == 0x31, "DCF subfile name ABI");
+
+static bool burst_dng_path(char path[DCF_NAME_BYTES], const char *parent, unsigned frame)
+{
+    size_t size = strnlen(parent, DCF_NAME_BYTES);
+    if (size < 4 || size + 4 >= DCF_NAME_BYTES || strcmp(parent + size - 4, ".DNG"))
+        return false;
+    return snprintf(path, DCF_NAME_BYTES, "%.*s_%03u.DNG", (int)size - 4, parent, frame) == (int)size + 4;
+}
+
+/* AC204's album asks for the JPEG representative even for a RAW-only
+ * burst. Keep the native success path and only resolve a registered RAW
+ * subframe in the three read-only album queries. */
+__attribute__((visibility("default"), noinline))
+int cam_file_name_manager_get_subfile_by_no(void *names, uint32_t index, uint32_t frame,
+                                           uint32_t extension, struct dcf_name *out)
+{
+    int (*stock)(void *, uint32_t, uint32_t, uint32_t, struct dcf_name *) =
+        dlsym(RTLD_NEXT, "cam_file_name_manager_get_subfile_by_no");
+    if (!stock || stock == cam_file_name_manager_get_subfile_by_no)
+        return -ENOSYS;
+    int result = stock(names, index, frame, extension, out);
+    if ((result && result != -1001) || extension > 1 || !names || !frame || frame > 30 ||
+        !out || !out->name || !out->capacity || !known_symbol((const void *)stock, NAMES, 0x7ca0))
+        return result;
+    const void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
+    if (!known_symbol(caller, MEDIA_FILE_SERVICE, 0x28e4c) &&  /* group */
+        !known_symbol(caller, MEDIA_FILE_SERVICE, 0x2a1d4) &&  /* subgroup */
+        !known_symbol(caller, MEDIA_FILE_SERVICE, 0x2ba24))    /* file detail */
+        return result;
+
+    int (*group)(void *, uint32_t, uint32_t, struct dcf_name *) =
+        dlsym(RTLD_DEFAULT, "cam_file_name_manager_get_group_name_by_idx");
+    int (*summary)(void *, uint32_t, void *) =
+        dlsym(RTLD_DEFAULT, "cam_file_name_manager_get_subfile_summary");
+    if (!known_symbol((const void *)group, NAMES, 0x6e60) ||
+        !known_symbol((const void *)summary, NAMES, 0x7f60))
+        return result;
+    uint32_t range[8] = {0};
+    if (summary(names, index, range) || range[0] < 2 || range[0] > 30 ||
+        range[1] != 1 || frame > range[0])
+        return result;
+
+    char parent[DCF_NAME_BYTES] = {0}, path[DCF_NAME_BYTES];
+    struct dcf_name name = {.name = parent, .capacity = DCF_NAME_BYTES - 1};
+    if (group(names, 5, index, &name) || strncmp(parent, INTERNAL_DCIM, sizeof(INTERNAL_DCIM) - 1) ||
+        !burst_dng_path(path, parent, frame))
+        return result;
+    size_t size = strlen(path);
+    if (size >= out->capacity)
+        return result;
+    struct stat info;
+    memcpy(path + size - 4, ".JPG", 5);
+    /* The per-frame selector (ext=0) may succeed with a synthesized JPG
+     * name before checking that it exists. Never override a real JPG. */
+    if ((!result && strcmp(out->name, path)) || !lstat(path, &info) || errno != ENOENT)
+        return result;
+    memcpy(path + size - 4, ".DNG", 5);
+    /* The stock reverse sub-number parser also rejects DNG. The verified
+     * DNG parent plus the native frame range determine the exact path. */
+    if (lstat(path, &info) || !S_ISREG(info.st_mode) || !info.st_size)
+        return result;
+    memcpy(out->name, path, size + 1);
+    return 0;
+}
+
+/* AC204's native photo demuxer fills file metadata and its embedded image
+ * record. Keep the image blob and EXIF storage alive until registration ends. */
+static int register_dng(void *storage, const char *path, const struct photo_publication *file,
+                        const char *parent, unsigned frame, uint32_t *index)
+{
+    typedef int (*catalog_set)(void *, const char *, const void *);
+    void *(*manager)(void *) = dlsym(RTLD_DEFAULT, "storage_dev_get_filename_manager");
+    int (*ready)(void *) = dlsym(RTLD_DEFAULT, "is_storage_dev_normal_work");
+    int (*parse)(const char *, void *) = dlsym(RTLD_DEFAULT, "cam_demux_photo_file_db_info");
+    int (*confirm)(void *, const struct dcf_request *, const char *) =
+        dlsym(RTLD_DEFAULT, "cam_file_name_manager_confirm_name_used");
+    int (*find)(void *, const char *, uint32_t *) = dlsym(RTLD_DEFAULT, "cam_file_name_manager_get_idx_by_name");
+    catalog_set basic = dlsym(RTLD_DEFAULT, "cam_file_name_manager_set_file_basic_info");
+    catalog_set image = dlsym(RTLD_DEFAULT, "cam_file_name_manager_set_image_info");
+    int (*subgen)(void *, const struct dcf_subfile_request *, struct dcf_name *) =
+        dlsym(RTLD_DEFAULT, "cam_file_name_manager_gen_subfile");
+    int (*subconfirm)(void *, const struct dcf_subfile_request *, const char *) =
+        dlsym(RTLD_DEFAULT, "cam_file_name_manager_confirm_subfile_used");
+    int (*subbasic)(void *, const char *, const char *, const void *) =
+        dlsym(RTLD_DEFAULT, "cam_fname_mgr_set_subfile_basic_info");
+    int (*subimage)(void *, const char *, const char *, const void *) =
+        dlsym(RTLD_DEFAULT, "cam_fname_mgr_set_subfile_image_info");
+    if (!known_symbol((const void *)manager, STORAGE, 0x3eca0) ||
+        !known_symbol((const void *)ready, STORAGE, 0x2b780) ||
+        !known_symbol((const void *)parse, DEMUX, 0x1f70) ||
+        !known_symbol((const void *)confirm, NAMES, 0x2c60) ||
+        !known_symbol((const void *)find, NAMES, 0x7420) ||
+        !known_symbol((const void *)basic, NAMES, 0xa330) ||
+        !known_symbol((const void *)image, NAMES, 0xab80) ||
+        (frame && (!known_symbol((const void *)subgen, NAMES, 0x2f30) ||
+                   !known_symbol((const void *)subconfirm, NAMES, 0x31f0) ||
+                   !known_symbol((const void *)subbasic, NAMES, 0x11770) ||
+                   !known_symbol((const void *)subimage, NAMES, 0x11960))))
+        return -ENOSYS;
+    void *names = ready(storage) ? manager(storage) : NULL, *method;
+    char volume[sizeof("/mnt/media_rw/emulated")];
+    if (!names || !read_stock(names, &method, sizeof(method)) || !known_symbol(method, DCF, 0x11300) ||
+        !read_stock((const char *)names + 0x270, volume, sizeof(volume)) ||
+        memcmp(volume, "/mnt/media_rw/emulated", sizeof(volume)))
+        return -ENODEV;
+
+    struct photo_info {
+        uint32_t uuid;
+        uint16_t kind;
+        unsigned char reserved[0x20 - 6];
+        uint32_t thm, thm_size, scr, scr_size, xmp, xmp_size;
+        void *exif;
+        uint32_t exif_size;
+        unsigned char tail[512 - 0x44];
+    } info = {0};
+    _Static_assert(offsetof(struct photo_info, thm) == 0x20 &&
+                   offsetof(struct photo_info, exif) == 0x38 &&
+                   offsetof(struct photo_info, exif_size) == 0x40, "photo demux ABI");
+    _Alignas(8) unsigned char exif[64] = {0};
+    info.exif = exif;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return -errno;
+    struct stat st;
+    unsigned char thm[2], scr[2];
+    int rc = -EINVAL;
+    if (!fstat(fd, &st) && same_published_file(file, &st) && file->size <= UINT32_MAX &&
+        !parse(path, &info) && info.thm && info.thm_size > 4 && info.scr_size > 4 &&
+        (uint64_t)info.thm + info.thm_size <= info.scr &&
+        (uint64_t)info.scr + info.scr_size <= file->size && info.exif_size == sizeof(exif) &&
+        pread(fd, thm, sizeof(thm), info.thm) == sizeof(thm) && thm[0] == 0xff && thm[1] == 0xd8 &&
+        pread(fd, scr, sizeof(scr), info.scr) == sizeof(scr) && scr[0] == 0xff && scr[1] == 0xd8 &&
+        !lstat(path, &st) && same_published_file(file, &st) && ready(storage) && manager(storage) == names) {
+        struct dcf_request request = dng_name_request(file->wall);
+        info.uuid = (uint32_t)(file->wall ^ (file->wall >> 32));
+        if (!info.uuid)
+            info.uuid = 1;
+        info.kind = frame ? 3 : 1;
+        if (!frame) {
+            rc = confirm(names, &request, path);
+            if (!rc)
+                rc = find(names, path, index);
+            if (!rc)
+                rc = basic(names, path, &info);
+            if (!rc)
+                rc = image(names, path, &info.thm);
+        } else {
+            /* Stock bursts use a virtual group parent and type 13 subfiles. */
+            rc = frame == 1 ? confirm(names, &request, parent) : 0;
+            if (!rc && frame == 1)
+                rc = find(names, parent, index);
+            if (!rc && frame == 1)
+                rc = basic(names, parent, &info);
+            struct dcf_subfile_request sub = {.name = request, .type = 13};
+            sub.name.extension = 0;
+            memcpy(sub.parent, parent, strlen(parent) + 1);
+            char generated[DCF_NAME_BYTES] = {0};
+            struct dcf_name output = {.name = generated, .capacity = DCF_NAME_BYTES - 1};
+            if (!rc)
+                rc = subgen(names, &sub, &output);
+            if (!rc && strcmp(generated, path))
+                rc = -EINVAL;
+            if (!rc)
+                rc = subconfirm(names, &sub, path);
+            if (!rc)
+                rc = subbasic(names, parent, path, &info);
+            if (!rc)
+                rc = subimage(names, parent, path, &info.thm);
+        }
+    }
+    close(fd);
+    return rc;
+}
+
+static int register_published_photo(void *handler, void *token, uint64_t delay)
+{
+    (void)delay;
+    uint64_t wall = (uintptr_t)token;
+    pthread_mutex_lock(&catalog.lock);
+    if (catalog.files[0].wall != wall || catalog.handler != handler || catalog.running) {
+        pthread_mutex_unlock(&catalog.lock);
+        return -EINVAL;
+    }
+    uint64_t now = clock_ns(CLOCK_BOOTTIME);
+    if (!now || now >= catalog.expires) {
+        catalog.files[0].wall = 0;
+        pthread_mutex_unlock(&catalog.lock);
+        return -ETIMEDOUT;
+    }
+    catalog.running = true;
+    pthread_mutex_unlock(&catalog.lock);
+
+    void *current;
+    uint32_t index = 0;
+    int rc = -ENODEV;
+    if (read_stock((const char *)catalog.storage + 0x1d8, &current, sizeof(current)) && current == handler) {
+        for (unsigned i = 0; i < catalog.count; ++i) {
+            unsigned frame = catalog.count == 1 ? 0 : i + 1;
+            char subpath[DCF_NAME_BYTES];
+            const char *path = catalog.path;
+            if (frame) {
+                if (!burst_dng_path(subpath, catalog.path, frame)) {
+                    rc = -EINVAL;
+                    break;
+                }
+                path = subpath;
+            }
+            rc = register_dng(catalog.storage, path, &catalog.files[i], catalog.path, frame, &index);
+            fprintf(stderr, "MagicAction5: DNG catalog result=%d index=%u %s\n", rc, index, path);
+            if (rc)
+                break;
+        }
+    }
+
+    pthread_mutex_lock(&catalog.lock);
+    catalog.files[0].wall = 0;
+    catalog.running = false;
+    pthread_mutex_unlock(&catalog.lock);
+    return rc;
+}
+
+static bool catalog_busy(uint64_t now)
+{
+    pthread_mutex_lock(&catalog.lock);
+    bool busy = catalog.running || (catalog.files[0].wall && now < catalog.expires);
+    pthread_mutex_unlock(&catalog.lock);
+    return busy;
+}
+
+static void queue_published_photo(uint64_t now)
+{
+    struct photo_publication files[30];
+    struct stat st;
+    unsigned count = pending.catalog_count;
+    if (!pending.catalog_wall || !count || count > sizeof(files) / sizeof(*files) ||
+        pending.catalog_device != photo_storage_device(pending.still))
+        return;
+    int fd = open(ML_HEIF_PHOTO_PUBLISHED, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return;
+    size_t size = count * sizeof(*files);
+    bool valid = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+                 (st.st_mode & 0777) == 0600 && st.st_size == (off_t)size &&
+                 read(fd, files, size) == (ssize_t)size;
+    close(fd);
+    if (!valid)
+        return;
+    uint64_t wall = pending.catalog_wall;
+    for (unsigned i = 0; i < count; ++i)
+        if (files[i].wall != wall)
+            return;
+
+    void *handler, *looper;
+    int (*run)(void *, int (*)(void *, void *, uint64_t), void *, uint64_t) =
+        dlsym(RTLD_DEFAULT, "looper_handler_run");
+    if (!known_symbol((const void *)run, DCAM_BASE, 0x57960) ||
+        !read_stock((const char *)pending.catalog_device + 0x1d8, &handler, sizeof(handler)) || !handler ||
+        !read_stock(handler, &looper, sizeof(looper)) || !looper)
+        return;
+    pthread_mutex_lock(&catalog.lock);
+    if (catalog.running || (catalog.files[0].wall && now < catalog.expires)) {
+        pthread_mutex_unlock(&catalog.lock);
+        return;
+    }
+    pthread_mutex_lock(&result_lock);
+    bool current_shot = requested_wall == wall;
+    if (current_shot)
+        memcpy(catalog.path, shot_path, sizeof(catalog.path));
+    pthread_mutex_unlock(&result_lock);
+    if (!current_shot) {
+        pthread_mutex_unlock(&catalog.lock);
+        return;
+    }
+    memcpy(catalog.files, files, size);
+    catalog.count = count;
+    catalog.storage = pending.catalog_device;
+    catalog.handler = handler;
+    catalog.expires = now + UINT64_C(3000000000);
+    pthread_mutex_unlock(&catalog.lock);
+    if (run(handler, register_published_photo, (void *)(uintptr_t)wall, 0)) {
+        pthread_mutex_lock(&catalog.lock);
+        if (!catalog.running && catalog.files[0].wall == wall)
+            catalog.files[0].wall = 0;
+        pthread_mutex_unlock(&catalog.lock);
+    }
+}
+
 static int64_t finish_direct_capture(void *unused, unsigned removed)
 {
     (void)unused;
@@ -1396,15 +1726,16 @@ static int64_t finish_direct_capture(void *unused, unsigned removed)
     uint64_t now = clock_ns(CLOCK_BOOTTIME);
     if (active && now && (now < pending.deadline || pending.burst_wall))
         return 50000;
-    if (pending.burst_wall && !active && complete_stock_burst())
-        goto stop;
-
-    /* Both the event and publication run on the original still looper.
-     * Recheck the two native owners before sending an event after a delay. */
+    /* Queue the published group before stock completion can return. */
     void *owners[3];
     struct iovec local = {owners, sizeof(owners)}, remote = {pending.still, sizeof(owners)};
-    if (now && process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == sizeof(owners) &&
-        owners[0] == pending.tree && owners[2] == pending.mode) {
+    bool owned = now && process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == sizeof(owners) &&
+                 owners[0] == pending.tree && owners[2] == pending.mode;
+    if (owned && !active)
+        queue_published_photo(now);
+    if (pending.burst_wall && !active && complete_stock_burst())
+        goto stop;
+    if (owned) {
         pending.event(pending.tree, 0x08008009, NULL, 0);
         if (atomic_load(&native_direct_ready) && direct_source == pending.source &&
             pending.generation == atomic_load(&graph_generation) &&
@@ -1424,7 +1755,7 @@ stop: {
 }
 }
 
-static bool select_photo_path(void *still, uint64_t wall, char path[DCF_NAME_BYTES])
+static bool select_photo_path(void *device, uint64_t wall, bool *dng, char path[DCF_NAME_BYTES])
 {
     void *(*name_manager)(void *) = dlsym(RTLD_DEFAULT, "storage_dev_get_filename_manager");
     int (*ready)(void *) = dlsym(RTLD_DEFAULT, "is_storage_dev_normal_work");
@@ -1434,11 +1765,14 @@ static bool select_photo_path(void *still, uint64_t wall, char path[DCF_NAME_BYT
         !known_symbol((const void *)ready, STORAGE, 0x2b780) ||
         !known_symbol((const void *)generate, NAMES, 0x29a0))
         return false;
-    void *device = photo_storage_device(still);
     void *names = device && ready(device) ? name_manager(device) : NULL;
     if (!names || !known_symbol(pointer_at(names, 0), DCF, 0x11300))
         return false;
-    struct dcf_request request = {.file = 1, .extension = 1, .wall_seconds = wall / UINT64_C(1000000000)};
+    char volume[sizeof("/mnt/media_rw/emulated")];
+    *dng = *dng && read_stock((const char *)names + 0x270, volume, sizeof(volume)) &&
+        !memcmp(volume, "/mnt/media_rw/emulated", sizeof(volume));
+    struct dcf_request request = *dng ? dng_name_request(wall) :
+        (struct dcf_request){.file = 1, .extension = 1, .wall_seconds = wall / UINT64_C(1000000000)};
     struct dcf_name output = {.name = path, .capacity = DCF_NAME_BYTES - 1};
     if (generate(names, &request, &output))
         return false;
@@ -1447,12 +1781,14 @@ static bool select_photo_path(void *still, uint64_t wall, char path[DCF_NAME_BYT
     static const char valid[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-/";
     size_t size = strnlen(path, DCF_NAME_BYTES);
     if (size < sizeof(media_root) + 10 || size >= DCF_NAME_BYTES - 1 ||
-        strncmp(path, media_root, sizeof(media_root) - 1) || strcmp(path + size - 4, ".JPG") ||
+        strncmp(path, media_root, sizeof(media_root) - 1) || strcmp(path + size - 4, *dng ? ".DNG" : ".JPG") ||
         strspn(path, valid) != size - 4)
         return false;
     char *dcim = strchr(path + sizeof(media_root) - 1, '/');
     if (!dcim || strncmp(dcim, "/DCIM/DJI_", 10) || !strchr(dcim + 10, '/'))
         return false;
+    if (*dng)
+        return !strncmp(path, INTERNAL_DCIM, sizeof(INTERNAL_DCIM) - 1);
     memcpy(path + size - 4, ".HEIC", sizeof(".HEIC"));
     return true;
 }
@@ -1556,8 +1892,15 @@ int cs_comm_still_topmode_start_capture(void *still, unsigned use, unsigned coun
     if (reserved != 1)
         return reserved < 0 ? reserved : -EAGAIN;
 
+    bool dng = raw && !access(ML_HEIF_RAW_OUTPUT, F_OK);
+    uint64_t shot_wall = burst.wall_ns ? burst.wall_ns : wall;
+    if (dng && catalog_busy(boot)) {
+        cancel_shutter(wall);
+        return -EBUSY;
+    }
+    void *photo_storage = photo_storage_device(still);
     char path[DCF_NAME_BYTES] = {0};
-    if (!select_photo_path(still, wall, path) ||
+    if (!select_photo_path(photo_storage, shot_wall, &dng, path) ||
         (access(ML_HEIF_RAW_OUTPUT, F_OK) && ml_live_photo_arm_direct(wall) < 0)) {
         cancel_shutter(wall);
         return -EAGAIN;
@@ -1573,7 +1916,7 @@ int cs_comm_still_topmode_start_capture(void *still, unsigned use, unsigned coun
     }
     pthread_mutex_lock(&result_lock);
     memcpy(shot_path, path, sizeof(shot_path));
-    requested_wall = burst.wall_ns ? burst.wall_ns : wall;
+    requested_wall = shot_wall;
     capture_raw = raw;
     observe_until = now + (burst.wall_ns || layout->width > 4000 ?
                            UINT64_C(8000000000) : UINT64_C(2500000000));
@@ -1586,10 +1929,13 @@ int cs_comm_still_topmode_start_capture(void *still, unsigned use, unsigned coun
     pending.generation = atomic_load(&graph_generation);
     pending.group = group;
     pending.burst_wall = burst.wall_ns;
+    pending.catalog_wall = dng ? shot_wall : 0;
+    pending.catalog_count = dng ? (burst.wall_ns ? burst.count : 1) : 0;
+    pending.catalog_device = dng ? photo_storage : NULL;
     pending.event = event;
     pending.publish = publish;
     pending.deadline = boot + (raw && burst.wall_ns ? UINT64_C(42000000000) : UINT64_C(22000000000));
-    void *storage = burst.wall_ns ? photo_storage_device(still) : NULL;
+    void *storage = burst.wall_ns ? photo_storage : NULL;
     void *completion = pending.tree && pending.mode && (!burst.wall_ns || storage) ?
                        timer(50000, finish_direct_capture, NULL) : NULL;
     if (!completion) {

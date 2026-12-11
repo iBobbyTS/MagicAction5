@@ -407,9 +407,15 @@ static void receive_burst_picture(const void *closure, const unsigned *index, vo
     int result = -EINVAL;
     if (!word_at(buffer, 0xd4) && word_at(buffer, 0) == NV21_BUFFER && word_at(buffer, 4) == 2 &&
         word_at(buffer, 0x10) == plan.width && word_at(buffer, 0x14) == plan.height &&
-        !word_at(buffer, 0x18))
-        result = !access(ML_HEIF_RAW_OUTPUT, F_OK) ? (timestamp ? 0 : -EINVAL) :
-                 ml_heif_burst_stage(fd, &frame, &plan, order, word_at(buffer, 8), word_at(buffer, 0x30));
+        !word_at(buffer, 0x18)) {
+        if (!access(ML_HEIF_RAW_OUTPUT, F_OK)) {
+            if (order <= plan.count && access(ML_HEIF_BURST_ABORT, F_OK))
+                ml_heif_stage_burst_preview(fd, &frame, word_at(buffer, 8), word_at(buffer, 0x30));
+            result = timestamp ? 0 : -EINVAL;
+        } else {
+            result = ml_heif_burst_stage(fd, &frame, &plan, order, word_at(buffer, 8), word_at(buffer, 0x30));
+        }
+    }
     int returned = fd < 3 ? -EINVAL : release(owner, 0, fd);
     int signalled = returned ? -EIO : signal(condition);
     if (result || returned || signalled) {

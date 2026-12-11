@@ -374,12 +374,12 @@ static unsigned char sample_preview(const unsigned char *source, size_t stride,
  * runs in the photo service after the buffer has been returned. */
 static void stage_dng_preview(int source, const struct ml_heif_direct_frame *frame,
                               size_t stride, size_t offset, size_t length,
-                              uint32_t preview_width)
+                              uint32_t preview_width, const char *temporary, const char *ready_path)
 {
     const uint32_t preview_height = 720;
     const size_t luma = preview_width * preview_height;
     const size_t size = sizeof(*frame) + luma * 3 / 2;
-    int dest = open(ML_HEIF_DNG_PREVIEW_TEMP,
+    int dest = open(temporary,
                     O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (dest < 0)
         return;
@@ -418,9 +418,31 @@ done:
     if (output != MAP_FAILED)
         munmap(output, size);
     close(dest);
-    if (ready && rename(ML_HEIF_DNG_PREVIEW_TEMP, ML_HEIF_DNG_PREVIEW) == 0)
+    if (ready)
+        (void)link(temporary, ready_path);
+    unlink(temporary);
+}
+
+void ml_heif_stage_burst_preview(int source, const struct ml_heif_direct_frame *frame,
+                                uint32_t stride, uint32_t chroma_offset)
+{
+    const struct ml_heif_direct_layout *layout = ml_heif_direct_layout(frame->width, frame->height);
+    if (!layout || !frame->timestamp_ns || stride != layout->stride ||
+        chroma_offset != stride * layout->y_rows || !disk_memory_ready())
         return;
-    unlink(ML_HEIF_DNG_PREVIEW_TEMP);
+    size_t backing = chroma_offset + (size_t)stride * layout->uv_rows;
+    struct stat info;
+    struct pollfd fence = {.fd = source, .events = POLLIN};
+    if (source < 3 || fstat(source, &info) || info.st_size < (off_t)backing ||
+        info.st_size > 80U * 1024U * 1024U || poll(&fence, 1, 0) != 1 || !(fence.revents & POLLIN))
+        return;
+    char temporary[96], ready[96];
+    snprintf(temporary, sizeof(temporary), ML_HEIF_NATIVE_DIR "burst/preview-%llu.tmp",
+             (unsigned long long)frame->timestamp_ns);
+    snprintf(ready, sizeof(ready), ML_HEIF_NATIVE_DIR "burst/preview-%llu.nv21",
+             (unsigned long long)frame->timestamp_ns);
+    size_t length = chroma_offset + (size_t)stride * (frame->height / 2 - 1) + frame->width;
+    stage_dng_preview(source, frame, stride, chroma_offset, length, layout->proxy_width, temporary, ready);
 }
 
 __attribute__((visibility("default")))
@@ -447,7 +469,8 @@ int ml_heif_stage_direct_frame(int source, const struct ml_heif_direct_frame *fr
     if (ticket < 0)
         return ticket;
     if (!access(ML_HEIF_RAW_OUTPUT, F_OK)) {
-        stage_dng_preview(source, frame, stride, chroma_offset, length, layout->proxy_width);
+        stage_dng_preview(source, frame, stride, chroma_offset, length, layout->proxy_width,
+                          ML_HEIF_DNG_PREVIEW_TEMP, ML_HEIF_DNG_PREVIEW);
         return ticket;
     }
     int out = info.st_size == sizeof(struct ml_heif_disk_ticket) ?

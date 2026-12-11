@@ -30,6 +30,7 @@
 #define ML_HEIF_DIRECT_GAIN ML_HEIF_NATIVE_DIR "direct-gain.bin"
 #define ML_HEIF_DNG_PREVIEW ML_HEIF_NATIVE_DIR "dng-preview.nv21"
 #define ML_HEIF_DNG_PREVIEW_TEMP ML_HEIF_NATIVE_DIR "dng-preview.tmp"
+#define ML_HEIF_PHOTO_PUBLISHED ML_HEIF_NATIVE_DIR "photo-published"
 #define ML_HEIF_DIRECT_RAW_PROFILE ML_HEIF_NATIVE_DIR "direct-raw-profile.json"
 #define ML_HEIF_DIRECT_METADATA_LIMIT (96 * 1024)
 #define ML_HEIF_DIRECT_GAIN_LIMIT (768 * 1024)
@@ -61,6 +62,8 @@ struct ml_heif_direct_frame {
 
 int ml_heif_stage_direct_frame(int source, const struct ml_heif_direct_frame *frame,
                               uint32_t stride, uint32_t chroma_offset);
+void ml_heif_stage_burst_preview(int source, const struct ml_heif_direct_frame *frame,
+                                uint32_t stride, uint32_t chroma_offset);
 int ml_heif_publish_direct_frame(int ticket, const struct ml_heif_direct_frame *frame);
 void ml_heif_reject_direct_frame(const char *reason);
 

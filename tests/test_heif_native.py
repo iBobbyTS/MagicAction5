@@ -30,6 +30,42 @@ class RawSessionTest(unittest.TestCase):
         select.assert_called_once_with(camera, 2)
 
 
+class PhotoPublicationTest(unittest.TestCase):
+    def test_exact_dng_publication_reports_file_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dng_file = root / "DJI_20261211120000_0001_D.DNG"
+            dng_file.write_bytes(b"complete DNG")
+            receipt = root / "photo-published"
+            info = dng_file.stat()
+            with patch.object(heif, "PHOTO_PUBLISHED", receipt):
+                self.assertTrue(heif.report_photo_publication(dng_file, dng_file, {"requested_wall_ns": 42}))
+            self.assertEqual(stat.S_IMODE(receipt.stat().st_mode), 0o600)
+            self.assertEqual(heif.PHOTO_PUBLICATION.unpack(receipt.read_bytes()),
+                             (42, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
+            self.assertEqual(set(root.iterdir()), {dng_file, receipt})
+
+    def test_fallback_dng_uses_no_catalog_reservation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            name = root / "DJI_20261211120000_0001_D.DNG"
+            fallback = root / "DJI_20261211120000_0001_D_001.DNG"
+            fallback.write_bytes(b"keep Bayer")
+            receipt = root / "photo-published"
+            with patch.object(heif, "PHOTO_PUBLISHED", receipt):
+                self.assertFalse(heif.report_photo_publication(name, fallback, {"requested_wall_ns": 42}))
+                self.assertFalse(heif.report_photo_publication(name.with_suffix(".HEIC"), fallback, {}))
+            self.assertFalse(receipt.exists())
+            self.assertEqual(fallback.read_bytes(), b"keep Bayer")
+
+    def test_native_dng_name_is_accepted_by_raw_only_consumer(self):
+        root = Path("/mnt/media_rw/emulated/DCIM/DJI_001")
+        name = root / "DJI_20261211120000_0001_D.DNG"
+        self.assertEqual(heif.direct_photo_path(str(name), {root}, raw_only=True), name)
+        with self.assertRaises(ValueError):
+            heif.direct_photo_path(str(name), {root})
+
+
 class LensGainTest(unittest.TestCase):
     def test_raw_only_publication_keeps_both_shots_with_the_same_stock_name(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -278,7 +314,8 @@ class HeifBurstTest(unittest.TestCase):
             frame = root / "12.rawz"
             output = root / "DJI_20261210120000_0001_D_001.HEIC"
 
-            def stage(destination, frames, raw, dimensions):
+            def stage(destination, frames, raw, dimensions, **options):
+                self.assertTrue(options["raw_only"])
                 (destination / frame.with_suffix(".DNG").name).write_bytes(b"Bayer")
 
             with (patch.object(heif, "stage_burst_dngs", side_effect=stage),
@@ -288,6 +325,33 @@ class HeifBurstTest(unittest.TestCase):
             encode.assert_not_called()
             self.assertEqual(output.with_suffix(".DNG").read_bytes(), b"Bayer")
             self.assertFalse(output.exists())
+
+    def test_raw_burst_publishes_ordered_file_identities_after_all_frames(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            group = root / "DJI_20261210120000_0001_D.DNG"
+            frames = [(root / f"{stamp}.rawz", root / f"{group.stem}_{index:03d}.HEIC",
+                       {"timestamp_ns": stamp, "requested_wall_ns": 42, "output": str(group)})
+                      for index, stamp in enumerate((18, 22, 26), 1)]
+            receipt = root / "photo-published"
+
+            def stage(destination, frames, *_args, **_kwargs):
+                for frame, _, _ in frames:
+                    (destination / frame.with_suffix(".DNG").name).write_bytes(frame.stem.encode())
+                return True
+
+            with (patch.object(heif, "stage_burst_dngs", side_effect=stage),
+                  patch.object(heif, "PHOTO_PUBLISHED", receipt)):
+                heif.publish_direct_burst([], [], root, frames, Mock(), raw=root,
+                                          dimensions=(3648, 2736), raw_only=True)
+            identities = list(heif.PHOTO_PUBLICATION.iter_unpack(receipt.read_bytes()))
+            self.assertEqual(len(identities), 3)
+            self.assertFalse(group.exists())
+            for identity, (frame, output, _) in zip(identities, frames):
+                dng = output.with_suffix(".DNG")
+                self.assertEqual(dng.read_bytes(), frame.stem.encode())
+                st = dng.stat()
+                self.assertEqual(identity, (42, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
 
     def test_pure_l43_nine_shot_uses_refined_reclaim_after_aspect_change(self):
         with tempfile.TemporaryDirectory() as folder:
