@@ -3,6 +3,7 @@
    后屏完整路径继承自 action-control。 */
 #define _GNU_SOURCE
 #include "magicaction5.h"
+#include "dng_preview.h"
 #include "sha256.h"
 #include "../daemon/photo/live_photo/live_photo_capture.h"
 #include "../daemon/video/color/video_color_state.h"
@@ -37,7 +38,7 @@ static pthread_once_t real_once=PTHREAD_ONCE_INIT, attach_once=PTHREAD_ONCE_INIT
 static int (*real_create)(const char *,void **);
 static void *real_library,*ew_context;
 static const uint32_t *ew_update_cycle;
-static int menu_mode,front_display;
+static int menu_mode,front_display,dng_playback;
 static char state_dir[256];
 static _Atomic int attached;
 static int command_wake_fd=-1;
@@ -515,6 +516,14 @@ static void attach_extension(void) {
         fprintf(stderr,"magicaction5-gui: unsupported GUI fingerprint for %s; using original plugin\n",mode);
         return;
     }
+    if (!front_display) {
+        Dl_info stock;
+        dng_playback = dladdr((void *)real_create, &stock) && stock.dli_fname &&
+            !ac_sha256_file(stock.dli_fname, digest) &&
+            !strcmp(digest, "4774cc379c3cdbcc11242b7bde1b7490f3061c11c09ed79f05e2f0afd7c53c82") &&
+            !ac_sha256_file("/usr/lib/libimgdecoder.so", digest) &&
+            !strcmp(digest, "53912fbe17b55fd5197e1be59c850efcdfa939f085d7f4c19295c94cfd6d7c79");
+    }
     mkdir(directory,0700);
     chmod(directory,0700);
     struct stat st;
@@ -567,6 +576,10 @@ int gui_image_loader_create(const char *parameters,void **out_interface) {
     pthread_once(&real_once,load_original);
     if(!real_create){if(out_interface)*out_interface=NULL;return -1001;}
     int result=real_create(parameters,out_interface);
-    if(!result && out_interface && *out_interface) {parse_params(parameters);pthread_once(&attach_once,attach_extension);}
+    if(!result && out_interface && *out_interface) {
+        parse_params(parameters);
+        pthread_once(&attach_once,attach_extension);
+        if(dng_playback)ml_dng_wrap_loader(out_interface);
+    }
     return result;
 }
