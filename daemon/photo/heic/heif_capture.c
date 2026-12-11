@@ -518,7 +518,8 @@ static void grid_colour(struct header *h, const struct ml_heif_colour *colour)
 static void grid_properties(struct header *h,const struct picture *picture,unsigned count,
                             uint32_t width,uint32_t height,unsigned rotation,
                             const struct ml_heif_colour *colour,
-                            const struct picture *gain, unsigned gain_id)
+                            const struct picture *gain, unsigned gain_id,
+                            const struct picture *thumb, unsigned thumb_id)
 {
     size_t iprp=begin_box(h,"iprp");
     size_t ipco=begin_box(h,"ipco");
@@ -546,9 +547,14 @@ static void grid_properties(struct header *h,const struct picture *picture,unsig
         grid_colour(h,&mono);
         grid_colour(h,&hdr);
     }
+    unsigned thumb_prop = gain_prop; /* SDR thumbnail and HDR gain are mutually exclusive. */
+    if(thumb) {
+        add_decoder_config(h,thumb);
+        spatial_extent(h,thumb->width,thumb->height);
+    }
     end_box(h,ipco);
     size_t ipma=begin_full_box(h,"ipma",0);
-    put_uint(h,count+1+(gain?2:0),4);
+    put_uint(h,count+1+(gain?2:0)+(thumb!=NULL),4);
     put_uint(h,1,2);
     put_uint(h,2+(colour!=NULL)+(rotation!=0),1);
     put_uint(h,0x83,1);
@@ -576,6 +582,13 @@ static void grid_properties(struct header *h,const struct picture *picture,unsig
         put_uint(h,4,1);
         put_uint(h,gain_prop+3,1);
     }
+    if(thumb) {
+        put_uint(h,thumb_id,2);
+        put_uint(h,3,1);
+        put_uint(h,0x80|thumb_prop,1);
+        put_uint(h,0x80|(thumb_prop+1),1);
+        put_uint(h,4,1);
+    }
     end_box(h,ipma);
     end_box(h,iprp);
 }
@@ -583,23 +596,25 @@ static void grid_properties(struct header *h,const struct picture *picture,unsig
 static int write_grid_exif(FILE *out,const struct ml_heif_tile *tiles,
                             unsigned columns,unsigned rows,uint32_t width,uint32_t height,
                             unsigned rotation,const struct ml_heif_colour *colour,
-                            const uint8_t *tiff,size_t tiff_bytes,const struct ml_heif_tile *gain_tile)
+                            const uint8_t *tiff,size_t tiff_bytes,const struct ml_heif_tile *gain_tile,
+                           const struct ml_heif_tile *thumb_tile)
 {
     if(!out || !tiles || !columns || !rows || columns>ML_HEIF_MAX_TILES ||
        rows>ML_HEIF_MAX_TILES/columns || rotation>3 ||
        !width || !height || width>16384 || height>16384 ||
-       (tiff_bytes && (!tiff || tiff_bytes<8 || tiff_bytes>65527))) {
+       (tiff_bytes && (!tiff || tiff_bytes<8 || tiff_bytes>65527)) || (thumb_tile && gain_tile)) {
         errno=EINVAL;
         return -1;
     }
     unsigned count=columns*rows;
     struct picture pictures[ML_HEIF_MAX_TILES]={0};
     struct picture *first=&pictures[0];
-    struct picture gain = {0};
+    struct picture gain = {0}, thumb = {0};
     uint32_t exif=tiff_bytes?(uint32_t)tiff_bytes+4:0;
-    unsigned exif_id=count+2;
+    unsigned thumb_id=count+2;
+    unsigned exif_id=thumb_id+(thumb_tile!=NULL);
     unsigned gain_id=exif_id+(exif!=0);
-    unsigned items=count+1+(exif!=0)+(gain_tile?2:0);
+    unsigned items=count+1+(exif!=0)+(gain_tile?2:0)+(thumb_tile!=NULL);
     uint32_t payload=8+exif;
     for(unsigned i=0;i<count;i++) {
         struct picture *tile=&pictures[i];
@@ -637,9 +652,20 @@ static int write_grid_exif(FILE *out,const struct ml_heif_tile *tiles,
         }
         payload+=gain.item_size+sizeof(map_metadata);
     }
+    if(thumb_tile) {
+        if(!thumb_tile->annexb || !thumb_tile->bytes || thumb_tile->bytes > 192 * 1024 ||
+           measure_picture(thumb_tile->annexb,thumb_tile->bytes,&thumb) ||
+           first->luma_depth!=8 || first->chroma_depth!=8 || thumb.luma_depth!=8 || thumb.chroma_depth!=8 ||
+           thumb.width!=320 || thumb.height<96 || thumb.height>320 || (thumb.height&1) ||
+           thumb.item_size>ML_HEIF_MAX_ANNEXB_BYTES-payload) {
+            errno=EINVAL;
+            return -1;
+        }
+        payload+=thumb.item_size;
+    }
     struct header h={.capacity=1024+64*count};
-    for(unsigned i=0;i<3;i++)h.capacity+=first->parameter_sets[i].size+gain.parameter_sets[i].size;
-    if(gain_tile)h.capacity+=512;
+    for(unsigned i=0;i<3;i++)h.capacity+=first->parameter_sets[i].size+gain.parameter_sets[i].size+thumb.parameter_sets[i].size;
+    if(gain_tile || thumb_tile)h.capacity+=512;
     h.data=malloc(h.capacity);
     if(!h.data)return -1;
     size_t meta=begin_image_meta(&h,first,gain_tile!=NULL);
@@ -647,6 +673,7 @@ static int write_grid_exif(FILE *out,const struct ml_heif_tile *tiles,
     put_uint(&h,items,2);
     item_entry(&h,1,"grid",false);
     for(unsigned i=0;i<count;i++)item_entry(&h,i+2,"hvc1",true);
+    if(thumb_tile)item_entry(&h,thumb_id,"hvc1",true);
     if(exif)item_entry(&h,exif_id,"Exif",false);
     if(gain_tile) {
         item_entry(&h,gain_id,"hvc1",true);
@@ -666,6 +693,7 @@ static int write_grid_exif(FILE *out,const struct ml_heif_tile *tiles,
         put_uint(&h,0,4);
         unsigned id = i+1;
         sizes[i]=i==0?8:i<=count?pictures[i-1].item_size:
+            thumb_tile && id==thumb_id?thumb.item_size:
             exif && id==exif_id?exif:id==gain_id?gain.item_size:sizeof(map_metadata);
         put_uint(&h,sizes[i],4);
     }
@@ -676,6 +704,13 @@ static int write_grid_exif(FILE *out,const struct ml_heif_tile *tiles,
     put_uint(&h,count,2);
     for(unsigned i=0;i<count;i++)put_uint(&h,i+2,2);
     end_box(&h,dimg);
+    if(thumb_tile) {
+        size_t thmb=begin_box(&h,"thmb");
+        put_uint(&h,thumb_id,2);
+        put_uint(&h,1,2);
+        put_uint(&h,1,2);
+        end_box(&h,thmb);
+    }
     if(exif) {
         size_t cdsc=begin_box(&h,"cdsc");
         put_uint(&h,exif_id,2);
@@ -692,7 +727,8 @@ static int write_grid_exif(FILE *out,const struct ml_heif_tile *tiles,
         end_box(&h,dimg);
     }
     end_box(&h,iref);
-    grid_properties(&h,first,count,width,height,rotation,colour,gain_tile?&gain:NULL,gain_id);
+    grid_properties(&h,first,count,width,height,rotation,colour,gain_tile?&gain:NULL,gain_id,
+                    thumb_tile?&thumb:NULL,thumb_id);
     if(gain_tile) {
         size_t groups=begin_box(&h,"grpl");
         size_t alternatives=begin_full_box(&h,"altr",0);
@@ -724,6 +760,7 @@ static int write_grid_exif(FILE *out,const struct ml_heif_tile *tiles,
     if(written!=h.size || fwrite(descriptor,1,sizeof(descriptor),out)!=sizeof(descriptor))return -1;
     for(unsigned i=0;i<count;i++)
         if(write_item(out,tiles[i].annexb,pictures[i].input_end))return -1;
+    if(thumb_tile && write_item(out,thumb_tile->annexb,thumb.input_end))return -1;
     if(exif && (fwrite("\0\0\0\0",1,4,out)!=4 || fwrite(tiff,1,tiff_bytes,out)!=tiff_bytes))
         return -1;
     if(gain_tile && (write_item(out,gain_tile->annexb,gain.input_end) ||
@@ -737,7 +774,16 @@ int ml_heif_write_grid_exif(FILE *out,const struct ml_heif_tile *tiles,
                             unsigned rotation,const struct ml_heif_colour *colour,
                             const uint8_t *tiff,size_t tiff_bytes)
 {
-    return write_grid_exif(out,tiles,columns,rows,width,height,rotation,colour,tiff,tiff_bytes,NULL);
+    return write_grid_exif(out,tiles,columns,rows,width,height,rotation,colour,tiff,tiff_bytes,NULL,NULL);
+}
+
+int ml_heif_write_grid_thumbnail(FILE *out,const struct ml_heif_tile *tiles,
+                                 unsigned columns,unsigned rows,uint32_t width,uint32_t height,
+                                 unsigned rotation,const uint8_t *tiff,size_t tiff_bytes,
+                                 const struct ml_heif_tile *thumbnail)
+{
+    if(!thumbnail) { errno=EINVAL; return -1; }
+    return write_grid_exif(out,tiles,columns,rows,width,height,rotation,NULL,tiff,tiff_bytes,NULL,thumbnail);
 }
 
 int ml_heif_write_hdr(FILE *out,const struct ml_heif_tile *tiles,unsigned columns,unsigned rows,
@@ -749,7 +795,7 @@ int ml_heif_write_hdr(FILE *out,const struct ml_heif_tile *tiles,unsigned column
         errno=EINVAL;
         return -1;
     }
-    return write_grid_exif(out,tiles,columns,rows,width,height,rotation,&base,tiff,tiff_bytes,gain);
+    return write_grid_exif(out,tiles,columns,rows,width,height,rotation,&base,tiff,tiff_bytes,gain,NULL);
 }
 
 int ml_heif_write_grid(FILE *out,const struct ml_heif_tile *tiles,

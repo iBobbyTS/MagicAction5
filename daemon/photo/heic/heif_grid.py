@@ -1,5 +1,6 @@
 """Encode still images with the camera's hardware HEVC encoder."""
 import ctypes as C
+import errno
 import os
 from pathlib import Path
 import re
@@ -56,7 +57,7 @@ def memory():
         return int(next(row.split()[1] for row in stream if row.startswith("MemAvailable:")))
 
 @contextmanager
-def grid_encoder(width, height, packer, *, chroma_order=None, layout=None, bit_depth=8):
+def grid_encoder(width, height, packer, *, chroma_order=None, layout=None, bit_depth=8, bitrate=24000000):
     cols, rows = layout or GRID_LAYOUT[width, height]
     w,h=width//cols,height//rows
     if bit_depth not in (8, 10) or (bit_depth == 10 and chroma_order != "NV12"):
@@ -71,7 +72,7 @@ def grid_encoder(width, height, packer, *, chroma_order=None, layout=None, bit_d
         fn("gst_object_unref",[P],None)(plugin)
     capstr=f"video/x-raw(memory:GBM),format={pixel_format},width={w},height={h},framerate=30/1,compression=none"
     launch=(f'appsrc name=in format=time is-live=true block=false caps="{capstr}" ! '
-            'djicamc2venc b-frames=0 idr-interval=0 target-bitrate=24000000 ! '
+            f'djicamc2venc b-frames=0 idr-interval=0 target-bitrate={bitrate} ! '
             f'video/x-h265,profile={profile},stream-format=byte-stream,alignment=au ! '
             'h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au ! '
             'appsink name=out sync=false async=false enable-last-sample=false max-buffers=4')
@@ -199,7 +200,7 @@ def grid_encoder(width, height, packer, *, chroma_order=None, layout=None, bit_d
         fn("gst_caps_unref",[P],None)(caps)
 
 
-def write_grid(encoded, width, height, output, packer, tiff, rotation, *, layout=None, gain=None):
+def write_grid(encoded, width, height, output, packer, tiff, rotation, *, layout=None, gain=None, thumbnail=None):
     cols, rows = layout or GRID_LAYOUT[width, height]
     packer_api = C.CDLL(packer, use_errno=True)
     tile_array=(Tile*len(encoded))(*[Tile(C.addressof(x),len(x)) for x in encoded])
@@ -207,7 +208,11 @@ def write_grid(encoded, width, height, output, packer, tiff, rotation, *, layout
     assert handle
     try:
         table=C.create_string_buffer(tiff) if tiff else None
-        if gain is None:
+        if thumbnail is not None:
+            tile = Tile(C.addressof(thumbnail), len(thumbnail))
+            result=fn("ml_heif_write_grid_thumbnail",[P,C.POINTER(Tile),U,U,U,U,U,P,Z,C.POINTER(Tile)],I,packer_api)(
+                handle,tile_array,cols,rows,width,height,rotation,table,len(tiff),C.byref(tile))
+        elif gain is None:
             result=fn("ml_heif_write_grid_exif",[P,C.POINTER(Tile),U,U,U,U,U,P,P,Z],I,packer_api)(
                 handle,tile_array,cols,rows,width,height,rotation,None,table,len(tiff))
         else:
@@ -284,10 +289,26 @@ def encode_raw_hdr(raw, settings, width, height, output, packer, tiff, rotation)
     print("exif-verified", flush=True)
 
 
-def encode(planes,width,height,output,packer,tiff,rotation,next_stripe=None,*,chroma_order=None):
+def encode(planes,width,height,output,packer,tiff,rotation,next_stripe=None,*,chroma_order=None,
+           thumbnail_source=None):
     with grid_encoder(width, height, packer, chroma_order=chroma_order) as encode_tiles:
         encoded = encode_tiles(planes, next_stripe, final=True)
-    write_grid(encoded, width, height, output, packer, tiff, rotation)
+    thumbnail = None
+    if thumbnail_source is not None:
+        try:
+            thumbnail = encode_thumbnail(thumbnail_source, width, height, packer, chroma_order)
+        except (AssertionError, OSError, RuntimeError, ValueError) as exc:
+            # A thumbnail must never be the reason to lose the full still.
+            print(f"HEIC 单预览编码失败，保留主图: {exc}", flush=True)
+    try:
+        write_grid(encoded, width, height, output, packer, tiff, rotation, thumbnail=thumbnail)
+    except OSError as exc:
+        if thumbnail is None or exc.errno != errno.EINVAL or Path(output).stat().st_size:
+            raise
+        # The optional item's validation failed before any bytes were written.
+        Path(output).unlink()
+        print(f"HEIC 单预览封装失败，保留主图: {exc}", flush=True)
+        write_grid(encoded, width, height, output, packer, tiff, rotation)
 
 
 
@@ -710,9 +731,42 @@ def read_semiplanar(stream, width, height, layout, *, release_rows=False, compre
     return planes, read_stripe
 
 
-def encode_semiplanar(stream, out, packer, width, height, chroma_order, exif=b"", rotation=0):
+def encode_thumbnail(source, width, height, packer, chroma_order):
+    """Sample the same exposure already on disk; allocate only the small NV21/NV12 frame."""
+    tw = 320
+    th = 2 * ((height * tw + width) // (2 * width))
+    if not 96 <= th <= 320 or chroma_order not in ("NV21", "NV12"):
+        raise ValueError("unsupported HEIC thumbnail layout")
+    luma = tw * th
+    storage = bytearray(luma * 3 // 2)
+
+    def samples(plane_offset, source_h, dest_h, step, target):
+        columns = [step * ((2 * x + 1) * (width // step) // (2 * (tw // step))) for x in range(tw // step)]
+        for row in range(dest_h):
+            sy = (2 * row + 1) * source_h // (2 * dest_h)
+            source_row = os.pread(source, width, plane_offset + sy * width)
+            if len(source_row) != width:
+                raise ValueError("truncated HEIC thumbnail source")
+            at = target + row * tw
+            storage[at:at + tw] = bytes(source_row[x] for x in columns) if step == 1 else b"".join(
+                source_row[x:x + 2] for x in columns)
+
+    samples(0, height, th, 1, 0)
+    samples(width * height, height // 2, th // 2, 2, luma)
+    owner = (C.c_ubyte * len(storage)).from_buffer(storage)
+    base = C.addressof(owner)
+    # The primary hardware session has already shut down. This one gets one
+    # small frame and neither retains another ISP buffer nor re-encodes tiles.
+    with grid_encoder(tw, th, packer, chroma_order=chroma_order, layout=(1, 1), bitrate=1200000) as encode_tiles:
+        encoded, = encode_tiles((base, base + luma), final=True)
+    print(f"HEIC single thumbnail {tw}x{th}, {len(encoded)} bytes", flush=True)
+    return encoded
+
+
+def encode_semiplanar(stream, out, packer, width, height, chroma_order, exif=b"", rotation=0, *, thumbnail=False):
     planes, read_stripe = read_semiplanar(stream, width, height, GRID_LAYOUT[width, height])
-    encode(planes, width, height, out, packer, exif, rotation, read_stripe, chroma_order=chroma_order)
+    encode(planes, width, height, out, packer, exif, rotation, read_stripe, chroma_order=chroma_order,
+           thumbnail_source=stream.fileno() if thumbnail else None)
 
 
 def encode_jpeg(stream,out,packer):
@@ -819,6 +873,9 @@ if __name__=="__main__":
         signal.alarm(0)
         sys.exit(0)
     source,out,packer,*dimensions=sys.argv[1:]
+    thumbnail = dimensions[-1:] == ["--single-thumbnail"]
+    if thumbnail:
+        dimensions.pop()
     semiplanar = source.startswith(("nv12-fd:", "nv21-fd:"))
     if source.startswith("jpeg-fd:") or semiplanar:
         fd=os.dup(int(source[8:]))
@@ -846,7 +903,10 @@ if __name__=="__main__":
                 if pairing:
                     identifier, = pairing
                     exif = paired_exif(identifier, exif)
-            encode_semiplanar(stream, out, packer, width, height, source[:4].upper(), exif, rotation)
+            if thumbnail and (not exif or pairing):
+                raise ValueError("a HEIC thumbnail requires unpaired still metadata")
+            encode_semiplanar(stream, out, packer, width, height, source[:4].upper(), exif, rotation,
+                              thumbnail=thumbnail)
             if exif:
                 # The grid writer places the Exif item last in mdat, with a
                 # four-byte TIFF offset. Read it back before releasing the JPEG.

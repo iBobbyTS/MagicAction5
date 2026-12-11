@@ -11,6 +11,7 @@ struct MlDngPreview {
 };
 
 int ml_dng_read_preview(int fd, struct MlDngPreview *preview);
+int ml_heic_read_preview(int fd, struct MlDngPreview *preview);
 void ml_dng_wrap_loader(void **interface);
 
 #endif

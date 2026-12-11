@@ -38,6 +38,7 @@ for entry in \
     8d406edecd75d3cb36f7480a4026df29359c75479b80dec50130eb13b13dde96:/usr/lib/libdcam_storage_dev.so \
     6a916de84dbd928b2fa378eb7d866bdecca097671901093bcf605a586919aba2:/usr/lib/libdcam_fnm.so \
     5fbd1e1d231aca5dac564b7ee51f08edae8a34751aaf14bfe900fef04f424b23:/usr/lib/libdcam_demuxer.so \
+    5de6a7ac3ebaa22f4449ad815c1046ce43f0bd5c8c4ff967e73e186c30bdc3e3:/usr/lib/libdcam_muxer.so \
     0c563816644441057a9fa0a63f0b1611541cbca7531e18c6779dd1066d43ccb5:/usr/lib/libdcam_fnm_ent2.so \
     a3e4603ff6ee0cff5f38bf9fcdc41a4bcaa8a776c1ac866fd28b47daf14f6038:/usr/lib/libdcam_media_file_mgr_service.so; do
     digest=$(sha256sum "${entry#*:}")

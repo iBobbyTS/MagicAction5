@@ -76,7 +76,8 @@ class DngPlaybackTest(unittest.TestCase):
         lib = cls.root / 'dng-preview.so'
         subprocess.run([os.environ.get('CC', 'cc'), '-shared', '-fPIC', '-pthread', '-O2', '-Wall', '-Wextra',
                         '-Werror', f'-DML_DNG_SCRATCH="{cls.root}"', 'gui/dng_preview.c',
-                        'gui/dng_playback.c', '-o', str(lib)], cwd=ROOT, check=True)
+                        'gui/dng_playback.c', 'gui/heic_playback.c', 'daemon/photo/heic/heif_preview.c',
+                        '-ldl', '-o', str(lib)], cwd=ROOT, check=True)
         cls.lib = C.CDLL(str(lib))
         cls.lib.ml_dng_read_preview.argtypes = [C.c_int, C.POINTER(Preview)]
         cls.lib.ml_dng_wrap_loader.argtypes = [C.POINTER(C.c_void_p)]

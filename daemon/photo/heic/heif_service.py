@@ -268,9 +268,10 @@ def direct_photo_path(name, folders, *, raw_only=False):
 
 
 def report_photo_publication(requested, published, record):
-    # The camera owns the reserved name. A collision fallback preserves the
-    # RAW but must not confirm a different filename against that reservation.
-    if requested != published or requested.suffix != ".DNG":
+    # A collision fallback preserves the photo but must not confirm a name
+    # different from the one reserved by the native filename manager.
+    if (requested != published or requested.suffix not in (".DNG", ".HEIC") or
+            requested.suffix == ".HEIC" and not requested.is_relative_to("/mnt/media_rw/emulated/DCIM")):
         return False
     wall = record.get("requested_wall_ns")
     if type(wall) is not int or not 0 < wall < 1 << 64:
@@ -877,7 +878,7 @@ def publish_staged_still(stage, folder, name):
 
 def publish_native_still(frame, output, dimensions, metadata, *,
                          pixel_format="NV12", source_jpeg=False, identifier=None, paired_still=None,
-                         finish_raw=None, hdr_source=None):
+                         finish_raw=None, hdr_source=None, single_thumbnail=False):
     """Publish a YUV still using capture-result TIFF or EXIF from a factory JPEG."""
     if pixel_format not in ("NV12", "NV21"):
         raise ValueError("HEIC 的 YUV 像素格式不受支持")
@@ -901,6 +902,10 @@ def publish_native_still(frame, output, dimensions, metadata, *,
                          str(stage), str(PACKER), str(width), str(height), f"{descriptor}:{reference}"]
             if identifier is not None:
                 arguments.append(identifier)
+            if single_thumbnail:
+                if hdr_source is not None or identifier is not None or not output.is_relative_to("/mnt/media_rw/emulated/DCIM"):
+                    raise ValueError("单预览仅用于内置存储的普通 HEIC 单拍")
+                arguments.append("--single-thumbnail")
             timeout = 20
             descriptors = (raw, reference)
             hdr_input = None
@@ -1230,7 +1235,7 @@ def publish_dng_file(stage, folder, output, unique_name):
 
 
 def publish_direct_heic(frame, output, dimensions, record, live_timing, *,
-                        raw_result=None, raw_deadline=None, hdr_mode=0):
+                        raw_result=None, raw_deadline=None, hdr_mode=0, single_thumbnail=False):
     fields = capture_exif_fields(record)
     hdr_source = None
     if hdr_mode:
@@ -1258,7 +1263,7 @@ def publish_direct_heic(frame, output, dimensions, record, live_timing, *,
     if live_timing is None:
         destination = publish_native_still(frame, output, dimensions, exif, pixel_format="NV21",
                                            finish_raw=finish_raw if raw_deadline is not None else None,
-                                           hdr_source=hdr_source)
+                                           hdr_source=hdr_source, single_thumbnail=single_thumbnail)
     else:
         destination = publish_live_heic(frame, output, dimensions, exif, live_timing, pixel_format="NV21",
                                         hdr_source=hdr_source)
@@ -1764,11 +1769,18 @@ def watch_native_heif(log):
                                     )
                                     if direct_result:
                                         publishing = True
+                                        thumbnail = (storage == 1 and not hdr_mode and live_wall is None and
+                                                     output.is_relative_to("/mnt/media_rw/emulated/DCIM"))
                                         destination = publish_direct_heic(frame, output, captured_dimensions,
                                                                           direct_result[1], live_timing,
                                                                           raw_result=raw_result,
                                                                           raw_deadline=raw_deadline,
-                                                                          hdr_mode=hdr_mode)
+                                                                          hdr_mode=hdr_mode, single_thumbnail=thumbnail)
+                                        if thumbnail:
+                                            try:
+                                                report_photo_publication(output, destination, direct_result[1])
+                                            except (OSError, ValueError) as exc:
+                                                log(f"HEIC 入库回执失败，文件已保留: {exc}")
                                     elif hdr_mode:
                                         raise RuntimeError("HDR HEIC 需要同帧 RAW 直出")
                                     elif live_timing is None:

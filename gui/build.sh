@@ -16,14 +16,14 @@ color=../daemon/video/color
 rate=../daemon/video/frame_rate
 
 "$ZIG" cc -target aarch64-linux-gnu.2.35 -O2 -fPIC -fvisibility=hidden -shared \
-    -o libmagicaction5_gui.so plugin.c ui.c ui_interval.c ui_interval_settings.c ui_bracket.c ui_photo_format.c ui_video_color.c ui_video_fps.c ui_log_preview.c sha256.c dng_preview.c dng_playback.c -ldl
+    -o libmagicaction5_gui.so plugin.c ui.c ui_interval.c ui_interval_settings.c ui_bracket.c ui_photo_format.c ui_video_color.c ui_video_fps.c ui_log_preview.c sha256.c dng_preview.c dng_playback.c heic_playback.c "$heic/heif_preview.c" -ldl
 echo "built: $(pwd)/libmagicaction5_gui.so"
 "$ZIG" cc -target aarch64-linux-gnu.2.35 -O3 -fPIC -shared \
     -o ../daemon/libmagicaction5_video_log_native.so "$color/video_log_native.c" -ldl -lm -pthread
 echo "built: $(cd ../daemon && pwd)/libmagicaction5_video_log_native.so"
 "$ZIG" cc -target aarch64-linux-gnu.2.35 -O2 -fPIC -fvisibility=hidden -shared \
     -o ../daemon/libmagicaction5_photo_app.so "$live_photo/live_photo_capture.c" "$bracket/photo_burst_capture.c" \
-    "$heic/heif_direct_app.c" "$heic/heif_direct_raw.c" "$heic/heif_raw_blocks.c" "$heic/heif_burst.c" \
+    "$heic/heif_direct_app.c" "$heic/heif_preview.c" "$heic/heif_direct_raw.c" "$heic/heif_raw_blocks.c" "$heic/heif_burst.c" \
     "$bracket/photo_burst_meter.c" "$photo/photo_preview_drain.c" \
     "$photo/photo_preview_perf.c" "$photo/photo_preview_perf.S" "$heic/heif_shutter.c" \
     "$live_photo/live_photo_cache.c" "$live_photo/live_photo_codec.c" -ldl -pthread

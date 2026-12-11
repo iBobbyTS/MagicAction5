@@ -1,6 +1,5 @@
-/* AC204 10.00.16.13 ImageLoader ABI. Route only DNG requests through an
-   ephemeral MPF carrier. The original resize/rotation path expects MPF, not
-   a bare JPEG; keep all other request fields unchanged. */
+/* AC204 10.00.16.13 ImageLoader ABI. Forward DNG JPEG and HEIC thumbnail
+   pixels through an ephemeral MPF carrier; keep stock resize/rotation. */
 #define _GNU_SOURCE
 #include "dng_preview.h"
 #include <errno.h>
@@ -102,7 +101,11 @@ static int request_image(void *self, uint32_t id, const struct Request *request)
     if (!request) return w->stock->request(w->stock, id, request);
     size_t length = strnlen(request->path, sizeof(request->path));
     if (length == sizeof(request->path)) return LOAD_ERROR;
-    if (length < 4 || strcasecmp(request->path + length - 4, ".dng"))
+    int dng = length >= 4 && !strcasecmp(request->path + length - 4, ".dng");
+    static const char heic_root[] = "/mnt/media_rw/emulated/DCIM/DJI_";
+    int heic = length >= sizeof(heic_root) + 5 && !strcasecmp(request->path + length - 5, ".heic") &&
+               !strncmp(request->path, heic_root, sizeof(heic_root) - 1);
+    if (!dng && !heic)
         return w->stock->request(w->stock, id, request);
     /* The matched GUI uses source 0 for album bitmaps. Its separate direct
        source path is not the MPF preview decoder. */
@@ -111,7 +114,7 @@ static int request_image(void *self, uint32_t id, const struct Request *request)
     int src = open(request->path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (src < 0) return LOAD_ERROR;
     struct MlDngPreview jpg;
-    int rc = ml_dng_read_preview(src, &jpg);
+    int rc = heic ? ml_heic_read_preview(src, &jpg) : ml_dng_read_preview(src, &jpg);
     close(src);
     if (rc) return LOAD_ERROR;
 
