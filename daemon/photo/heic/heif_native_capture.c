@@ -13,6 +13,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -342,6 +343,67 @@ static int lock_frame_ticket(struct stat *info)
     return fd;
 }
 
+
+static unsigned char sample_preview(const unsigned char *source, size_t stride,
+                                    size_t x, size_t y, size_t step)
+{
+    const unsigned char *p = source + y * stride + x * step;
+    return (p[0] + p[step] + p[stride] + p[stride + step] + 2) / 4;
+}
+
+/* Stage only the reduced still while the ISP buffer is borrowed. Encoding
+ * runs in the photo service after the buffer has been returned. */
+static void stage_dng_preview(int source, const struct ml_heif_direct_frame *frame,
+                              size_t stride, size_t offset, size_t length,
+                              uint32_t preview_width)
+{
+    const uint32_t preview_height = 720;
+    const size_t luma = preview_width * preview_height;
+    const size_t size = sizeof(*frame) + luma * 3 / 2;
+    int dest = open(ML_HEIF_DNG_PREVIEW_TEMP,
+                    O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (dest < 0)
+        return;
+    unsigned char *output = MAP_FAILED;
+    const unsigned char *pixels = MAP_FAILED;
+    bool ready = false;
+    if (ftruncate(dest, size))
+        goto done;
+    output = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, dest, 0);
+    pixels = mmap(NULL, length, PROT_READ, MAP_SHARED, source, 0);
+    if (output == MAP_FAILED || pixels == MAP_FAILED)
+        goto done;
+    struct dma_buf_sync sync = {.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
+    if (ioctl(source, DMA_BUF_IOCTL_SYNC, &sync))
+        goto done;
+    const struct ml_heif_direct_frame header = {frame->timestamp_ns, preview_width, preview_height};
+    memcpy(output, &header, sizeof(header));
+    unsigned char *yuv = output + sizeof(header);
+    for (size_t y = 0; y < preview_height; ++y)
+        for (size_t x = 0; x < preview_width; ++x)
+            yuv[y * preview_width + x] = sample_preview(pixels, stride,
+                x * frame->width / preview_width, y * frame->height / preview_height, 1);
+    for (size_t y = 0; y < preview_height / 2; ++y)
+        for (size_t x = 0; x < preview_width / 2; ++x) {
+            size_t sx = x * frame->width / preview_width, sy = y * frame->height / preview_height;
+            size_t at = luma + y * preview_width + 2 * x;
+            yuv[at] = sample_preview(pixels + offset, stride, sx, sy, 2);
+            yuv[at + 1] = sample_preview(pixels + offset + 1, stride, sx, sy, 2);
+        }
+    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+    ready = ioctl(source, DMA_BUF_IOCTL_SYNC, &sync) == 0;
+
+done:
+    if (pixels != MAP_FAILED)
+        munmap((void *)pixels, length);
+    if (output != MAP_FAILED)
+        munmap(output, size);
+    close(dest);
+    if (ready && rename(ML_HEIF_DNG_PREVIEW_TEMP, ML_HEIF_DNG_PREVIEW) == 0)
+        return;
+    unlink(ML_HEIF_DNG_PREVIEW_TEMP);
+}
+
 __attribute__((visibility("default")))
 int ml_heif_stage_direct_frame(int source, const struct ml_heif_direct_frame *frame,
                               uint32_t stride, uint32_t chroma_offset)
@@ -365,10 +427,10 @@ int ml_heif_stage_direct_frame(int source, const struct ml_heif_direct_frame *fr
     int ticket = lock_frame_ticket(&info);
     if (ticket < 0)
         return ticket;
-    /* For DNG-only capture the NV21 result confirms the shutter timestamp.
-     * Return its buffer normally without mapping or copying its pixels. */
-    if (!access(ML_HEIF_RAW_OUTPUT, F_OK))
+    if (!access(ML_HEIF_RAW_OUTPUT, F_OK)) {
+        stage_dng_preview(source, frame, stride, chroma_offset, length, layout->proxy_width);
         return ticket;
+    }
     int out = info.st_size == sizeof(struct ml_heif_disk_ticket) ?
               open_disk_frame(ticket, payload) : -EINVAL;
     if (out < 0) {

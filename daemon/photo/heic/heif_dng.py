@@ -83,11 +83,14 @@ def parse_calibration(data):
     return validate_calibration(tags)
 
 
-def encode_tiff(root, exif):
+def encode_tiff(root, exif, sub=None):
     root = dict(root)
-    exif_at = 8 + 6 + 12 * (len(root)+1)
+    exif_at = 8 + 6 + 12 * (len(root) + 1 + (sub is not None))
     root[0x8769] = integers(4, exif_at)
     data_at = exif_at + 6 + 12 * len(exif)
+    if sub is not None:
+        root[330] = integers(4, data_at)
+        data_at += 6 + 12 * len(sub)
     values = bytearray()
 
     def encode_ifd(tags):
@@ -105,7 +108,10 @@ def encode_tiff(root, exif):
             result.extend(struct.pack("<HHI", tag, kind, count) + inline)
         return result + bytes(4)
 
-    return b"II*\0" + struct.pack("<I", 8) + encode_ifd(root) + encode_ifd(exif) + values
+    directories = encode_ifd(root) + encode_ifd(exif)
+    if sub is not None:
+        directories += encode_ifd(sub)
+    return b"II*\0" + struct.pack("<I", 8) + directories + values
 
 
 def lens_gain_samples(gain):
@@ -121,7 +127,12 @@ def lens_gain_samples(gain):
 def lens_opcodes(dimensions, gain):
     width, height = dimensions
     rows, columns, channels = GAIN_POINTS
-    samples = struct.pack(f">{rows*columns*channels}f", *lens_gain_samples(gain))
+    # The ISP's unequal channel gains add a green cast at the RAW corners.
+    # Apply the green plane equally to RGB to retain the measured falloff
+    # correction without changing the local colour balance.
+    green = lens_gain_samples(gain)[1::channels]
+    samples = struct.pack(f">{rows*columns*channels}f",
+                          *(value for value in green for _ in range(channels)))
     geometry = struct.pack(">10I4dI", 0, 0, height, width, 0, channels, 1, 1, rows, columns,
                            1/(rows-1), 1/(columns-1), 0, 0, channels)
     # The original files declare identity rectilinear warp for all three
@@ -131,7 +142,7 @@ def lens_opcodes(dimensions, gain):
             geometry + samples + struct.pack(">4I", 1, 0x01030000, 0, len(identity)) + identity)
 
 
-def write_header(fd, dimensions, record, exif, calibration, gain):
+def write_header(fd, dimensions, record, exif, calibration, gain, *, preview=None):
     width, height = dimensions
     r, g, b = record.get("awb", (0, 0, 0))
     predictive, adrc = record.get("predictive", 0), record.get("adrc", 0)
@@ -151,11 +162,36 @@ def write_header(fd, dimensions, record, exif, calibration, gain):
         0xc62b: fractions(5, 1), 0xc62c: fractions(5, 1),
         0xc68d: integers(4, 0, 0, height, width), 0xc74e: (7, len(opcodes), opcodes),
     })
-    head = encode_tiff(tags, exif)
+    end = HEADER_BYTES + payload
+    if preview is not None:
+        jpeg, preview_width, preview_height = preview
+        try:
+            # The Bayer data already occupies this file. If the optional
+            # preview cannot be appended, keep the complete Bayer strip.
+            if os.pwrite(fd, jpeg, end) != len(jpeg):
+                raise OSError("DNG JPEG 预览写入不完整")
+        except OSError:
+            preview = None
+    if preview is None:
+        head = encode_tiff(tags, exif)
+    else:
+        root_tags = ROOT_TAGS | {0xc628, 0xc62a, 0xc62b, 0xc62c}
+        root = {tag: tags.pop(tag) for tag in root_tags if tag in tags}
+        root.update({
+            254: integers(4, 1), 256: integers(4, preview_width), 257: integers(4, preview_height),
+            258: integers(3, 8, 8, 8), 259: integers(3, 7), 262: integers(3, 6),
+            273: integers(4, end), 277: integers(3, 3), 278: integers(4, preview_height),
+            279: integers(4, len(jpeg)), 284: integers(3, 1), 530: integers(3, 2, 2),
+            531: integers(3, 1), 50970: integers(4, 2),
+            532: fractions(5, 0, 255, 128, 255, 128, 255),
+        })
+        head = encode_tiff(root, exif, tags)
+        end += len(jpeg)
     if len(head) > HEADER_BYTES or os.pwrite(fd, head, 0) != len(head):
         raise OSError("DNG 文件头写入不完整")
-    os.ftruncate(fd, HEADER_BYTES + payload)
+    os.ftruncate(fd, end)
     os.fsync(fd)
+    return preview is not None
 
 
 def hdr_render_settings(calibration, record, gain):

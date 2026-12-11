@@ -26,6 +26,7 @@ from ..live_photo.live_photo_service import (
 from ..live_photo.live_photo_pair import write_paired_movie
 from ..media import ShotFiles, media_folders
 from ..preview import wait_for_photo_preview
+from ..raw.preview_compactor import jpeg_header, scan_end
 from ..resources import health, memory_available
 
 if __package__ == "photo.heic":
@@ -56,6 +57,9 @@ DISK_FRAME = Path("/mnt/media_rw/emulated/.magicaction5-photo-spool/frame.nv12")
 DIRECT_RAW = DISK_FRAME.with_name("direct.raw16")
 DIRECT_RAW_FRAME = NATIVE / "direct-raw.frame"
 DIRECT_GAIN = NATIVE / "direct-gain.bin"
+DNG_PREVIEW = NATIVE / "dng-preview.nv21"
+DNG_PREVIEW_TEMP = NATIVE / "dng-preview.tmp"
+DNG_PREVIEW_YUV_LIMIT = DIRECT_FRAME_LAYOUT.size + 1280 * 720 * 3 // 2
 DIRECT_RAW_PROFILE = NATIVE / "direct-raw-profile.json"
 SAVED_RAW_PROFILE = NATIVE_ENABLE.with_name("raw-calibration.json")
 BURST = NATIVE / "burst"
@@ -194,7 +198,8 @@ def clear_direct_receipts():
             DIRECT_RAW.unlink(missing_ok=True)
         except OSError:
             pass  # The internal volume may be detached.
-    for path in (DIRECT_SHUTTER, DIRECT_FRAME, DIRECT_METADATA, DIRECT_RAW_FRAME, DIRECT_GAIN):
+    for path in (DIRECT_SHUTTER, DIRECT_FRAME, DIRECT_METADATA, DIRECT_RAW_FRAME, DIRECT_GAIN,
+                 DNG_PREVIEW, DNG_PREVIEW_TEMP):
         path.unlink(missing_ok=True)
 
 
@@ -1087,7 +1092,35 @@ def wait_for_direct_raw(record, dimensions, deadline):
     raise RuntimeError("相机未完成本次 HEIC 的 Bayer 写入")
 
 
-def publish_direct_dng(output, dimensions, record, exif_fields, raw_result, *, unique_name=False):
+def encode_dng_preview(record, dimensions):
+    data = direct_receipt(DNG_PREVIEW, DNG_PREVIEW_YUV_LIMIT)
+    header = DIRECT_FRAME_LAYOUT.size
+    if len(data) < header:
+        raise ValueError("DNG 预览回执不完整")
+    timestamp, width, height = DIRECT_FRAME_LAYOUT.unpack_from(data)
+    raw_width, raw_height = dimensions
+    expected_width = 960 if raw_width * 3 == raw_height * 4 else 1280
+    if (timestamp != record["timestamp_ns"] or (width, height) != (expected_width, 720) or
+            len(data) != header + width * height * 3 // 2):
+        raise ValueError("DNG 预览与本次 Bayer 曝光不匹配")
+    result = subprocess.run(
+        ["/usr/bin/gst-launch-1.0", "-q",
+         "--gst-plugin-load=/usr/lib/gstreamer-1.0/libgstcoreelements.so,"
+         "/usr/lib/gstreamer-1.0/libgstrawparse.so,/usr/lib/gstreamer-1.0/libgstjpeg.so",
+         "fdsrc", "fd=0", "!", "rawvideoparse", "format=nv21",
+         f"width={width}", f"height={height}", "!", "jpegenc", "quality=85", "!", "fdsink", "fd=1"],
+        input=data[header:], capture_output=True, check=True, timeout=2.0,
+        env=dict(os.environ, GST_PLUGIN_SYSTEM_PATH_1_0="", GST_PLUGIN_PATH_1_0="",
+                 GST_REGISTRY=str(NATIVE / "dng-preview-gst-registry.bin")))
+    jpeg = result.stdout
+    scan, size, mpf, _ = jpeg_header(jpeg)
+    if size != (width, height) or mpf is not None or scan_end(jpeg, scan, len(jpeg)) != len(jpeg):
+        raise ValueError("DNG 预览 JPEG 格式或尺寸无效")
+    return jpeg, width, height
+
+
+def publish_direct_dng(output, dimensions, record, exif_fields, raw_result, *, unique_name=False,
+                       preview=None, log=None):
     (device, inode, mount), gain = raw_result
     calibration = heif_dng.parse_calibration(direct_receipt(DIRECT_RAW_PROFILE, 4096))
     fd = os.open(DIRECT_RAW, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
@@ -1098,7 +1131,9 @@ def publish_direct_dng(output, dimensions, record, exif_fields, raw_result, *, u
                 (info.st_dev, info.st_ino, disk_mount_id(fd)) != (device, inode, mount) or
                 info.st_size != heif_dng.HEADER_BYTES + ((payload + 4095) & ~4095)):
             raise ValueError("DNG 的 Bayer 磁盘暂存无效")
-        heif_dng.write_header(fd, dimensions, record, exif_fields, calibration, gain)
+        embedded = heif_dng.write_header(fd, dimensions, record, exif_fields, calibration, gain, preview=preview)
+        if preview is not None and not embedded and log is not None:
+            log("仅 RAW: JPEG 预览写入失败，已保留 Bayer 数据")
         folder = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
             if disk_mount_id(folder) == mount:
@@ -1579,8 +1614,14 @@ def watch_native_heif(log):
                             if raw_result is not None and not REJECT.exists():
                                 raw_complete = started
                                 try:
+                                    try:
+                                        preview = encode_dng_preview(record, captured)
+                                    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                                        log(f"仅 RAW: JPEG 预览不可用 ({exc})")
+                                        preview = None
                                     dng = publish_direct_dng(output.with_suffix(".DNG"), captured, record,
-                                                             capture_exif_fields(record), raw_result, unique_name=True)
+                                                             capture_exif_fields(record), raw_result, unique_name=True,
+                                                             preview=preview, log=log)
                                     log(f"仅 RAW {dng.name} sensor_ns={record['timestamp_ns']}")
                                 finally:
                                     # Native idle follows ticket release. Reclaim below,

@@ -47,7 +47,7 @@ class LensGainTest(unittest.TestCase):
             self.assertEqual(second.read_bytes(), b"second")
             self.assertEqual(second.name, first.stem + "_001.DNG")
 
-    def test_dng_and_hdr_use_the_same_rgb_samples_at_each_grid_point(self):
+    def test_dng_corrects_falloff_without_applying_different_rgb_gains(self):
         rows, columns, channels = dng.GAIN_POINTS
         points = rows * columns
         planes = [tuple(base + point / 256 for point in range(points)) for base in (1, 2, 3)]
@@ -56,13 +56,72 @@ class LensGainTest(unittest.TestCase):
         samples = struct.Struct(f">{points * channels}f")
         opcode = dng.lens_opcodes((4000, 2256), isp_gain)
         offset = struct.calcsize(">I4I10I4dI")
-        self.assertEqual(samples.unpack_from(opcode, offset), expected)
+        self.assertEqual(samples.unpack_from(opcode, offset),
+                         tuple(value for value in planes[1] for _ in range(channels)))
 
         matrix = dng.fractions(10, 1, 0, 0, 0, 1, 0, 0, 0, 1)
         calibration = {50721: matrix, 50722: matrix, 50714: dng.integers(3, 0, 0, 0, 0)}
         record = {"awb": (1, 1, 1), "predictive": 1, "adrc": 1}
         config = dng.hdr_render_settings(calibration, record, isp_gain)
         self.assertEqual(struct.unpack(f"<{points * channels}f", config[13 * 4:]), expected)
+
+
+class DngPreviewTest(unittest.TestCase):
+    def test_preview_ifd_points_to_jpeg_after_the_unchanged_bayer_strip(self):
+        dimensions = (16, 12)
+        bayer = b"\x12\x34" * (dimensions[0] * dimensions[1])
+        jpeg = b"\xff\xd8test JPEG\xff\xd9"
+        record = {"awb": (1, 1, 1), "predictive": 1, "adrc": 1}
+        with tempfile.TemporaryFile() as stream:
+            stream.seek(dng.HEADER_BYTES)
+            stream.write(bayer)
+            stream.flush()
+            self.assertTrue(dng.write_header(stream.fileno(), dimensions, record, {}, {},
+                                             (1,) * 663, preview=(jpeg, 960, 720)))
+            stream.seek(0)
+            data = stream.read()
+        order, root_offset = dng.tiff(data, 0, len(data))
+        root = dng.entries(data, order, root_offset, len(data))
+
+        def long_ifd_value(tags, tag):
+            return struct.unpack_from("<I", data, tags[tag][2])[0]
+
+        raw_ifd = dng.entries(data, order, long_ifd_value(root, 330), len(data))
+        self.assertEqual(long_ifd_value(raw_ifd, 273), dng.HEADER_BYTES)
+        self.assertEqual(long_ifd_value(raw_ifd, 279), len(bayer))
+        self.assertEqual(long_ifd_value(root, 273), dng.HEADER_BYTES + len(bayer))
+        self.assertEqual(long_ifd_value(root, 279), len(jpeg))
+        self.assertEqual(data[dng.HEADER_BYTES:], bayer + jpeg)
+
+    def test_preview_for_a_different_sensor_timestamp_is_not_encoded(self):
+        yuv = heif.DIRECT_FRAME_LAYOUT.pack(9, 960, 720) + bytes(960 * 720 * 3 // 2)
+        with (patch.object(heif, "direct_receipt", return_value=yuv),
+              patch.object(heif.subprocess, "run") as encode):
+            with self.assertRaisesRegex(ValueError, "Bayer 曝光不匹配"):
+                heif.encode_dng_preview({"timestamp_ns": 10}, (3648, 2736))
+        encode.assert_not_called()
+
+    def test_short_optional_jpeg_write_still_saves_the_bayer_dng(self):
+        dimensions = (16, 12)
+        bayer = bytes(dimensions[0] * dimensions[1] * 2)
+        record = {"awb": (1, 1, 1), "predictive": 1, "adrc": 1}
+        pwrite = os.pwrite
+
+        def write(fd, data, offset):
+            return pwrite(fd, data[:5] if offset else data, offset)
+
+        with tempfile.TemporaryFile() as stream:
+            stream.seek(dng.HEADER_BYTES)
+            stream.write(bayer)
+            stream.flush()
+            with patch.object(dng.os, "pwrite", side_effect=write):
+                self.assertFalse(dng.write_header(stream.fileno(), dimensions, record, {}, {},
+                                                  (1,) * 663, preview=(b"preview JPEG", 960, 720)))
+            stream.seek(0)
+            data = stream.read()
+        order, root_offset = dng.tiff(data, 0, len(data))
+        self.assertNotIn(330, dng.entries(data, order, root_offset, len(data)))
+        self.assertEqual(data[dng.HEADER_BYTES:], bayer)
 
 
 class HeifBurstTest(unittest.TestCase):
