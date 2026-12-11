@@ -729,7 +729,7 @@ def wait_for_native_encoder(dimensions, storage, log, *, minimum=ENCODE_MEMORY,
         time.sleep(0.15)
 
 
-def recover_disk_capture_memory(mode, dimensions, log, *, pause_live=False):
+def recover_disk_capture_memory(mode, dimensions, log, *, pause_live=False, published_single_heic=False):
     if mode[2] != 2 or not STAMP.exists() or not ENABLED.exists() or native_capture_mode() != mode:
         return
     large = dimensions[0] > 4000
@@ -740,13 +740,17 @@ def recover_disk_capture_memory(mode, dimensions, log, *, pause_live=False):
     volume = DISK_FRAME.parent.parent
     if volume.stat().st_dev == volume.parent.stat().st_dev:
         return
+    if published_single_heic and direct_shutter_active():
+        # The still controller waits for this link to go away before reporting
+        # idle. STAMP still excludes the next shutter and format changes.
+        DIRECT_SHUTTER.unlink(missing_ok=True)
     with pause_for_heic() if pause_live else nullcontext():
         release_native_photo_memory(dimensions, mode[3], minimum)
         label = "L 档拍后回收" if large else "恢复下次拍摄内存"
         log(f"HEIC native: {label} {available} → {memory_available()} KiB")
 
 
-def finish_native_heif_shot(mode, dimensions, log, *, pause_live=False):
+def finish_native_heif_shot(mode, dimensions, log, *, pause_live=False, published_single_heic=False):
     # Free the disk slot and keep the shutter ticket until the idle graph is
     # ready. Neither another shutter nor a HEIC format switch may take it yet.
     if not clear_native_heif_shot(keep_ticket=True):
@@ -754,7 +758,8 @@ def finish_native_heif_shot(mode, dimensions, log, *, pause_live=False):
     REJECT.unlink(missing_ok=True)
     try:
         if not (direct_shutter_active() and mode[3] == 2 and dimensions[0] > 4000):
-            recover_disk_capture_memory(mode, dimensions, log, pause_live=pause_live)
+            recover_disk_capture_memory(mode, dimensions, log, pause_live=pause_live,
+                                        published_single_heic=published_single_heic)
     except (OSError, RuntimeError, ValueError) as exc:
         log(f"HEIC 缓冲恢复: {exc}")
     finally:
@@ -1751,6 +1756,7 @@ def watch_native_heif(log):
                     if ready and (direct_result or (not direct and complete)):
                         hdr_mode = hdr_output_mode()
                         publishing = False
+                        published_single_heic = False
                         try:
                             live_timing = wait_for_live_spool(live_wall, log) if live_wall is not None else None
                             if live_wall is not None and live_timing is None:
@@ -1781,6 +1787,8 @@ def watch_native_heif(log):
                                                 report_photo_publication(output, destination, direct_result[1])
                                             except (OSError, ValueError) as exc:
                                                 log(f"HEIC 入库回执失败，文件已保留: {exc}")
+                                            else:
+                                                published_single_heic = True
                                     elif hdr_mode:
                                         raise RuntimeError("HDR HEIC 需要同帧 RAW 直出")
                                     elif live_timing is None:
@@ -1806,7 +1814,8 @@ def watch_native_heif(log):
                                     log(f"HEIC 失败后保存 DNG: {exc}")
                             raise
                         finally:
-                            finish_native_heif_shot(mode, captured_dimensions, log)
+                            finish_native_heif_shot(mode, captured_dimensions, log,
+                                                    published_single_heic=published_single_heic)
                             recent.clear()
                     elif (REJECT.exists() and (direct or complete)) or len(shots) > 1 or now - started > CAPTURE_TIMEOUT * 1_000_000_000:
                         captured, requested = READY.exists(), REQUEST.exists()

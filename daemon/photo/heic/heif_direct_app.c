@@ -1811,10 +1811,11 @@ static int register_published_photo(void *handler, void *token, uint64_t delay)
     return rc;
 }
 
-static bool catalog_busy(uint64_t now)
+static bool catalog_busy(uint64_t now, bool heic_only)
 {
     pthread_mutex_lock(&catalog.lock);
-    bool busy = catalog.running || (catalog.files[0].wall && now < catalog.expires);
+    bool busy = (catalog.running || (catalog.files[0].wall && now < catalog.expires)) &&
+                (!heic_only || internal_heic_still(catalog.path));
     pthread_mutex_unlock(&catalog.lock);
     return busy;
 }
@@ -1893,19 +1894,24 @@ struct heic_catalog_wait {
     char path[DCF_NAME_BYTES];
 };
 
-static int64_t await_single_heic(void *token, unsigned removed)
+/* Owned by the still looper, like pending. The timer carries only a wall
+ * token so an old callback cannot consume a newer shot's receipt. */
+static struct heic_catalog_wait waiting_heic;
+
+static void queue_waiting_heic(uint64_t now)
 {
-    struct heic_catalog_wait *shot = token;
-    uint64_t now = clock_ns(CLOCK_BOOTTIME);
+    struct heic_catalog_wait *shot = &waiting_heic;
+    if (!shot->wall)
+        return;
     pthread_mutex_lock(&result_lock);
     bool current = requested_wall == shot->wall;
     pthread_mutex_unlock(&result_lock);
     void *owners[3];
-    if (removed || !now || now >= shot->expires || !current ||
+    if (!now || now >= shot->expires || !current ||
         !read_stock(shot->still, owners, sizeof(owners)) || owners[0] != shot->tree || owners[2] != shot->mode ||
         shot->storage != photo_storage_device(shot->still)) {
-        free(shot);
-        return -1;
+        shot->wall = 0;
+        return;
     }
     struct photo_publication file;
     if (read_photo_publications(&file, 1, shot->wall) && memcmp(&file, &shot->rejected, sizeof(file))) {
@@ -1920,12 +1926,22 @@ static int64_t await_single_heic(void *token, unsigned removed)
                 fprintf(stderr, "MagicAction5: HEIC catalog waiting for single preview (%d) wall=%llu %s\n",
                         rc, (unsigned long long)shot->wall, shot->path);
             } else if (schedule_photo_catalog(shot->storage, &file, 1, now)) {
-                free(shot);
-                return -1;
+                shot->wall = 0;
             }
         }
     }
-    return 250000;
+}
+
+static int64_t await_single_heic(void *token, unsigned removed)
+{
+    if ((uintptr_t)token != waiting_heic.wall)
+        return -1;
+    if (removed) {
+        waiting_heic.wall = 0;
+        return -1;
+    }
+    queue_waiting_heic(clock_ns(CLOCK_BOOTTIME));
+    return waiting_heic.wall ? 250000 : -1;
 }
 
 static int64_t finish_direct_capture(void *unused, unsigned removed)
@@ -1945,8 +1961,10 @@ static int64_t finish_direct_capture(void *unused, unsigned removed)
     struct iovec local = {owners, sizeof(owners)}, remote = {pending.still, sizeof(owners)};
     bool owned = now && process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == sizeof(owners) &&
                  owners[0] == pending.tree && owners[2] == pending.mode;
-    if (owned && !active)
+    if (owned && !active) {
         queue_published_photo(now);
+        queue_waiting_heic(now);
+    }
     if (pending.burst_wall && !active && complete_stock_burst())
         goto stop;
     if (owned) {
@@ -2102,13 +2120,18 @@ int cs_comm_still_topmode_start_capture(void *still, unsigned use, unsigned coun
     if (burst.wall_ns && ((burst.storage == 2) != raw || layout->width != burst.width || layout->height != burst.height ||
                           !atomic_load(&burst_signal_ready) || !ml_heif_burst_fits(&burst)))
         return -EAGAIN;
+    // A shot whose controller finished before encoding may still have an
+    // unread publication. Enqueue it before DCF can reserve another name.
+    queue_waiting_heic(boot);
+    if (catalog_busy(boot, true))
+        return -EBUSY;
     int reserved = ml_heif_request_direct_shutter();
     if (reserved != 1)
         return reserved < 0 ? reserved : -EAGAIN;
 
     bool dng = raw && !access(ML_HEIF_RAW_OUTPUT, F_OK);
     uint64_t shot_wall = burst.wall_ns ? burst.wall_ns : wall;
-    if (dng && catalog_busy(boot)) {
+    if (dng && catalog_busy(boot, false)) {
         cancel_shutter(wall);
         return -EBUSY;
     }
@@ -2187,18 +2210,12 @@ int cs_comm_still_topmode_start_capture(void *still, unsigned use, unsigned coun
         return -EIO;
     }
     if (!raw && photo_storage && internal_heic_still(path) && access(ML_LIVE_ENABLE, F_OK)) {
-        struct heic_catalog_wait *shot = calloc(1, sizeof(*shot));
-        if (shot) {
-            shot->still = still;
-            shot->tree = pending.tree;
-            shot->mode = pending.mode;
-            shot->storage = photo_storage;
-            shot->wall = shot_wall;
-            shot->expires = boot + UINT64_C(35000000000);
-            memcpy(shot->path, path, sizeof(shot->path));
-            if (!timer(250000, await_single_heic, shot))
-                free(shot);
-        }
+        waiting_heic = (struct heic_catalog_wait){
+            .still = still, .tree = pending.tree, .mode = pending.mode, .storage = photo_storage,
+            .wall = shot_wall, .expires = boot + UINT64_C(35000000000),
+        };
+        memcpy(waiting_heic.path, path, sizeof(waiting_heic.path));
+        timer(250000, await_single_heic, (void *)(uintptr_t)shot_wall);
     }
     return 0;
 }

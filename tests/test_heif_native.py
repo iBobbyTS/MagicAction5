@@ -733,7 +733,7 @@ class HeifDirectCaptureTest(unittest.TestCase):
                     patch.object(heif, "wait_for_native_encoder", side_effect=detail),
                     patch.object(heif, "capture_exif_fields", return_value={}),
                     patch.object(heif, "publish_direct_dng", side_effect=save),
-                    patch.object(heif, "finish_native_heif_shot", side_effect=lambda *_: events.append("finish")),
+                    patch.object(heif, "finish_native_heif_shot", side_effect=lambda *_, **kw: events.append("finish")),
                     patch.object(heif, "clear_native_heif_shot"),
                     patch.object(heif.time, "sleep", side_effect=StopWatcher),
                     self.assertRaises(StopWatcher),
@@ -742,6 +742,45 @@ class HeifDirectCaptureTest(unittest.TestCase):
                 self.assertEqual(events, ["finish"] if hdr_mode == 1 else ["raw", "finish"])
                 self.assertEqual(output.with_suffix(".DNG").is_file(), hdr_mode != 1)
                 self.assertFalse(output.exists())
+
+    def test_only_published_internal_sdr_single_shots_release_before_reclaim(self):
+        class StopWatcher(Exception):
+            pass
+
+        for receipt_failed, sdr in ((False, True), (True, True), (False, False)):
+            with self.subTest(receipt_failed=receipt_failed, sdr=sdr), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                enabled, stamp, ready = (root / name for name in ("enabled", "stamp", "ready"))
+                for path in (enabled, stamp, ready):
+                    path.touch()
+                source = Path("/mnt/media_rw/emulated/DCIM/DJI_001/shot.JPG")
+                destination = source.with_suffix(".HEIC")
+                record = {"timestamp_ns": 100}
+                dimensions = (8000, 4512)
+                mode = (*dimensions, 2, 1)
+                log = Mock()
+
+                with (
+                    patch.multiple(heif, ENABLED=enabled, STAMP=stamp, READY=ready,
+                                   BURST=root / "burst", RAW_OUTPUT=root / "raw-output"),
+                    patch.object(heif, "ShotFiles", return_value=Mock(drain=Mock(return_value=[]))),
+                    patch.object(heif, "native_capture_mode", return_value=mode),
+                    patch.object(heif, "live_shutter", return_value=(1, None)),
+                    patch.object(heif, "direct_shutter_active", return_value=True),
+                    patch.object(heif, "disk_capture_dimensions", return_value=dimensions),
+                    patch.object(heif, "direct_photo", return_value=(source, record)),
+                    patch.object(heif, "hdr_output_mode", return_value=0 if sdr else 1),
+                    patch.object(heif, "stage_native_frame", return_value=(nullcontext(), root / "frame")),
+                    patch.object(heif, "wait_for_native_encoder"),
+                    patch.object(heif, "publish_direct_heic", return_value=destination),
+                    patch.object(heif, "report_photo_publication",
+                                 side_effect=OSError("receipt failure") if receipt_failed else None) as report,
+                    patch.object(heif, "finish_native_heif_shot", side_effect=StopWatcher) as finish,
+                    self.assertRaises(StopWatcher),
+                ):
+                    heif.watch_native_heif(log)
+                self.assertEqual(report.call_count, int(sdr))
+                finish.assert_called_once_with(mode, dimensions, log, published_single_heic=sdr and not receipt_failed)
 
     def test_direct_shutter_must_reference_the_active_receipt(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -991,6 +1030,52 @@ class HeifMemoryReleaseTest(unittest.TestCase):
                     shutter.unlink()
                     heif.recover_disk_capture_memory(mode, dimensions, Mock())
                     release.assert_not_called()
+
+    def test_published_single_heic_can_finish_before_reclaiming_for_next_shot(self):
+        for dimensions, minimum in (((4000, 2256), heif.DISK_CAPTURE_MEMORY),
+                                    ((8000, 4512), heif.LARGE_RECOVERY_MEMORY)):
+            for needs_recovery in (False, True):
+                with (self.subTest(dimensions=dimensions, needs_recovery=needs_recovery),
+                      tempfile.TemporaryDirectory() as folder):
+                    root = Path(folder)
+                    volume = root / "media"
+                    volume.mkdir()
+                    mode = (*dimensions, 2, 1)
+                    enabled, stamp, direct, receipt = (root / name for name in
+                                                        ("enabled", "shutter", "direct.shutter", "photo-published"))
+                    enabled.touch()
+                    stamp.touch(mode=0o600)
+                    os.link(stamp, direct)
+                    receipt.write_bytes(b"published")
+                    log = Mock()
+
+                    def reclaim(size, storage, target):
+                        self.assertEqual((size, storage, target), (dimensions, 1, minimum))
+                        self.assertFalse(heif.direct_shutter_active())
+                        self.assertTrue(stamp.exists())
+                        self.assertTrue(heif.native_heif_busy())
+                        self.assertEqual(receipt.read_bytes(), b"published")
+                        heif.reserve_native_frame(*mode[:3])
+                        raise RuntimeError("simulated reclaim failure")
+
+                    with (patch.multiple(heif, ENABLED=enabled, STAMP=stamp, DIRECT_SHUTTER=direct,
+                                         PHOTO_PUBLISHED=receipt, DISK_FRAME=volume / ".scratch" / "frame.nv12",
+                                         SLOT=root / "slot", REQUEST=root / "request", READY=root / "ready",
+                                         REJECT=root / "reject", HEIC_READY=root / "live-ready"),
+                          self.media_mount(volume), patch.object(heif, "native_capture_mode", return_value=mode),
+                          patch.object(heif, "memory_available", return_value=minimum - int(needs_recovery)),
+                          patch.object(heif, "release_native_photo_memory", side_effect=reclaim) as release,
+                          patch.object(heif, "reserve_disk_slot") as reserve):
+                        self.assertTrue(heif.finish_native_heif_shot(mode, dimensions, log, published_single_heic=True))
+                        reserve.assert_not_called()
+                    self.assertEqual(release.call_count, int(needs_recovery))
+                    self.assertFalse(stamp.exists())
+                    self.assertFalse(direct.exists())
+                    self.assertEqual(receipt.read_bytes(), b"published")
+                    if needs_recovery:
+                        log.assert_called_once_with("HEIC 缓冲恢复: simulated reclaim failure")
+                    else:
+                        log.assert_not_called()
 
     def test_large_finish_releases_shutter_after_draining_live_and_rebuilding(self):
         mode = (8000, 4512, 2, 2)
