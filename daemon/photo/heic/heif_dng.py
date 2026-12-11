@@ -83,14 +83,17 @@ def parse_calibration(data):
     return validate_calibration(tags)
 
 
-def encode_tiff(root, exif, sub=None):
+def encode_tiff(root, exif, *sub_ifds):
     root = dict(root)
-    exif_at = 8 + 6 + 12 * (len(root) + 1 + (sub is not None))
+    exif_at = 8 + 6 + 12 * (len(root) + 1 + bool(sub_ifds))
     root[0x8769] = integers(4, exif_at)
     data_at = exif_at + 6 + 12 * len(exif)
-    if sub is not None:
-        root[330] = integers(4, data_at)
-        data_at += 6 + 12 * len(sub)
+    if sub_ifds:
+        offsets = []
+        for tags in sub_ifds:
+            offsets.append(data_at)
+            data_at += 6 + 12 * len(tags)
+        root[330] = integers(4, *offsets)
     values = bytearray()
 
     def encode_ifd(tags):
@@ -108,9 +111,7 @@ def encode_tiff(root, exif, sub=None):
             result.extend(struct.pack("<HHI", tag, kind, count) + inline)
         return result + bytes(4)
 
-    directories = encode_ifd(root) + encode_ifd(exif)
-    if sub is not None:
-        directories += encode_ifd(sub)
+    directories = b"".join(encode_ifd(tags) for tags in (root, exif, *sub_ifds))
     return b"II*\0" + struct.pack("<I", 8) + directories + values
 
 
@@ -142,7 +143,18 @@ def lens_opcodes(dimensions, gain):
             geometry + samples + struct.pack(">4I", 1, 0x01030000, 0, len(identity)) + identity)
 
 
-def write_header(fd, dimensions, record, exif, calibration, gain, *, preview=None):
+def jpeg_directory(jpeg, width, height, offset):
+    return {
+        254: integers(4, 1), 256: integers(4, width), 257: integers(4, height),
+        258: integers(3, 8, 8, 8), 259: integers(3, 7), 262: integers(3, 6),
+        273: integers(4, offset), 277: integers(3, 3), 278: integers(4, height),
+        279: integers(4, len(jpeg)), 284: integers(3, 1), 530: integers(3, 2, 2),
+        531: integers(3, 1), 50970: integers(4, 2),
+        532: fractions(5, 0, 255, 128, 255, 128, 255),
+    }
+
+
+def write_header(fd, dimensions, record, exif, calibration, gain, *, preview=None, thumbnail=None):
     width, height = dimensions
     r, g, b = record.get("awb", (0, 0, 0))
     predictive, adrc = record.get("predictive", 0), record.get("adrc", 0)
@@ -164,12 +176,16 @@ def write_header(fd, dimensions, record, exif, calibration, gain, *, preview=Non
     })
     end = HEADER_BYTES + payload
     if preview is not None:
-        jpeg, preview_width, preview_height = preview
+        # Never invalidate the completed Bayer strip for a failed preview.
         try:
-            # The Bayer data already occupies this file. If the optional
-            # preview cannot be appended, keep the complete Bayer strip.
-            if os.pwrite(fd, jpeg, end) != len(jpeg):
-                raise OSError("DNG JPEG 预览写入不完整")
+            if thumbnail is not None and os.pwrite(fd, thumbnail[0], end) != len(thumbnail[0]):
+                thumbnail = None
+        except OSError:
+            thumbnail = None
+        preview_at = end + (len(thumbnail[0]) if thumbnail is not None else 0)
+        try:
+            if os.pwrite(fd, preview[0], preview_at) != len(preview[0]):
+                preview = None
         except OSError:
             preview = None
     if preview is None:
@@ -177,16 +193,17 @@ def write_header(fd, dimensions, record, exif, calibration, gain, *, preview=Non
     else:
         root_tags = ROOT_TAGS | {0xc628, 0xc62a, 0xc62b, 0xc62c}
         root = {tag: tags.pop(tag) for tag in root_tags if tag in tags}
-        root.update({
-            254: integers(4, 1), 256: integers(4, preview_width), 257: integers(4, preview_height),
-            258: integers(3, 8, 8, 8), 259: integers(3, 7), 262: integers(3, 6),
-            273: integers(4, end), 277: integers(3, 3), 278: integers(4, preview_height),
-            279: integers(4, len(jpeg)), 284: integers(3, 1), 530: integers(3, 2, 2),
-            531: integers(3, 1), 50970: integers(4, 2),
-            532: fractions(5, 0, 255, 128, 255, 128, 255),
-        })
-        head = encode_tiff(root, exif, tags)
-        end += len(jpeg)
+        # The bytes are already in their stored top-left orientation. The
+        # stock catalog requires this tag even when no rotation is needed.
+        root[274] = integers(3, 1)
+        if thumbnail is None:
+            root.update(jpeg_directory(*preview, end))
+            head = encode_tiff(root, exif, tags)
+        else:
+            root.update(jpeg_directory(*thumbnail, end))
+            root.pop(278)  # The stock thumbnail is a single complete strip.
+            head = encode_tiff(root, exif, tags, jpeg_directory(*preview, preview_at))
+        end = preview_at + len(preview[0])
     if len(head) > HEADER_BYTES or os.pwrite(fd, head, 0) != len(head):
         raise OSError("DNG 文件头写入不完整")
     os.ftruncate(fd, end)

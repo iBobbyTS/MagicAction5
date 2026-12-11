@@ -43,8 +43,8 @@ static void enqueue(uint32_t *queue, unsigned *count, uint32_t offset) {
     queue[(*count)++] = offset;
 }
 
-/* JPEG strips must have their own tables. Accept sequential and progressive
-   JPEG with matching encoded dimensions; discard camera alignment padding. */
+/* Check the JPEG frame and scan boundaries before forwarding it. Match the
+   encoded dimensions and discard the padding after the first EOI. */
 static size_t jpeg_extent(const unsigned char *b, const struct Segment *s) {
     size_t n = s->size;
     if (n < 4 || b[0] != 0xff || b[1] != 0xd8) return 0;

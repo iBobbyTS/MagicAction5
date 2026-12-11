@@ -93,6 +93,78 @@ class DngPreviewTest(unittest.TestCase):
         self.assertEqual(long_ifd_value(root, 279), len(jpeg))
         self.assertEqual(data[dng.HEADER_BYTES:], bayer + jpeg)
 
+    def test_catalog_layout_points_to_both_same_exposure_jpegs(self):
+        dimensions = (16, 12)
+        bayer = b"\x12\x34" * (16 * 12)
+        thumbnail = b"\xff\xd8small\xff\xd9"
+        preview = b"\xff\xd8screen\xff\xd9"
+        record = {"awb": (1, 1, 1), "predictive": 1, "adrc": 1}
+        with tempfile.TemporaryFile() as stream:
+            stream.seek(dng.HEADER_BYTES)
+            stream.write(bayer)
+            stream.flush()
+            self.assertTrue(dng.write_header(stream.fileno(), dimensions, record, {}, {}, (1,) * 663,
+                                             preview=(preview, 960, 720), thumbnail=(thumbnail, 160, 120)))
+            stream.seek(0)
+            data = stream.read()
+        order, root_at = dng.tiff(data, 0, len(data))
+        root = dng.entries(data, order, root_at, len(data))
+        kind, count, pointer_at = root[330]
+        self.assertEqual((kind, count), (4, 2))
+        raw_at, screen_at = struct.unpack_from("<II", data, struct.unpack_from("<I", data, pointer_at)[0])
+        raw = dng.entries(data, order, raw_at, len(data))
+        screen = dng.entries(data, order, screen_at, len(data))
+        self.assertEqual(struct.unpack_from("<H", data, root[274][2])[0], 1)
+        for directory, width, height, payload in ((root, 160, 120, thumbnail), (raw, 16, 12, bayer),
+                                                   (screen, 960, 720, preview)):
+            v = lambda tag: struct.unpack_from("<I", data, directory[tag][2])[0]
+            self.assertEqual((v(256), v(257), v(279)), (width, height, len(payload)))
+            self.assertEqual(data[v(273):v(273) + len(payload)], payload)
+        self.assertEqual(data[dng.HEADER_BYTES:], bayer + thumbnail + preview)
+
+    def test_short_thumbnail_write_keeps_single_jpeg_and_bayer(self):
+        dimensions = (16, 12)
+        bayer = b"\x12\x34" * (16 * 12)
+        thumbnail = b"\xff\xd8small\xff\xd9"
+        preview = b"\xff\xd8screen\xff\xd9"
+        record = {"awb": (1, 1, 1), "predictive": 1, "adrc": 1}
+        pwrite = os.pwrite
+
+        def short_thumb(fd, data, offset):
+            return pwrite(fd, data[:3] if data == thumbnail else data, offset)
+
+        with tempfile.TemporaryFile() as stream:
+            stream.seek(dng.HEADER_BYTES)
+            stream.write(bayer)
+            stream.flush()
+            with patch.object(dng.os, "pwrite", side_effect=short_thumb):
+                self.assertTrue(dng.write_header(stream.fileno(), dimensions, record, {}, {}, (1,) * 663,
+                                                 preview=(preview, 960, 720), thumbnail=(thumbnail, 160, 120)))
+            stream.seek(0)
+            data = stream.read()
+        order, root_at = dng.tiff(data, 0, len(data))
+        root = dng.entries(data, order, root_at, len(data))
+        self.assertEqual(root[330][:2], (4, 1))
+        self.assertEqual(data[dng.HEADER_BYTES:], bayer + preview)
+
+    def test_thumbnail_encoding_error_keeps_the_main_preview(self):
+        yuv = heif.DIRECT_FRAME_LAYOUT.pack(9, 960, 720) + bytes(960 * 720 * 3 // 2)
+        preview = (b"preview", 960, 720)
+        with (patch.object(heif, "direct_receipt", return_value=yuv),
+              patch.object(heif, "encode_dng_jpeg", side_effect=[preview, OSError("test failure")]) as encode):
+            self.assertEqual(heif.encode_dng_preview({"timestamp_ns": 9}, (3648, 2736)), (preview, None))
+        thumb_args = encode.call_args.args
+        self.assertEqual(thumb_args[1:], (160, 120))
+        self.assertEqual(len(thumb_args[0]), 160 * 120 * 3 // 2)
+
+    def test_nv21_thumbnail_preserves_chroma_order_and_aspect_ratio(self):
+        for width, expected_height in ((960, 120), (1280, 90)):
+            nv21 = bytes((17,)) * (width * 720) + b"\x99\x44" * (width * 720 // 4)
+            thumb, w, h = heif.scale_dng_thumbnail(nv21, width, 720)
+            self.assertEqual((w, h), (160, expected_height))
+            self.assertEqual(thumb[:w*h], b"\x11" * (w*h))
+            self.assertEqual(thumb[w*h:], b"\x99\x44" * (w*h//4))
+
     def test_preview_for_a_different_sensor_timestamp_is_not_encoded(self):
         yuv = heif.DIRECT_FRAME_LAYOUT.pack(9, 960, 720) + bytes(960 * 720 * 3 // 2)
         with (patch.object(heif, "direct_receipt", return_value=yuv),

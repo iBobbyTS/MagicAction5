@@ -104,7 +104,9 @@ static int request_image(void *self, uint32_t id, const struct Request *request)
     if (length == sizeof(request->path)) return LOAD_ERROR;
     if (length < 4 || strcasecmp(request->path + length - 4, ".dng"))
         return w->stock->request(w->stock, id, request);
-    if (!id || !request->done || request->path[0] != '/') return LOAD_ERROR;
+    /* The matched GUI uses source 0 for album bitmaps. Its separate direct
+       source path is not the MPF preview decoder. */
+    if (!id || !request->done || request->source != 0 || request->path[0] != '/') return LOAD_ERROR;
 
     int src = open(request->path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (src < 0) return LOAD_ERROR;

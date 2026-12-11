@@ -1085,7 +1085,25 @@ def wait_for_direct_raw(record, dimensions, deadline):
     raise RuntimeError("相机未完成本次 HEIC 的 Bayer 写入")
 
 
-def encode_dng_preview(record, dimensions):
+def scale_dng_thumbnail(nv21, width, height):
+    """Use the center of each sample cell, keeping interleaved VU pairs intact."""
+    out_w, out_h = 160, 120 if width == 960 else 90
+    xs = [(2 * x + 1) * width // (2 * out_w) for x in range(out_w)]
+    # The source chroma plane is half the width in VU pairs and half the
+    # height in rows; use the same center-based mapping as for luma.
+    uv_xs = [2 * ((2 * x + 1) * (width // 2) // out_w) for x in range(out_w // 2)]
+    out = bytearray()
+    for y in range(out_h):
+        offset = ((2 * y + 1) * height // (2 * out_h)) * width
+        out.extend(nv21[offset + x] for x in xs)
+    for y in range(out_h // 2):
+        offset = width * height + ((2 * y + 1) * (height // 2) // out_h) * width
+        for x in uv_xs:
+            out.extend(nv21[offset + x:offset + x + 2])
+    return out, out_w, out_h
+
+
+def encode_dng_preview(record, dimensions, *, log=None):
     data = direct_receipt(DNG_PREVIEW, DNG_PREVIEW_YUV_LIMIT)
     header = DIRECT_FRAME_LAYOUT.size
     if len(data) < header:
@@ -1096,13 +1114,25 @@ def encode_dng_preview(record, dimensions):
     if (timestamp != record["timestamp_ns"] or (width, height) != (expected_width, 720) or
             len(data) != header + width * height * 3 // 2):
         raise ValueError("DNG 预览与本次 Bayer 曝光不匹配")
+    nv21 = memoryview(data)[header:]
+    preview = encode_dng_jpeg(nv21, width, height)
+    try:
+        thumbnail = encode_dng_jpeg(*scale_dng_thumbnail(nv21, width, height))
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        if log is not None:
+            log(f"仅 RAW: 缩略图不可用，保留回看 JPEG ({exc})")
+        thumbnail = None
+    return preview, thumbnail
+
+
+def encode_dng_jpeg(nv21, width, height):
     result = subprocess.run(
         ["/usr/bin/gst-launch-1.0", "-q",
          "--gst-plugin-load=/usr/lib/gstreamer-1.0/libgstcoreelements.so,"
          "/usr/lib/gstreamer-1.0/libgstrawparse.so,/usr/lib/gstreamer-1.0/libgstjpeg.so",
          "fdsrc", "fd=0", "!", "rawvideoparse", "format=nv21",
          f"width={width}", f"height={height}", "!", "jpegenc", "quality=85", "!", "fdsink", "fd=1"],
-        input=data[header:], capture_output=True, check=True, timeout=2.0,
+        input=nv21, capture_output=True, check=True, timeout=2.0,
         env=dict(os.environ, GST_PLUGIN_SYSTEM_PATH_1_0="", GST_PLUGIN_PATH_1_0="",
                  GST_REGISTRY=str(NATIVE / "dng-preview-gst-registry.bin")))
     jpeg = result.stdout
@@ -1113,7 +1143,7 @@ def encode_dng_preview(record, dimensions):
 
 
 def publish_direct_dng(output, dimensions, record, exif_fields, raw_result, *, unique_name=False,
-                       preview=None, log=None):
+                       preview=None, thumbnail=None, log=None):
     (device, inode, mount), gain = raw_result
     calibration = heif_dng.parse_calibration(direct_receipt(DIRECT_RAW_PROFILE, 4096))
     fd = os.open(DIRECT_RAW, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
@@ -1124,7 +1154,8 @@ def publish_direct_dng(output, dimensions, record, exif_fields, raw_result, *, u
                 (info.st_dev, info.st_ino, disk_mount_id(fd)) != (device, inode, mount) or
                 info.st_size != heif_dng.HEADER_BYTES + ((payload + 4095) & ~4095)):
             raise ValueError("DNG 的 Bayer 磁盘暂存无效")
-        embedded = heif_dng.write_header(fd, dimensions, record, exif_fields, calibration, gain, preview=preview)
+        embedded = heif_dng.write_header(fd, dimensions, record, exif_fields, calibration, gain,
+                                         preview=preview, thumbnail=thumbnail)
         if preview is not None and not embedded and log is not None:
             log("仅 RAW: JPEG 预览写入失败，已保留 Bayer 数据")
         folder = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -1617,13 +1648,13 @@ def watch_native_heif(log):
                                 raw_complete = started
                                 try:
                                     try:
-                                        preview = encode_dng_preview(record, captured)
+                                        preview, thumbnail = encode_dng_preview(record, captured, log=log)
                                     except (OSError, ValueError, subprocess.SubprocessError) as exc:
                                         log(f"仅 RAW: JPEG 预览不可用 ({exc})")
-                                        preview = None
+                                        preview = thumbnail = None
                                     dng = publish_direct_dng(output.with_suffix(".DNG"), captured, record,
                                                              capture_exif_fields(record), raw_result, unique_name=True,
-                                                             preview=preview, log=log)
+                                                             preview=preview, thumbnail=thumbnail, log=log)
                                     log(f"仅 RAW {dng.name} sensor_ns={record['timestamp_ns']}")
                                 finally:
                                     # Native idle follows ticket release. Reclaim below,
