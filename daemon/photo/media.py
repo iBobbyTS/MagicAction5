@@ -38,7 +38,9 @@ class ShotFiles:
             if folder.name == "DCIM":
                 if event & ISDIR and event & (CREATE | MOVED_TO) and DCF_DIR.fullmatch(name):
                     self.add(path)
-            elif event & CLOSE and name not in self.known[folder] and path.suffix.upper() in {".JPG", ".DNG"}:
+            # Direct DNGs are synced and closed in staging before publication.
+            elif ((event & CLOSE or event & MOVED_TO and path.suffix.upper() == ".DNG")
+                  and name not in self.known[folder] and path.suffix.upper() in {".JPG", ".DNG"}):
                 self.known[folder].add(name)
                 yield path
 

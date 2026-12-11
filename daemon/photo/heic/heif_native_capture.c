@@ -365,6 +365,10 @@ int ml_heif_stage_direct_frame(int source, const struct ml_heif_direct_frame *fr
     int ticket = lock_frame_ticket(&info);
     if (ticket < 0)
         return ticket;
+    /* For DNG-only capture the NV21 result confirms the shutter timestamp.
+     * Return its buffer normally without mapping or copying its pixels. */
+    if (!access(ML_HEIF_RAW_OUTPUT, F_OK))
+        return ticket;
     int out = info.st_size == sizeof(struct ml_heif_disk_ticket) ?
               open_disk_frame(ticket, payload) : -EINVAL;
     if (out < 0) {

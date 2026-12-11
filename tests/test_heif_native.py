@@ -13,9 +13,40 @@ from unittest.mock import Mock, patch
 
 from daemon.photo.heic import heif_dng as dng, heif_service as heif
 from daemon.photo.live_photo import live_photo_pair as pair, live_photo_service as live
+from daemon.photo import session
+
+
+class RawSessionTest(unittest.TestCase):
+    def test_restore_rearms_after_daemon_restart_with_live_camera_graph(self):
+        photo = object.__new__(session.PhotoSession)
+        camera = Mock()
+        with (patch.object(photo, "raw_requested", return_value=True),
+              patch.object(photo, "set_format") as select,
+              patch.object(session, "native_heif_busy", return_value=False),
+              patch.object(session, "native_heif_ready", return_value=True),
+              patch.object(session, "native_capture_mode", side_effect=FileNotFoundError),
+              patch.object(session, "direct_app_geometry", return_value=(7296, 5472))):
+            photo.restore_raw(camera)
+        select.assert_called_once_with(camera, 2)
 
 
 class LensGainTest(unittest.TestCase):
+    def test_raw_only_publication_keeps_both_shots_with_the_same_stock_name(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            first = root / "DJI_20261210120000_0001_D.DNG"
+            first.write_bytes(b"first")
+            stage = root / "stage"
+            stage.write_bytes(b"second")
+            fd = os.open(root, os.O_RDONLY)
+            try:
+                second = heif.publish_dng_file(stage, fd, first, unique_name=True)
+            finally:
+                os.close(fd)
+            self.assertEqual(first.read_bytes(), b"first")
+            self.assertEqual(second.read_bytes(), b"second")
+            self.assertEqual(second.name, first.stem + "_001.DNG")
+
     def test_dng_and_hdr_use_the_same_rgb_samples_at_each_grid_point(self):
         rows, columns, channels = dng.GAIN_POINTS
         points = rows * columns
@@ -35,6 +66,23 @@ class LensGainTest(unittest.TestCase):
 
 
 class HeifBurstTest(unittest.TestCase):
+    def test_raw_burst_publishes_only_dng(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            frame = root / "12.rawz"
+            output = root / "DJI_20261210120000_0001_D_001.HEIC"
+
+            def stage(destination, frames, raw, dimensions):
+                (destination / frame.with_suffix(".DNG").name).write_bytes(b"Bayer")
+
+            with (patch.object(heif, "stage_burst_dngs", side_effect=stage),
+                  patch.object(heif, "run_burst_worker") as encode):
+                heif.publish_direct_burst([], [], root, [(frame, output, {"timestamp_ns": 12})],
+                                          Mock(), raw=root, dimensions=(3648, 2736), raw_only=True)
+            encode.assert_not_called()
+            self.assertEqual(output.with_suffix(".DNG").read_bytes(), b"Bayer")
+            self.assertFalse(output.exists())
+
     def test_pure_l43_nine_shot_uses_refined_reclaim(self):
         with tempfile.TemporaryDirectory() as folder:
             request = Path(folder) / "burst.headroom"

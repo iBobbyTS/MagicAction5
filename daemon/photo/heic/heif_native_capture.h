@@ -9,6 +9,7 @@
 #define ML_HEIF_NATIVE_DIR "/run/magicaction5-native-heif/"
 #endif
 #define ML_HEIF_NATIVE_ENABLE ML_HEIF_NATIVE_DIR "enabled"
+#define ML_HEIF_RAW_OUTPUT ML_HEIF_NATIVE_DIR "raw-output"
 #define ML_HEIF_NATIVE_SLOT ML_HEIF_NATIVE_DIR "slot.nv12"
 #define ML_HEIF_NATIVE_REQUEST ML_HEIF_NATIVE_DIR "request.nv12"
 #define ML_HEIF_NATIVE_READY ML_HEIF_NATIVE_DIR "ready.nv12"

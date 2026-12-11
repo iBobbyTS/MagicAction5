@@ -2,7 +2,7 @@
 from contextlib import contextmanager
 
 from .heic.heif_service import (
-    DISK_CAPTURE_MEMORY, arm_native_heif, direct_app_geometry, disable_native_heif,
+    DISK_CAPTURE_MEMORY, RAW_OUTPUT, arm_native_heif, direct_app_geometry, disable_native_heif,
     exit_direct_heif_preview, hdr_output_mode, native_capture_mode,
     native_heif_busy, native_heif_ready, refresh_native_heif_preview, set_hdr_output_mode,
     write_native_capture_mode,
@@ -12,7 +12,7 @@ from .live_photo.live_photo_service import (
     live_photo_ready, wait_live_photo_drained,
 )
 from .preview import prepare_photo_preview
-from .raw.selection import RAW_PREFERENCE, select_raw_only
+from .raw.selection import RAW_PREFERENCE, save_raw_preference, select_raw_only
 from .resources import memory_available
 from .settings import settle
 
@@ -53,6 +53,25 @@ class PhotoSession:
                 log(f"HEIC: 无法恢复本次开机的照片格式 ({exc})")
         if not self.heic:
             disable_native_heif()
+            if self.raw_requested():
+                RAW_OUTPUT.touch(mode=0o600)
+
+    def raw_requested(self):
+        return RAW_PREFERENCE.is_file() and not self.bracket_requested
+
+    def restore_raw(self, camera):
+        if not self.raw_requested() or not native_heif_ready() or native_heif_busy():
+            return
+        try:
+            mode = native_capture_mode()
+        except FileNotFoundError:
+            mode = None
+        # After a daemon-only restart the app can still own a live RAW graph
+        # even though the daemon cleared its output selection and disk slot.
+        if RAW_OUTPUT.is_file() and mode and mode[2:] == (2, 2) and direct_app_geometry() is not None:
+            return
+        if camera.connect() and camera.photo_idle():
+            self.set_format(camera, 2)
 
     def single_shot(self):
         return read_burst_selection() is False
@@ -61,7 +80,7 @@ class PhotoSession:
         return self.bracket_requested and not self.transition_failed and self.single_shot()
 
     def live_available(self, ready, single):
-        return self.live_requested and ready and single and not self.transition_failed
+        return self.live_requested and ready and single and not self.transition_failed and not self.raw_requested()
 
     def interval_available(self):
         return not (self.live_requested or self.heic or self.bracket_requested or self.transition_failed)
@@ -80,6 +99,7 @@ class PhotoSession:
             raise RuntimeError("当前连拍档位下不可用")
         hdr = hdr_output_mode()
         raw = RAW_PREFERENCE.exists()
+        raw_output = RAW_OUTPUT.exists()
         try:
             mode = native_capture_mode()
         except FileNotFoundError:
@@ -102,6 +122,10 @@ class PhotoSession:
                     disable_native_heif()
                 else:
                     write_native_capture_mode(*mode)
+                if raw_output:
+                    RAW_OUTPUT.touch(mode=0o600)
+                else:
+                    RAW_OUTPUT.unlink(missing_ok=True)
                 set_hdr_output_mode(hdr)
                 settle(camera, camera.picture_storage_format, camera.set_picture_storage_format, storage)
                 if picture is not None:
@@ -118,14 +142,14 @@ class PhotoSession:
 
     def set_interval(self, camera, enabled):
         if enabled:
-            if direct_app_geometry() is not None:
+            if not self.raw_requested() and direct_app_geometry() is not None:
                 try:
                     with self.change_pipeline(camera):
                         exit_direct_heif_preview(camera)
                         disable_native_heif()
                 finally:
                     camera.close()
-            else:
+            elif not self.raw_requested():
                 disable_native_heif()
             self.bracket_requested = self.live_requested = False
             self.heic = 0
@@ -146,6 +170,8 @@ class PhotoSession:
     def set_live(self, enabled):
         if not self.single_shot():
             raise RuntimeError("当前连拍档位下 Live Photo 不可用")
+        if enabled and self.raw_requested():
+            raise RuntimeError("仅 RAW 不生成 Live Photo 静帧")
         if enabled and not self.live_requested and live_photo_ready():
             if self.heic and native_capture_mode()[2] != 2:
                 raise RuntimeError("HEIC Live Photo 的磁盘暂存尚未就绪")
@@ -177,33 +203,36 @@ class PhotoSession:
         if native_heif_busy():
             raise RuntimeError("上一张照片还在写入")
         requested = {1: 1, 4: 2}.get(selected, 0)
-        if self.interval_enabled:
+        if self.interval_enabled and requested:
             raise RuntimeError("HEIC 需要空闲的普通照片模式")
-        if requested and not native_heif_ready():
-            raise RuntimeError("HEIC 未压缩取帧模块未就绪")
+        if (requested or selected == 2) and not native_heif_ready():
+            raise RuntimeError("原生照片取帧模块未就绪")
         with self.change_pipeline(camera):
             storage = requested or (2 if selected in (2, 3) else 1)
             single = self.single_shot()
             selected_hdr = requested and self.hdr_requested and single
             if selected_hdr:
                 storage = 2
-            if requested:
+            if requested or selected == 2:
                 settle(camera, camera.picture_storage_format, camera.set_picture_storage_format, storage)
-                prepare_photo_preview(self.log, DISK_CAPTURE_MEMORY, "HEIC", heic=True)
+                label = "仅 RAW" if selected == 2 else "HEIC"
+                prepare_photo_preview(self.log, DISK_CAPTURE_MEMORY, label, heic=True)
                 if memory_available() < DISK_CAPTURE_MEMORY:
-                    raise RuntimeError("HEIC 暂存所需内存尚未恢复")
-                arm_native_heif(camera.picture_format(), storage, live=self.live_requested and single)
+                    raise RuntimeError(f"{label} 暂存所需内存尚未恢复")
+                arm_native_heif(camera.picture_format(), storage, live=bool(requested and self.live_requested and single),
+                                raw_only=selected == 2)
             else:
                 disable_native_heif()
-                if selected == 2:
-                    select_raw_only(camera)
-                else:
-                    settle(camera, camera.picture_storage_format, camera.set_picture_storage_format, storage)
+                settle(camera, camera.picture_storage_format, camera.set_picture_storage_format, storage)
             refresh_native_heif_preview(camera)
             set_hdr_output_mode(requested if selected_hdr else 0)
-            if selected != 2:
+            if selected == 2:
+                save_raw_preference()
+            else:
                 RAW_PREFERENCE.unlink(missing_ok=True)
 
         self.heic = requested
+        if selected == 2:
+            self.live_requested = False
         if not requested:
             self.hdr_requested = False

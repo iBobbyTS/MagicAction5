@@ -34,7 +34,7 @@ MIN_PAUSE_LEAD = START_BEFORE_SHOT + MIN_OFF_TIME
 
 
 class IntervalPreview:
-    """Pause only between two real stills, after both stock outputs closed."""
+    """Pause between stills after the selected format has published its outputs."""
 
     def __init__(self, runtime, log):
         self.ownership = Path(runtime) / "interval-preview-owner"
@@ -42,6 +42,7 @@ class IntervalPreview:
         self.log = log
         self.files = None
         self.writes = {}
+        self.required = {".JPG", ".DNG"}
         self.preparing_shot = True
 
     def producer(self):
@@ -50,8 +51,9 @@ class IntervalPreview:
             raise RuntimeError("取景进程尚未就绪")
         return pid
 
-    def begin(self):
+    def begin(self, *, raw_only=False):
         self.preparing_shot = False
+        self.required = {".DNG"} if raw_only else {".JPG", ".DNG"}
         try:
             self.files = ShotFiles()
         except (OSError, RuntimeError) as exc:
@@ -73,6 +75,11 @@ class IntervalPreview:
             self.log(f"间隔拍摄保持取景: {exc}")
             return ()
 
+    def capture_written(self):
+        for path in self.take_file_events():
+            self.writes.setdefault(path.with_suffix(""), set()).add(path.suffix.upper())
+        return any(self.required <= suffixes for suffixes in self.writes.values())
+
     def tick(self, camera, shot_deadline):
         if self.ownership.exists():
             if time.monotonic() >= shot_deadline - START_BEFORE_SHOT:
@@ -81,11 +88,8 @@ class IntervalPreview:
             return
         if self.files is None or self.preparing_shot:
             return
-        for path in self.take_file_events():
-            self.writes.setdefault(path.with_suffix(""), set()).add(path.suffix.upper())
         pause_by = shot_deadline - MIN_PAUSE_LEAD
-        if time.monotonic() >= pause_by or not any(
-                {".JPG", ".DNG"} <= suffixes for suffixes in self.writes.values()):
+        if not self.capture_written() or time.monotonic() >= pause_by:
             return
         if not camera.photo_idle() or time.monotonic() >= pause_by:
             return

@@ -540,7 +540,7 @@ static bool start_bayer(const struct ml_heif_burst_plan *plan, const struct ml_h
         return false;
     }
     char nv21[128] = {0};
-    if (ml_heif_burst_compact_nv21(plan)) {
+    if (ml_heif_burst_compact_nv21(plan) && access(ML_HEIF_RAW_OUTPUT, F_OK)) {
         snprintf(nv21, sizeof(nv21), ML_HEIF_BURST_NV21_DIR "%llu", (unsigned long long)plan->wall_ns);
         if (mkdir(nv21, 0700)) {
             rmdir(directory);
@@ -1198,7 +1198,8 @@ int ml_interval_preview_apply(const void *format)
     uint64_t now=clock_ns(CLOCK_MONOTONIC);
     if(!valid || request.pid!=(uint64_t)getpid() || !now || request.deadline<=now ||
        request.deadline-now>UINT64_C(2000000000) || request.size!=number_at(format,8) ||
-       request.aspect!=number_at(format,0) || access(ML_HEIF_NATIVE_ENABLE,F_OK)==0 ||
+       request.aspect!=number_at(format,0) ||
+       (access(ML_HEIF_NATIVE_ENABLE,F_OK)==0 && access(ML_HEIF_RAW_OUTPUT,F_OK)!=0) ||
        access(ML_HEIF_NATIVE_STAMP,F_OK)==0 || access(ML_LIVE_ENABLE,F_OK)==0 ||
        lstat(INTERVAL_PREVIEW_REQUEST,&current) || current.st_ino!=info.st_ino ||
        current.st_dev!=info.st_dev)
@@ -1508,7 +1509,7 @@ int cs_comm_still_topmode_start_capture(void *still, unsigned use, unsigned coun
     bool raw = false;
     bool direct = direct_selection(&raw);
     if (!atomic_load(&native_direct_ready))
-        return stock(still, use, count);
+        return !access(ML_HEIF_RAW_OUTPUT, F_OK) ? -EAGAIN : stock(still, use, count);
     if (!direct || !still || !known_symbol((const void *)stock, TOPMODE, 0xc910))
         return -EAGAIN;
     bool ordinary = !use && !count && caller_is(TOPMODE, caller, 0x61220, &base);
@@ -1556,7 +1557,8 @@ int cs_comm_still_topmode_start_capture(void *still, unsigned use, unsigned coun
         return reserved < 0 ? reserved : -EAGAIN;
 
     char path[DCF_NAME_BYTES] = {0};
-    if (!select_photo_path(still, wall, path) || ml_live_photo_arm_direct(wall) < 0) {
+    if (!select_photo_path(still, wall, path) ||
+        (access(ML_HEIF_RAW_OUTPUT, F_OK) && ml_live_photo_arm_direct(wall) < 0)) {
         cancel_shutter(wall);
         return -EAGAIN;
     }

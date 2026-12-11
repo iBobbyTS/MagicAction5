@@ -8,6 +8,20 @@ from daemon.photo import interval_power
 
 
 class IntervalPowerTest(unittest.TestCase):
+    def test_raw_only_waits_for_dng_and_ignores_jpeg(self):
+        with tempfile.TemporaryDirectory() as root:
+            preview = interval_power.IntervalPreview(root, self.fail)
+            camera = Mock()
+            with patch.object(interval_power, "ShotFiles"):
+                preview.begin(raw_only=True)
+            preview.files.drain.side_effect = [[Path(root) / "other.JPG"], [Path(root) / "shot.DNG"]]
+            with (patch.object(preview, "pause") as pause,
+                  patch.object(interval_power.time, "monotonic", return_value=100)):
+                preview.tick(camera, 110)
+                pause.assert_not_called()
+                preview.tick(camera, 110)
+                pause.assert_called_once_with(camera)
+
     def test_preview_waits_for_the_raw_pair_and_resumes_before_next_shot(self):
         with tempfile.TemporaryDirectory() as root:
             log = Mock()

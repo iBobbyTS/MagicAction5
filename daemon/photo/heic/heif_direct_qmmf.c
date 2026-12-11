@@ -366,7 +366,8 @@ static void receive_picture(const void *closure, const unsigned *index, void *bu
     int signalled = returned ? -EIO : signal(condition);
 
     pthread_mutex_lock(&shot_lock);
-    shot.trim_due = !returned && !signalled && layout->width > 4000;
+    shot.trim_due = !returned && !signalled &&
+                    (layout->width > 4000 || !access(ML_HEIF_RAW_OUTPUT, F_OK));
     pthread_mutex_unlock(&shot_lock);
     reclaim_stills(owner);
     if (ticket < 0)
@@ -407,7 +408,8 @@ static void receive_burst_picture(const void *closure, const unsigned *index, vo
     if (!word_at(buffer, 0xd4) && word_at(buffer, 0) == NV21_BUFFER && word_at(buffer, 4) == 2 &&
         word_at(buffer, 0x10) == plan.width && word_at(buffer, 0x14) == plan.height &&
         !word_at(buffer, 0x18))
-        result = ml_heif_burst_stage(fd, &frame, &plan, order, word_at(buffer, 8), word_at(buffer, 0x30));
+        result = !access(ML_HEIF_RAW_OUTPUT, F_OK) ? (timestamp ? 0 : -EINVAL) :
+                 ml_heif_burst_stage(fd, &frame, &plan, order, word_at(buffer, 8), word_at(buffer, 0x30));
     int returned = fd < 3 ? -EINVAL : release(owner, 0, fd);
     int signalled = returned ? -EIO : signal(condition);
     if (result || returned || signalled) {

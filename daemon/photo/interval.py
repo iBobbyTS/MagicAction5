@@ -10,22 +10,22 @@ if __package__ == "photo":
 else:
     from ..camera_control import picture_geometry, with_picture_geometry
     from ..control_socket import send_command
-from .heic.heif_service import native_heif_busy
+from .heic.heif_service import direct_app_geometry, native_heif_busy
 from .live_photo.live_photo_service import wait_live_photo_drained
 
 PHOTO_MODE = 5
 FMT_JPEG_RAW = 2
 
 
-def prepare_interval(camera, log, *, photo_only=False):
-    """设置普通拍照的 JPEG&RAW、LARGE 4:3；仅手动命令允许切档。"""
+def prepare_interval(camera, log, *, photo_only=False, raw_only=False):
+    """仅 RAW 维持已选画幅，原厂双格式延用 L 4:3。"""
     prof = camera.profile()
     if prof is None:
         return False, "读模式失败"
     if photo_only and prof != PHOTO_MODE:
         return False, "快门间隔拍摄忽略档位 %d" % prof
-    if native_heif_busy():
-        return False, "HEIC 上一张照片还在写入"
+    if native_heif_busy() and not (photo_only and raw_only):
+        return False, "上一张照片还在写入"
     try:
         wait_live_photo_drained()
     except (OSError, RuntimeError) as exc:
@@ -37,6 +37,12 @@ def prepare_interval(camera, log, *, photo_only=False):
         time.sleep(1.5)
         if camera.profile() != PHOTO_MODE:
             return False, "模式未生效"
+    if raw_only:
+        if direct_app_geometry() is None or camera.picture_storage_format() != FMT_JPEG_RAW:
+            return False, "仅 RAW 尚未就绪"
+        if camera.burst_parameters() != (0, 1):
+            return False, "间隔拍摄需要单拍档"
+        return True, "ok"
     for attempt in range(3):   # 相机状态机忙时 set 可能被吞，重试
         camera.set_picture_storage_format(FMT_JPEG_RAW)
         time.sleep(0.6)

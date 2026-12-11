@@ -20,13 +20,12 @@
 - [ ] 压缩RAW
 - [ ] heic/dng预览
 - [ ] 可调压缩质量的JPEG和HEIC照片
-- [ ] （整活性质的）codex同款Light, Medium, High, Extra High, Max码率GUI
+    - [ ] （整活性质的）codex同款Light, Medium, High, Extra High, Max码率GUI
 - [x] HEIC照片
 - [x] 间隔拍摄
     - [x] 类似延时模式里的低功耗设计
     - [x] “间隔拍摄”和“间隔时间”做进类似曝光调整的GUI。
 - [x] HDR照片 (苹果的 Gain Map 方案)
-    - [ ] JPEG 10bit hdr照片
 - [ ] Live Photo
 - [ ] 3M+1L高速连拍
 

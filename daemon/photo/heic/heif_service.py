@@ -40,6 +40,7 @@ NATIVE_ENABLE = Path("/data/magicaction5/native-heif.enabled")
 SLOT = NATIVE / "slot.nv12"
 ENABLED = NATIVE / "enabled"
 HDR_OUTPUT = NATIVE / "hdr-output"
+RAW_OUTPUT = NATIVE / "raw-output"
 REQUEST = NATIVE / "request.nv12"
 READY = NATIVE / "ready.nv12"
 STAMP = NATIVE / "shutter"
@@ -56,6 +57,7 @@ DIRECT_RAW = DISK_FRAME.with_name("direct.raw16")
 DIRECT_RAW_FRAME = NATIVE / "direct-raw.frame"
 DIRECT_GAIN = NATIVE / "direct-gain.bin"
 DIRECT_RAW_PROFILE = NATIVE / "direct-raw-profile.json"
+SAVED_RAW_PROFILE = NATIVE_ENABLE.with_name("raw-calibration.json")
 BURST = NATIVE / "burst"
 BURST_HEADROOM = NATIVE / "burst.headroom"
 BURST_PLAN = struct.Struct("<QIIIIII")
@@ -295,11 +297,16 @@ def capture_result_tiff(record):
 
 
 def prepare_direct_raw_profile():
-    try:
-        heif_dng.parse_calibration(direct_receipt(DIRECT_RAW_PROFILE, 4096))
+    for path in (DIRECT_RAW_PROFILE, SAVED_RAW_PROFILE):
+        try:
+            profile = heif_dng.parse_calibration(direct_receipt(path, 4096))
+        except (OSError, ValueError):
+            continue
+        if path == SAVED_RAW_PROFILE:
+            write_raw_calibration(DIRECT_RAW_PROFILE, profile)
+        elif not SAVED_RAW_PROFILE.exists():
+            write_raw_calibration(SAVED_RAW_PROFILE, profile)
         return True
-    except (OSError, ValueError):
-        pass
     for folder in media_folders():
         if folder.name == "DCIM":
             continue
@@ -308,20 +315,26 @@ def prepare_direct_raw_profile():
                 profile = heif_dng.stock_calibration(candidate)
             except (OSError, ValueError, struct.error):
                 continue
-            fd, temporary = tempfile.mkstemp(dir=NATIVE)
-            try:
-                with os.fdopen(fd, "w") as stream:
-                    stream.write(heif_dng.calibration_json(profile))
-                os.replace(temporary, DIRECT_RAW_PROFILE)
-            finally:
-                Path(temporary).unlink(missing_ok=True)
+            write_raw_calibration(SAVED_RAW_PROFILE, profile)
+            write_raw_calibration(DIRECT_RAW_PROFILE, profile)
             return True
     return False
+
+
+def write_raw_calibration(path, profile):
+    fd, temporary = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            stream.write(heif_dng.calibration_json(profile))
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 def disable_native_heif():
     ENABLED.unlink(missing_ok=True)
     HDR_OUTPUT.unlink(missing_ok=True)
+    RAW_OUTPUT.unlink(missing_ok=True)
     if not STAMP.exists():
         clear_native_heif_shot()
 
@@ -357,7 +370,7 @@ def write_native_capture_mode(width, height, packed, storage):
         Path(staged).unlink(missing_ok=True)
 
 
-def arm_native_heif(size, storage, *, live=False):
+def arm_native_heif(size, storage, *, live=False, raw_only=False):
     if not native_heif_ready():
         raise RuntimeError("HEIC 未压缩取帧模块未就绪")
     if STAMP.exists():
@@ -378,8 +391,9 @@ def arm_native_heif(size, storage, *, live=False):
     if ready("disk.pid"):
         packed = 2
         if storage == 2:
-            prepare_direct_raw_profile()
-    elif live:
+            if not prepare_direct_raw_profile() and raw_only:
+                raise RuntimeError("仅 RAW 需要本机原厂 JPEG+RAW 样本中的 DNG 校准")
+    elif raw_only or live:
         raise RuntimeError("HEIC Live Photo 的磁盘暂存尚未就绪")
     elif width > 4000:
         raise RuntimeError("当前尺寸的 HEIC 暂存尚未就绪")
@@ -389,6 +403,10 @@ def arm_native_heif(size, storage, *, live=False):
         packed = 1
     if not clear_native_heif_shot():
         raise RuntimeError("HEIC 缓冲尚未释放")
+    if raw_only:
+        RAW_OUTPUT.touch(mode=0o600)
+    else:
+        RAW_OUTPUT.unlink(missing_ok=True)
     write_native_capture_mode(width, height, packed, storage)
 
 
@@ -1069,7 +1087,7 @@ def wait_for_direct_raw(record, dimensions, deadline):
     raise RuntimeError("相机未完成本次 HEIC 的 Bayer 写入")
 
 
-def publish_direct_dng(output, dimensions, record, exif_fields, raw_result):
+def publish_direct_dng(output, dimensions, record, exif_fields, raw_result, *, unique_name=False):
     (device, inode, mount), gain = raw_result
     calibration = heif_dng.parse_calibration(direct_receipt(DIRECT_RAW_PROFILE, 4096))
     fd = os.open(DIRECT_RAW, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
@@ -1084,7 +1102,7 @@ def publish_direct_dng(output, dimensions, record, exif_fields, raw_result):
         folder = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
             if disk_mount_id(folder) == mount:
-                publish_staged_still(DIRECT_RAW, folder, output.name)
+                output = publish_dng_file(DIRECT_RAW, folder, output, unique_name)
             else:
                 with tempfile.TemporaryDirectory(prefix=".magicaction5-dng-", dir=output.parent) as temporary:
                     stage = Path(temporary) / "still.DNG"
@@ -1092,10 +1110,30 @@ def publish_direct_dng(output, dimensions, record, exif_fields, raw_result):
                         shutil.copyfileobj(raw, stream, length=256 * 1024)
                         stream.flush()
                         os.fsync(stream.fileno())
-                    publish_staged_still(stage, folder, output.name)
+                    output = publish_dng_file(stage, folder, output, unique_name)
             os.fsync(folder)
         finally:
             os.close(folder)
+    return output
+
+
+def publish_dng_file(stage, folder, output, unique_name):
+    try:
+        publish_staged_still(stage, folder, output.name)
+        return output
+    except FileExistsError:
+        if not unique_name:
+            raise
+    # The stock name allocator can reuse its number for two RAW shutters
+    # in the same second. Keep both original Bayer frames.
+    for sequence in range(1, 32):
+        destination = output.with_name(f"{output.stem}_{sequence:03d}.DNG")
+        try:
+            publish_staged_still(stage, folder, destination.name)
+            return destination
+        except FileExistsError:
+            continue
+    raise FileExistsError(output)
 
 
 def publish_direct_heic(frame, output, dimensions, record, live_timing, *,
@@ -1134,21 +1172,26 @@ def publish_direct_heic(frame, output, dimensions, record, live_timing, *,
     return destination
 
 
-def direct_burst_frames(directory, wall, count, metadata, folders):
+def direct_burst_frames(directory, wall, count, metadata, folders, *, raw_only=False):
     """Pair the queued images by sensor timestamp before assigning DCF suffixes."""
     queued = {}
     timestamps = set()
     # Scratch files are on the internal exFAT mount, which reports the mount mode.
     for path in directory.iterdir():
-        match = BURST_TILE_NAME.fullmatch(path.name)
-        if not match:
-            continue
-        index, timestamp = map(int, match.groups())
+        if raw_only:
+            if path.suffix != ".rawz" or not path.stem.isascii() or not path.stem.isdecimal():
+                continue
+            index, timestamp = len(queued) + 1, int(path.stem)
+        else:
+            match = BURST_TILE_NAME.fullmatch(path.name)
+            if not match:
+                continue
+            index, timestamp = map(int, match.groups())
         info = path.lstat()
         if (not 1 <= index <= count or index in queued or not timestamp or timestamp in timestamps
                 or not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()):
             raise ValueError("HEIC 连拍帧无效")
-        if not 0 < info.st_size <= 65 * 1024**2:
+        if not 0 < info.st_size <= (81 if raw_only else 65) * 1024**2:
             raise ValueError("HEIC 连拍压缩帧尺寸无效")
         queued[index] = (timestamp, path)
         timestamps.add(timestamp)
@@ -1193,7 +1236,7 @@ def direct_burst_frames(directory, wall, count, metadata, folders):
     return result
 
 
-def save_direct_burst(mode, started, log):
+def save_direct_burst(mode, started, log, *, raw_only=False):
     plan = direct_receipt(BURST / "plan", BURST_PLAN.size)
     if len(plan) != BURST_PLAN.size or not direct_shutter_active():
         raise ValueError("HEIC 连拍票据无效")
@@ -1201,7 +1244,8 @@ def save_direct_burst(mode, started, log):
     dimensions = width, height
     # Linux timestamps a new inode with its coarse realtime clock. Its mtime
     # can precede the higher-resolution request time by a scheduler tick.
-    if (mode != (width, height, 2, storage) or storage not in (1, 2) or reserved or not 2 <= count <= 30 or not 100 <= interval <= 1000
+    expected = (*(direct_app_geometry() or ()), 2, 2) if raw_only else mode
+    if (expected != (width, height, 2, storage) or storage not in (1, 2) or reserved or not 2 <= count <= 30 or not 100 <= interval <= 1000
             or not -50_000_000 <= started - wall <= 2_000_000_000):
         raise ValueError(f"HEIC 连拍规格无效 ({mode}, {width}×{height}, {count}×{interval}ms, "
                          f"票据偏移 {(started - wall) / 1e6:.2f}ms)")
@@ -1212,7 +1256,11 @@ def save_direct_burst(mode, started, log):
     with tempfile.TemporaryDirectory(prefix=".magicaction5-burst-", dir=DISK_FRAME.parent) as work:
         scratch = Path(work)
         compact = storage == 2 and ((width > 4000 and count >= 6) or (width <= 4000 and count == 30))
-        if compact:
+        raw = burst_raw_directory(wall) if storage == 2 else None
+        if raw_only:
+            if compact:
+                run_burst_worker(args + ["--spill-bayer-blocks", str(BURST), str(raw), *spec], scratch)
+        elif compact:
             # Both streams stage compactly before hardware encoding starts.
             spill_burst_raw_pair(args, spec, Path(work), wall)
             wait_for_native_encoder(dimensions, storage, log)
@@ -1235,10 +1283,14 @@ def save_direct_burst(mode, started, log):
                     metadata = direct_receipt(DIRECT_METADATA, 96 * 1024)
                 except FileNotFoundError:
                     metadata = b""
-                frames = direct_burst_frames(scratch, wall, count, metadata, set(media_folders()))
-                if frames and (storage == 1 or (BURST / "raw.done").exists()):
-                    raw = burst_raw_directory(wall) if storage == 2 else None
-                    publish_direct_burst(args, spec, scratch, frames, log, raw=raw, dimensions=dimensions)
+                if storage == 2 and not (BURST / "raw.done").exists():
+                    time.sleep(.025)
+                    continue
+                frames = direct_burst_frames(raw if raw_only else scratch, wall, count, metadata,
+                                             set(media_folders()), raw_only=raw_only)
+                if frames:
+                    publish_direct_burst(args, spec, scratch, frames, log, raw=raw,
+                                         dimensions=dimensions, raw_only=raw_only)
                     return
             time.sleep(.025)
         reason = REJECT.read_text().strip() if REJECT.exists() else "未收齐相机帧或曝光回执"
@@ -1332,16 +1384,18 @@ def stage_burst_dngs(destination, frames, directory, dimensions):
                 os.posix_fadvise(output.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
 
 
-def publish_direct_burst(args, spec, scratch, frames, log, *, raw, dimensions):
+def publish_direct_burst(args, spec, scratch, frames, log, *, raw, dimensions, raw_only=False):
     parent = frames[0][1].parent
     for frame, output, record in frames:
-        if (output.parent != parent or os.path.lexists(output) or
+        if (output.parent != parent or (not raw_only and os.path.lexists(output)) or
                 (raw is not None and os.path.lexists(output.with_suffix(".DNG")))):
             raise ValueError("HEIC 连拍目标文件已存在或目录发生变化")
-        with frame.with_suffix(".tiff").open("xb") as exif:
-            exif.write(capture_result_tiff(record))
-    with tempfile.TemporaryDirectory(prefix=".magicaction5-heic-", dir=parent) as destination:
-        run_burst_worker(args + ["--pack-burst-tiles", str(scratch), destination, *spec], scratch)
+        if not raw_only:
+            with frame.with_suffix(".tiff").open("xb") as exif:
+                exif.write(capture_result_tiff(record))
+    with tempfile.TemporaryDirectory(prefix=".magicaction5-stills-", dir=parent) as destination:
+        if not raw_only:
+            run_burst_worker(args + ["--pack-burst-tiles", str(scratch), destination, *spec], scratch)
         stage = Path(destination)
         if raw is not None:
             stage_burst_dngs(stage, frames, raw, dimensions)
@@ -1350,8 +1404,10 @@ def publish_direct_burst(args, spec, scratch, frames, log, *, raw, dimensions):
             for frame, output, record in frames:
                 if raw is not None:
                     publish_staged_still(stage / frame.with_suffix(".DNG").name, folder, output.with_suffix(".DNG").name)
-                publish_staged_still(stage / frame.with_suffix(".HEIC").name, folder, output.name)
-                log(f"HEIC 连拍 {output.name} sensor_ns={record['timestamp_ns']}")
+                if not raw_only:
+                    publish_staged_still(stage / frame.with_suffix(".HEIC").name, folder, output.name)
+                label, saved = ("仅 RAW", output.with_suffix(".DNG")) if raw_only else ("HEIC", output)
+                log(f"{label} 连拍 {saved.name} sensor_ns={record['timestamp_ns']}")
             os.fsync(folder)
         finally:
             os.close(folder)
@@ -1485,11 +1541,13 @@ def watch_native_heif(log):
         files = None
         try:
             mode = native_capture_mode()
+            raw_only = RAW_OUTPUT.is_file()
             dimensions, packed, storage = mode[:2], mode[2], mode[3]
             files = ShotFiles()
             recent = {}
+            raw_complete = None
             while ENABLED.exists() or STAMP.exists():
-                if not STAMP.exists() and native_capture_mode() != mode:
+                if not STAMP.exists() and (native_capture_mode() != mode or RAW_OUTPUT.is_file() != raw_only):
                     break
                 now = time.time_ns()
                 for path in files.drain():
@@ -1503,10 +1561,37 @@ def watch_native_heif(log):
                     if (BURST / "plan").exists():
                         burst_mode = native_capture_mode()
                         try:
-                            save_direct_burst(burst_mode, started, log)
+                            save_direct_burst(burst_mode, started, log, raw_only=raw_only)
                         finally:
                             finish_direct_burst()
                         recent.clear()
+                        continue
+                    if raw_only:
+                        if raw_complete == started:
+                            clear_native_heif_shot()
+                            time.sleep(0.08)
+                            continue
+                        captured = direct_app_geometry()
+                        result = direct_photo(captured) if captured and READY.exists() and direct_shutter_active() else None
+                        if result:
+                            output, record = result
+                            raw_result = direct_raw_result(record, captured)
+                            if raw_result is not None and not REJECT.exists():
+                                raw_complete = started
+                                try:
+                                    dng = publish_direct_dng(output.with_suffix(".DNG"), captured, record,
+                                                             capture_exif_fields(record), raw_result, unique_name=True)
+                                    log(f"仅 RAW {dng.name} sensor_ns={record['timestamp_ns']}")
+                                finally:
+                                    # Native idle follows ticket release. Reclaim below,
+                                    # after the still controller can finish this shutter.
+                                    clear_native_heif_shot()
+                                continue
+                        if REJECT.exists() or now - started > CAPTURE_TIMEOUT * 1_000_000_000:
+                            reason = REJECT.read_text().strip() if REJECT.exists() else "收尾超时"
+                            clear_native_heif_shot()
+                            log(f"仅 RAW: 保存失败 ({reason})")
+                        time.sleep(0.08)
                         continue
                     closed = {path for path, saved in recent.items() if started <= saved}
                     shots = [path for path in closed if path.suffix == ".JPG"]
@@ -1598,11 +1683,13 @@ def watch_native_heif(log):
                         HEIC_READY.unlink(missing_ok=True)
                         recover_burst_headroom(mode, log)
                     graph = direct_app_geometry() if mode[3] == 2 and packed == 2 else None
-                    if graph and graph[0] > 4000 and memory_available() < LARGE_DIRECT_RAW_MEMORY:
+                    minimum = LARGE_DIRECT_RAW_MEMORY if graph and graph[0] > 4000 else DISK_CAPTURE_MEMORY
+                    if (graph and (graph[0] > 4000 or raw_only and not SLOT.exists())
+                            and memory_available() < minimum):
                         # The app returns to idle when the old shutter receipt
                         # is released. Reclaim before issuing the next slot.
                         try:
-                            release_native_photo_memory(graph, storage, LARGE_DIRECT_RAW_MEMORY)
+                            release_native_photo_memory(graph, storage, minimum)
                         except (OSError, RuntimeError, ValueError) as exc:
                             error = str(exc)
                             if error != last_error:

@@ -107,6 +107,9 @@ def run(control_sock):
     live_worker = None
     burst_selection_probed = False
     hdr_retry_at = 0
+    raw_retry_at = 0
+    raw_interval = False
+    first_raw_pending = False
     native_worker = None
     photo_format_target = -1
     bracket_finished = 0
@@ -191,7 +194,7 @@ def run(control_sock):
 
     def sync_heif():
         nonlocal native_worker
-        if photo.heic and native_worker is None:
+        if (photo.heic or photo.raw_requested()) and native_worker is None:
             native_worker = threading.Thread(target=watch_native_heif, args=(log,), daemon=True)
             native_worker.start()
 
@@ -399,7 +402,8 @@ def run(control_sock):
                 if not cam.connect():
                     cam.close(); publish(False, frames, interval, "camera连接失败", photo.interval_enabled, 0.0, profile)
                     time.sleep(1); continue
-                ok, why = prepare_interval(cam, log, photo_only=shutter)
+                raw_only = photo.raw_requested()
+                ok, why = prepare_interval(cam, log, photo_only=shutter, raw_only=raw_only)
                 if not ok:
                     cam.close()
                     log("%s ignored: %s" % (cmd, why))
@@ -408,13 +412,16 @@ def run(control_sock):
                     continue
                 # 物理快门由原厂拍第一张，其余入口由间隔拍摄引擎拍第一张。
                 native_first_shot = cmd == "startdelay"
-                running = True; frames = int(native_first_shot); state["running"] = True
+                raw_interval = raw_only
+                first_raw_pending = native_first_shot and raw_only
+                running = True; frames = int(native_first_shot and not raw_only); state["running"] = True
                 profile, profile_at = PHOTO_MODE, time.monotonic()
                 next_deadline = profile_at + (interval if native_first_shot else 0.5)
                 next_at = next_deadline
+                if interval_power or raw_interval:
+                    interval_preview.begin(raw_only=raw_only)
                 if interval_power:
                     power_session.start(cam)
-                    interval_preview.begin()
                 log("%s interval=%d" % (cmd, interval))
         elif cmd == "stop":
             if running:
@@ -450,6 +457,9 @@ def run(control_sock):
                 profile = p
             profile_at = time.monotonic()
         if running:
+            if first_raw_pending and interval_preview.capture_written():
+                frames += 1
+                first_raw_pending = False
             if interval_power and profile == PHOTO_MODE:
                 try:
                     interval_preview.tick(cam, next_deadline)
@@ -488,9 +498,12 @@ def run(control_sock):
                 if cs != 0:
                     next_deadline = now + 0.5  # 忙：半秒后重试，不补拍
                 else:
-                    if interval_power:
+                    if interval_power or raw_interval:
                         interval_preview.before_shot()
+                    first_raw_pending = False
                     ok, rc = cam.shoot_once()
+                    if ok and raw_interval and not interval_preview.capture_written():
+                        ok, rc = False, "DNG 未发布"
                     if ok:
                         frames += 1
                         next_deadline += interval
@@ -504,6 +517,15 @@ def run(control_sock):
                         log("shoot fail rc=%s state=%s" % (rc, cam.capture_state()))
                         next_deadline = time.monotonic() + 2.0
         if time.monotonic() - last_status >= (0.25 if running else 0.5):
+            if not running and photo.raw_requested() and not cam.device and now >= raw_retry_at:
+                raw_retry_at = now + 3
+                try:
+                    photo.restore_raw(cam)
+                    sync_heif()
+                except (OSError, RuntimeError, ValueError) as exc:
+                    log(f"仅 RAW 恢复: {exc}")
+                finally:
+                    cam.close()
             if photo.heic and photo.hdr_requested and not running and now >= hdr_retry_at:
                 selection = read_burst_selection()
                 if selection is not None and bool(hdr_output_mode()) != (not selection):
