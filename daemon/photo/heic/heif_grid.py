@@ -303,7 +303,7 @@ BURST_TILE_LIMIT = 4 * 1024**2
 def burst_grid(width, height, count, raw):
     if raw and width <= 4000 and count == 30:
         return 2, 2
-    if width > 4000 and (count == 9 or (raw and count >= 6)):
+    if width > 4000 and (count == 9 or (raw and (count == 3 or count >= 6))):
         return 2, 4
     return GRID_LAYOUT[width, height]
 

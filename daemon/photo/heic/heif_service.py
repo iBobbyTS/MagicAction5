@@ -1286,7 +1286,10 @@ def save_direct_burst(mode, started, log, *, raw_only=False):
         spec.append("raw")
     with tempfile.TemporaryDirectory(prefix=".magicaction5-burst-", dir=DISK_FRAME.parent) as work:
         scratch = Path(work)
-        compact = storage == 2 and ((width > 4000 and count >= 6) or (width <= 4000 and count == 30))
+        compact = storage == 2 and (
+            (width > 4000 and (count >= 6 or (count == 3 and not raw_only)))
+            or (width <= 4000 and count == 30)
+        )
         raw = burst_raw_directory(wall) if storage == 2 else None
         if raw_only:
             if compact:

@@ -125,6 +125,46 @@ class DngPreviewTest(unittest.TestCase):
 
 
 class HeifBurstTest(unittest.TestCase):
+    def test_large_three_shot_heic_raw_spills_before_encoding(self):
+        cases = (
+            ((7296, 5472), 3, 2, False, ["spill", "encoder_ready", "--encode-spilled-tiles"]),
+            ((8000, 4512), 3, 2, False, ["spill", "encoder_ready", "--encode-spilled-tiles"]),
+            ((7296, 5472), 2, 2, False, ["--encode-burst-tiles"]),
+            ((7296, 5472), 3, 1, False, ["--encode-burst-tiles"]),
+            ((7296, 5472), 3, 2, True, []),
+        )
+        for dimensions, count, storage, raw_only, expected in cases:
+            with self.subTest(dimensions=dimensions, count=count, storage=storage, raw_only=raw_only):
+                with tempfile.TemporaryDirectory() as folder:
+                    root = Path(folder)
+                    burst = root / "burst"
+                    burst.mkdir()
+                    wall = 1_800_000_000_000_000_000
+                    interval = 1000 // (count - 1)
+                    plan = burst / "plan"
+                    plan.write_bytes(heif.BURST_PLAN.pack(wall, *dimensions, count, interval, storage, 0))
+                    plan.chmod(0o600)
+                    for name in ("submitted", "capture.done", "raw.done"):
+                        (burst / name).touch()
+                    pipeline = []
+                    with (patch.object(heif, "BURST", burst),
+                          patch.object(heif, "DISK_FRAME", root / "frame.nv12"),
+                          patch.object(heif, "DIRECT_METADATA", root / "missing-metadata"),
+                          patch.object(heif, "direct_shutter_active", return_value=True),
+                          patch.object(heif, "direct_app_geometry", return_value=dimensions),
+                          patch.object(heif, "media_folders", return_value=()),
+                          patch.object(heif, "direct_burst_frames", return_value=[object()]),
+                          patch.object(heif, "publish_direct_burst") as publish,
+                          patch.object(heif, "spill_burst_raw_pair",
+                                       side_effect=lambda *_: pipeline.append("spill")),
+                          patch.object(heif, "wait_for_native_encoder",
+                                       side_effect=lambda *_: pipeline.append("encoder_ready")),
+                          patch.object(heif, "run_burst_worker",
+                                       side_effect=lambda args, _: pipeline.append(args[4]))):
+                        heif.save_direct_burst((*dimensions, 2, storage), wall, Mock(), raw_only=raw_only)
+                    self.assertEqual(pipeline, expected)
+                    publish.assert_called_once()
+
     def test_burst_publishes_current_geometry_after_aspect_change(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

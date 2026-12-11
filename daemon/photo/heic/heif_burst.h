@@ -25,8 +25,11 @@ struct ml_heif_burst_plan {
 
 static inline bool ml_heif_burst_compact_nv21(const struct ml_heif_burst_plan *plan)
 {
-    return plan->storage == 2 && ((plan->width > 4000 && plan->count >= 6) ||
-                                 (plan->width <= 4000 && plan->count == 30));
+    if (plan->storage != 2)
+        return false;
+    if (plan->width <= 4000)
+        return plan->count == 30;
+    return plan->count >= 6 || (plan->count == 3 && access(ML_HEIF_RAW_OUTPUT, F_OK) != 0);
 }
 
 unsigned ml_heif_burst_memory_available(void);

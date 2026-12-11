@@ -103,7 +103,12 @@ static unsigned headroom_kib(const struct ml_heif_burst_plan *plan)
 {
     if (compact_large_raw(plan)) {
         uint64_t bytes = (uint64_t)plan->width * plan->height * 3 / 2;
-        uint64_t previous_queue = 4 * ((bytes + 4095) & ~UINT64_C(4095));
+        uint64_t aligned_frame = (bytes + 4095) & ~UINT64_C(4095);
+        // Keep the verified short-burst admission budget. The spill reduces
+        // the capture peak without requiring more free RAM before the shutter.
+        if (plan->count == 3)
+            return 1015000u + 3 * (aligned_frame / 1024);
+        uint64_t previous_queue = 4 * aligned_frame;
         // The shorter queue removes two uncompressed frame slots. Count the
         // largest packed slots and the encoder's bounded working buffers.
         unsigned saved = (previous_queue - queue_bytes(plan)) / 1024;
