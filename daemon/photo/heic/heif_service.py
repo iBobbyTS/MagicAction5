@@ -1270,12 +1270,15 @@ def save_direct_burst(mode, started, log, *, raw_only=False):
         raise ValueError("HEIC 连拍票据无效")
     wall, width, height, count, interval, storage, reserved = BURST_PLAN.unpack(plan)
     dimensions = width, height
+    # The format selection can predate an aspect change. The active still
+    # graph owns geometry, while the selection owns the encoding and storage.
+    graph = direct_app_geometry()
     # Linux timestamps a new inode with its coarse realtime clock. Its mtime
     # can precede the higher-resolution request time by a scheduler tick.
-    expected = (*(direct_app_geometry() or ()), 2, 2) if raw_only else mode
-    if (expected != (width, height, 2, storage) or storage not in (1, 2) or reserved or not 2 <= count <= 30 or not 100 <= interval <= 1000
+    if (graph != dimensions or mode[2:] != (2, storage) or storage not in (1, 2)
+            or (raw_only and storage != 2) or reserved or not 2 <= count <= 30 or not 100 <= interval <= 1000
             or not -50_000_000 <= started - wall <= 2_000_000_000):
-        raise ValueError(f"HEIC 连拍规格无效 ({mode}, {width}×{height}, {count}×{interval}ms, "
+        raise ValueError(f"HEIC 连拍规格无效 (取景 {graph}，格式 {mode[2:]}, {width}×{height}, {count}×{interval}ms, "
                          f"票据偏移 {(started - wall) / 1e6:.2f}ms)")
     args = [sys.executable, "-I", "-B", str(WORKER)]
     spec = [str(PACKER), str(width), str(height), str(count)]
@@ -1535,24 +1538,27 @@ def recover_burst_headroom(mode, log):
         if len(request) != BURST_MEMORY_REQUEST.size:
             return
         width, height, minimum, count = BURST_MEMORY_REQUEST.unpack(request)
-        maximum = 1_470_000 if mode[3] == 2 and width > 4000 else 1_250_000
-        if not (mode[:3] == (width, height, 2) and mode[3] in (1, 2) and 950_000 < minimum <= maximum
+        dimensions = width, height
+        packed, storage = mode[2:]
+        maximum = 1_470_000 if storage == 2 and width > 4000 else 1_250_000
+        if not (packed == 2 and storage in (1, 2) and 950_000 < minimum <= maximum
                 and 2 <= count <= 30
-                and not STAMP.exists() and memory_available() < minimum):
+                and not STAMP.exists() and memory_available() < minimum
+                and direct_app_geometry() == dimensions):
             return
         try:
-            refine = count == 9 and (width == 7296 or (width == 8000 and mode[3] == 2))
-            if width > 4000 and mode[3] == 2 and count >= 6:
+            refine = count == 9 and (width == 7296 or (width == 8000 and storage == 2))
+            if width > 4000 and storage == 2 and count >= 6:
                 try:
-                    recycle_large_burst_pool((width, height), mode[3])
+                    recycle_large_burst_pool(dimensions, storage)
                 except (RuntimeError, OSError) as error:
-                    if not refine or direct_app_geometry() != (width, height):
+                    if not refine or direct_app_geometry() != dimensions:
                         raise
                     # A rejected rebuild need not discard this shutter if
                     # the same graph is still producing fresh preview frames.
                     wait_for_photo_preview(int(direct_receipt(LOADED, 32)))
                     log(f"HEIC 连拍继续回收匿名页 ({error})")
-            release_native_photo_memory((width, height), mode[3], minimum, refine=refine)
+            release_native_photo_memory(dimensions, storage, minimum, refine=refine)
         except (RuntimeError, OSError) as error:
             log(f"HEIC 连拍准备内存: {error}")
     finally:

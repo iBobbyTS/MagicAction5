@@ -125,6 +125,41 @@ class DngPreviewTest(unittest.TestCase):
 
 
 class HeifBurstTest(unittest.TestCase):
+    def test_burst_publishes_current_geometry_after_aspect_change(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            burst = root / "burst"
+            burst.mkdir()
+            wall = 1_800_000_000_000_000_000
+            plan = burst / "plan"
+            plan.write_bytes(heif.BURST_PLAN.pack(wall, 4000, 2256, 5, 250, 2, 0))
+            plan.chmod(0o600)
+            for name in ("submitted", "capture.done", "raw.done"):
+                (burst / name).touch()
+            frames = [object()]
+            with (patch.object(heif, "BURST", burst),
+                  patch.object(heif, "DISK_FRAME", root / "frame.nv12"),
+                  patch.object(heif, "DIRECT_METADATA", root / "missing-metadata"),
+                  patch.object(heif, "direct_shutter_active", return_value=True),
+                  patch.object(heif, "direct_app_geometry", return_value=(4000, 2256)) as geometry,
+                  patch.object(heif, "run_burst_worker") as encode,
+                  patch.object(heif, "media_folders", return_value=()),
+                  patch.object(heif, "direct_burst_frames", return_value=frames),
+                  patch.object(heif, "publish_direct_burst") as publish):
+                heif.save_direct_burst((3648, 2736, 2, 2), wall, Mock())
+                self.assertEqual(encode.call_args.args[0][-4:], ["4000", "2256", "5", "raw"])
+                self.assertEqual(publish.call_args.kwargs["dimensions"], (4000, 2256))
+
+                encode.reset_mock()
+                publish.reset_mock()
+                for active, storage in (((3648, 2736), 2), (None, 2), ((4000, 2256), 1)):
+                    with self.subTest(active=active, storage=storage):
+                        geometry.return_value = active
+                        with self.assertRaisesRegex(ValueError, "HEIC 连拍规格无效"):
+                            heif.save_direct_burst((3648, 2736, 2, storage), wall, Mock())
+                encode.assert_not_called()
+                publish.assert_not_called()
+
     def test_raw_burst_publishes_only_dng(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -142,7 +177,7 @@ class HeifBurstTest(unittest.TestCase):
             self.assertEqual(output.with_suffix(".DNG").read_bytes(), b"Bayer")
             self.assertFalse(output.exists())
 
-    def test_pure_l43_nine_shot_uses_refined_reclaim(self):
+    def test_pure_l43_nine_shot_uses_refined_reclaim_after_aspect_change(self):
         with tempfile.TemporaryDirectory() as folder:
             request = Path(folder) / "burst.headroom"
             request.write_bytes(heif.BURST_MEMORY_REQUEST.pack(7296, 5472, 1_248_936, 9))
@@ -150,11 +185,26 @@ class HeifBurstTest(unittest.TestCase):
             with (patch.object(heif, "BURST_HEADROOM", request),
                   patch.object(heif, "STAMP", Path(folder) / "shutter"),
                   patch.object(heif, "memory_available", return_value=1_105_000),
+                  patch.object(heif, "direct_app_geometry", return_value=(7296, 5472)),
                   patch.object(heif, "recycle_large_burst_pool") as recycle,
                   patch.object(heif, "release_native_photo_memory") as reclaim):
-                heif.recover_burst_headroom((7296, 5472, 2, 1), Mock())
+                heif.recover_burst_headroom((8000, 4512, 2, 1), Mock())
             recycle.assert_not_called()
             reclaim.assert_called_once_with((7296, 5472), 1, 1_248_936, refine=True)
+            self.assertFalse(request.exists())
+
+    def test_burst_memory_recovery_rejects_request_from_previous_geometry(self):
+        with tempfile.TemporaryDirectory() as folder:
+            request = Path(folder) / "burst.headroom"
+            request.write_bytes(heif.BURST_MEMORY_REQUEST.pack(3648, 2736, 1_048_576, 5))
+            request.chmod(0o600)
+            with (patch.object(heif, "BURST_HEADROOM", request),
+                  patch.object(heif, "STAMP", Path(folder) / "shutter"),
+                  patch.object(heif, "memory_available", return_value=1_000_000),
+                  patch.object(heif, "direct_app_geometry", return_value=(4000, 2256)),
+                  patch.object(heif, "release_native_photo_memory") as reclaim):
+                heif.recover_burst_headroom((3648, 2736, 2, 2), Mock())
+            reclaim.assert_not_called()
             self.assertFalse(request.exists())
 
     def test_nine_shot_reclaim_requires_fresh_preview_after_rejected_rebuild(self):
