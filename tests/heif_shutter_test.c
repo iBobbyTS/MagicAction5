@@ -17,8 +17,6 @@
 #include <time.h>
 #include <unistd.h>
 
-static const uint64_t capacity = ML_HEIF_DISK_CAPACITY;
-
 static void write_marker(const char *name)
 {
     int fd = open(name, O_WRONLY | O_CREAT | O_EXCL, 0600);
@@ -29,26 +27,18 @@ static void write_marker(const char *name)
 static void publish_ticket(uint64_t mount_offset)
 {
     struct stat file;
-    int disk = open(ML_HEIF_NATIVE_DISK_FRAME, O_RDONLY);
+    int disk = open(ML_HEIF_PHOTO_SPOOL, O_RDONLY | O_DIRECTORY);
     assert(disk >= 0 && !fstat(disk, &file));
     struct ml_heif_disk_ticket ticket = {
         .device = file.st_dev, .inode = file.st_ino,
-        .capacity = capacity, .mount = ml_heif_disk_mount(disk) + mount_offset,
+        .mount = ml_heif_disk_mount(disk) + mount_offset,
     };
-    memcpy(ticket.magic, ML_HEIF_DISK_MAGIC, sizeof(ticket.magic));
+    memcpy(ticket.magic, ML_HEIF_VOLUME_MAGIC, sizeof(ticket.magic));
     assert(ticket.mount && !close(disk));
     const char *stage = ML_HEIF_NATIVE_DIR "ticket.tmp";
     int fd = open(stage, O_WRONLY | O_CREAT | O_EXCL, 0600);
     assert(fd >= 0 && write(fd, &ticket, sizeof(ticket)) == sizeof(ticket));
     assert(!close(fd) && !rename(stage, ML_HEIF_NATIVE_SLOT));
-}
-
-static int reserve_frame(void)
-{
-    int fd = open(ML_HEIF_NATIVE_DISK_FRAME, O_RDWR | O_CREAT | O_EXCL, 0600);
-    assert(fd >= 0);
-    assert(!ftruncate(fd, (capacity + 4095) & ~UINT64_C(4095)));
-    return fd;
 }
 
 static void pause_ms(long ms)
@@ -80,10 +70,12 @@ int main(void)
     assert(!unlink(ML_HEIF_NATIVE_REBUILD));
     write_marker(ML_HEIF_NATIVE_ENABLE);
     assert(ml_heif_request_shutter(0) == 0);
-    int detached = reserve_frame();
+    assert(!mkdir(ML_HEIF_PHOTO_SPOOL, 0700));
+    int detached = open(ML_HEIF_PHOTO_SPOOL, O_RDONLY | O_DIRECTORY);
+    assert(detached >= 0);
     publish_ticket(0);
-    assert(!unlink(ML_HEIF_NATIVE_DISK_FRAME));
-    assert(!close(reserve_frame()));
+    assert(!rmdir(ML_HEIF_PHOTO_SPOOL));
+    assert(!mkdir(ML_HEIF_PHOTO_SPOOL, 0700));
 
     pthread_t worker;
     assert(!pthread_create(&worker, NULL, renew, NULL));
@@ -93,8 +85,9 @@ int main(void)
     assert(ml_heif_request_shutter(1) == 1);
     assert(!pthread_join(worker, NULL));
     struct stat before, now, request;
-    assert(!fstat(detached, &before) && !stat(ML_HEIF_NATIVE_DISK_FRAME, &now));
+    assert(!fstat(detached, &before) && !stat(ML_HEIF_PHOTO_SPOOL, &now));
     assert(before.st_ino != now.st_ino);
+    assert(access(ML_HEIF_PHOTO_SPOOL "/" ML_HEIF_DISK_FRAME_NAME, F_OK) == -1 && errno == ENOENT);
     assert(!stat(ML_HEIF_NATIVE_REQUEST, &request) && request.st_size == sizeof(struct ml_heif_disk_ticket));
     assert(ml_heif_request_shutter(1) == -EBUSY);
     assert(ml_heif_shutter_ready() == -EBUSY);
@@ -115,7 +108,7 @@ int main(void)
     assert(access(ML_HEIF_NATIVE_STAMP, F_OK) == -1 && errno == ENOENT);
     assert(access(ML_HEIF_NATIVE_REQUEST, F_OK) == -1 && errno == ENOENT);
 
-    assert(!unlink(ML_HEIF_NATIVE_DISK_FRAME));
+    assert(!rmdir(ML_HEIF_PHOTO_SPOOL));
     assert(ml_heif_request_shutter(1) == -EAGAIN);
     assert(access(ML_HEIF_NATIVE_ENABLE, F_OK) == 0);
     assert(access(ML_HEIF_NATIVE_STAMP, F_OK) == -1 && errno == ENOENT);

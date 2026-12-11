@@ -72,6 +72,7 @@ BURST_TILE_NAME = re.compile(r"([0-9]{2})-([0-9]{1,20})\.tiles")
 RAW_FRAME = struct.Struct("<QIIQQQ")
 RAW_GAIN = struct.Struct("<Q663f")
 DISK_TICKET = struct.Struct("<8sQQQQ")
+VOLUME_MAGIC = b"MLVOL001"
 DISK_MAGIC = b"MLDISK02"
 DIMENSIONS = {(3, 0): (3648, 2736), (3, 1): (4000, 2256),
               (4, 0): (7296, 5472), (4, 1): (8000, 4512)}
@@ -130,22 +131,28 @@ def disk_mount_id(fd):
     raise ValueError("HEIC 无法确认照片存储挂载")
 
 
-def disk_frame_stat(ticket, *, directory=None, fd=None):
+def disk_ticket_stat(ticket, fd, expected_magic):
     if len(ticket) != DISK_TICKET.size:
         raise ValueError("HEIC 磁盘暂存票据无效")
     magic, device, inode, size, mount = DISK_TICKET.unpack(ticket)
-    if magic != DISK_MAGIC or not mount:
+    volume = expected_magic == VOLUME_MAGIC
+    if magic != expected_magic or not mount or (volume and size):
         raise ValueError("HEIC 磁盘暂存票据无效")
+    info = os.fstat(fd)
+    expected_type = stat.S_ISDIR if volume else stat.S_ISREG
+    if (not expected_type(info.st_mode) or (info.st_dev, info.st_ino) != (device, inode) or
+            disk_mount_id(fd) != mount):
+        raise ValueError("HEIC 磁盘暂存已改变")
+    return info, size
+
+
+def disk_frame_stat(ticket, *, directory=None, fd=None):
     owned = fd is None
     if owned:
         name = DISK_FRAME if directory is None else DISK_FRAME.name
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=directory)
     try:
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (device, inode) or
-                disk_mount_id(fd) != mount):
-            raise ValueError("HEIC 磁盘暂存已改变")
-        return info, size
+        return disk_ticket_stat(ticket, fd, DISK_MAGIC)
     finally:
         if owned:
             os.close(fd)
@@ -168,7 +175,7 @@ def clear_native_heif_shot(keep_ticket=False):
     try:
         if _flock(fd, 2 | 4):
             return False
-        if os.fstat(fd).st_size == DISK_TICKET.size:
+        if os.fstat(fd).st_size == DISK_TICKET.size and os.pread(fd, len(DISK_MAGIC), 0) == DISK_MAGIC:
             try:
                 media = os.open(DISK_FRAME.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
                 try:
@@ -728,9 +735,9 @@ def reserve_native_frame(width, height, packed):
     available = memory_available()
     length = PACK_BYTES if packed == 1 else width * height * 3 // 2
     if packed == 2:
-        # The disk reservation does not allocate a second frame in RAM.
+        # Publish the mounted photo directory without allocating frame data.
         if available >= DISK_CAPTURE_MEMORY:
-            reserve_disk_frame(DISK_CAPACITY)
+            reserve_disk_slot()
         return
     if available < max(900000, 875000 + (length + 1023) // 1024):
         return
@@ -753,9 +760,12 @@ def retire_stale_disk_slot():
     try:
         fd = os.open(SLOT, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as ticket:
-            info, capacity = disk_frame_stat(ticket.read(DISK_TICKET.size + 1))
-            if capacity == DISK_CAPACITY and info.st_size == ((capacity + 4095) & ~4095):
-                return False
+            media = os.open(DISK_FRAME.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                disk_ticket_stat(ticket.read(DISK_TICKET.size + 1), media, VOLUME_MAGIC)
+            finally:
+                os.close(media)
+            return False
     except (FileNotFoundError, ValueError):
         pass
     # The producer also acquires STAMP before linking SLOT into a request.
@@ -774,7 +784,7 @@ def retire_stale_disk_slot():
         os.close(guard)
 
 
-def reserve_disk_frame(length):
+def reserve_disk_slot():
     folder = DISK_FRAME.parent
     volume = folder.parent
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -790,45 +800,29 @@ def reserve_disk_frame(length):
     finally:
         os.close(root)
     try:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
-        name = DISK_FRAME.name
+        if any(path.exists() for path in (SLOT, STAMP, REQUEST, READY)):
+            return
         try:
-            fd = os.open(name, flags, 0o600, dir_fd=media)
-        except FileExistsError:
-            # USB mass storage can remove the /run ticket before the old mount
-            # returns. Without a ticket no capture can acquire this reservation.
-            if any(path.exists() for path in (SLOT, STAMP, REQUEST, READY)):
-                return
-            orphan = os.stat(name, dir_fd=media, follow_symlinks=False)
+            orphan = os.stat(DISK_FRAME.name, dir_fd=media, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            # Reclaim a previous reservation or an interrupted write. No
+            # shutter can claim the file before the new slot is published.
             if (not stat.S_ISREG(orphan.st_mode) or orphan.st_uid != os.geteuid()
                     or orphan.st_size > ((DISK_CAPACITY + 4095) & ~4095)):
                 raise ValueError("HEIC 磁盘暂存文件无效")
-            # Give any late write on the detached mount its old inode.
-            os.unlink(name, dir_fd=media)
-            fd = os.open(name, flags, 0o600, dir_fd=media)
-        published = False
+            os.unlink(DISK_FRAME.name, dir_fd=media)
+        info = os.fstat(media)
+        ticket = DISK_TICKET.pack(VOLUME_MAGIC, info.st_dev, info.st_ino, 0, disk_mount_id(media))
+        marker, temporary = tempfile.mkstemp(dir=SLOT.parent)
         try:
-            os.posix_fallocate(fd, 0, (length + 4095) & ~4095)
-            os.fsync(fd)
-            info = os.fstat(fd)
-            ticket = DISK_TICKET.pack(DISK_MAGIC, info.st_dev, info.st_ino, length, disk_mount_id(fd))
-            disk_frame_stat(ticket)
-            marker, temporary = tempfile.mkstemp(dir=SLOT.parent)
-            try:
-                with os.fdopen(marker, "wb") as stream:
-                    stream.write(ticket)
-                if ENABLED.exists() and not STAMP.exists():
-                    os.link(temporary, SLOT)
-                    published = True
-            finally:
-                Path(temporary).unlink(missing_ok=True)
+            with os.fdopen(marker, "wb") as stream:
+                stream.write(ticket)
+            if ENABLED.exists() and not STAMP.exists():
+                os.link(temporary, SLOT)
         finally:
-            os.close(fd)
-            if not published:
-                try:
-                    os.unlink(name, dir_fd=media)
-                except FileNotFoundError:
-                    pass
+            Path(temporary).unlink(missing_ok=True)
     finally:
         os.close(media)
 
@@ -977,8 +971,7 @@ def stage_native_frame(source, dimensions, packed):
                 disk = os.open(DISK_FRAME, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
                 try:
                     info, size = disk_frame_stat(ticket, fd=disk)
-                    if (size != expected or info.st_size < ((size + 4095) & ~4095)
-                            or info.st_size > ((DISK_CAPACITY + 4095) & ~4095)):
+                    if size != expected or info.st_size != ((size + 4095) & ~4095):
                         raise ValueError("HEIC 磁盘暂存大小无效")
                     os.ftruncate(disk, size)
                     DISK_FRAME.rename(frame)

@@ -47,7 +47,7 @@
 
 | 阶段 | 已部署的项目检查 |
 | --- | --- |
-| HEIC 磁盘暂存预留 | 875,000 KiB。此值用于准备磁盘票据，快门可能使用已存在的预留。 [预留逻辑](../../daemon/photo/heic/heif_service.py) |
+| 照片卷票据 | 875,000 KiB。此值用于签发快门就绪票据。HEIC 在需要存下全尺寸 NV21 时才创建暂存文件，仅 RAW 使用同一个卷检查。 [票据逻辑](../../daemon/photo/heic/heif_service.py) |
 | 直出 NV21 磁盘暂存 | 初检与逐块检查从 650,000 和 625,000 KiB 统一为 **590,000 KiB**。固定写入缓冲在按快门前预留。 [取帧与暂存](../../daemon/photo/heic/heif_native_capture.c) |
 | L 档直接 RAW 预检 | **1,045,000 KiB**，此前为 1,146,000 KiB。 [RAW 预检](../../daemon/photo/heic/heif_direct_raw.h) · [回收与直出](../../daemon/photo/heic/heif_service.py) |
 | 单张编码启动 | SDR 及 M 档 HDR 从 800,000 降至 **775,000 KiB**。L 档 HDR 以及等待前置暂存完成的连拍编码启动采用 **800,000 KiB**。 [编码启动](../../daemon/photo/heic/heif_service.py) |

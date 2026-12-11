@@ -22,6 +22,7 @@
 #include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/uio.h>
 #include <sys/vfs.h>
 #include <time.h>
@@ -193,25 +194,46 @@ static void copy_plane(unsigned char *output, const unsigned char *plane, size_t
 
 static int open_disk_frame(int reservation, size_t payload)
 {
-    struct ml_heif_disk_ticket ticket;
-    if (pread(reservation, &ticket, sizeof(ticket), 0) != sizeof(ticket) ||
-        memcmp(ticket.magic, ML_HEIF_DISK_MAGIC, sizeof(ticket.magic)) ||
-        ticket.capacity < payload || ticket.capacity > ML_HEIF_DISK_CAPACITY)
+    if (!payload || payload > ML_HEIF_DISK_CAPACITY)
         return -EINVAL;
-    int fd = open(ML_HEIF_NATIVE_DISK_FRAME, O_WRONLY | O_DIRECT | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0)
-        return -errno;
-    if (!ml_heif_disk_reservation(fd, &ticket)) {
-        close(fd);
-        return -ESTALE;
+    int media = ml_heif_open_spool(reservation);
+    if (media < 0)
+        return media;
+    struct statvfs space;
+    size_t aligned = (payload + 4095) & ~(size_t)4095;
+    int result = fstatvfs(media, &space) ? -errno : 0;
+    if (!result && (!space.f_frsize || space.f_bavail < (aligned + space.f_frsize - 1) / space.f_frsize))
+        result = -ENOSPC;
+    if (result) {
+        close(media);
+        return result;
     }
-    return fd;
-}
 
-static int set_disk_payload(int reservation, uint64_t payload)
-{
-    return pwrite(reservation, &payload, sizeof(payload),
-                  offsetof(struct ml_heif_disk_ticket, capacity)) == sizeof(payload);
+    int fd = openat(media, ML_HEIF_DISK_FRAME_NAME,
+                    O_WRONLY | O_CREAT | O_EXCL | O_DIRECT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    result = fd < 0 ? -errno : fd;
+    if (fd >= 0) {
+        struct stat info;
+        uint64_t mount = ml_heif_disk_mount(fd);
+        if (!mount || fstat(fd, &info)) {
+            result = -EIO;
+        } else {
+            /* Record the file even if the write later times out. The service
+             * can clean up only this inode, including a partial frame. */
+            struct ml_heif_disk_ticket ticket = {
+                .magic = ML_HEIF_DISK_MAGIC, .device = info.st_dev, .inode = info.st_ino,
+                .capacity = payload, .mount = mount,
+            };
+            if (pwrite(reservation, &ticket, sizeof(ticket), 0) != sizeof(ticket))
+                result = -EIO;
+        }
+        if (result < 0) {
+            close(fd);
+            unlinkat(media, ML_HEIF_DISK_FRAME_NAME, 0);
+        }
+    }
+    close(media);
+    return result;
 }
 
 static const char *copy_image(int out, uintptr_t buffer, const uint32_t fields[10], size_t output_size)
@@ -299,12 +321,9 @@ static const char *copy_image(int out, uintptr_t buffer, const uint32_t fields[1
             reason = "dma sync";
     }
     munmap((void *)pixels, length);
-    if (disk) {
+    if (disk)
         close(output_fd);
-        /* Publish the actual payload in the ticket before linking it to READY. */
-        if (!reason && !set_disk_payload(out, payload))
-            reason = "disk receipt";
-    } else
+    else
         munmap(output, output_size);
     return reason;
 }
@@ -452,9 +471,9 @@ int ml_heif_stage_direct_frame(int source, const struct ml_heif_direct_frame *fr
         munmap(pixels, length);
     }
     close(out);
-    if (!failure && set_disk_payload(ticket, payload))
+    if (!failure)
         return ticket;
-    record_rejection(failure ? failure : "disk receipt");
+    record_rejection(failure);
     close(ticket);
     return -EIO;
 }

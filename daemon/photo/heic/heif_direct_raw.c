@@ -44,32 +44,31 @@ int ml_heif_direct_raw_open(const struct ml_heif_direct_layout *layout)
 {
     if (layout->width > 4000 && !large_raw_memory_ready())
         return -ENOMEM;
-    int nv21 = open(ML_HEIF_NATIVE_DISK_FRAME, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (nv21 < 0)
+    int ticket = open(ML_HEIF_NATIVE_REQUEST, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (ticket < 0)
         return -errno;
+    int media = ml_heif_open_spool(ticket);
+    close(ticket);
+    if (media < 0)
+        return media;
     struct statvfs volume;
-    uint64_t mount = ml_heif_disk_mount(nv21);
-    int status = fstatvfs(nv21, &volume) ? -errno : 0;
-    close(nv21);
-    if (!mount)
-        return -EAGAIN;
-    if (status)
-        return status;
-    size_t needed = HEADER + aligned((size_t)layout->width * layout->height * 2);
-    if (!volume.f_frsize || volume.f_bavail < (needed + volume.f_frsize - 1) / volume.f_frsize)
-        return -ENOSPC;
+    int status = fstatvfs(media, &volume) ? -errno : 0;
+    size_t pixels = (size_t)layout->width * layout->height;
+    size_t needed = HEADER + aligned(pixels * 2);
+    if (access(ML_HEIF_RAW_OUTPUT, F_OK))
+        needed += aligned(pixels * 3 / 2);
+    if (!status && (!volume.f_frsize || volume.f_bavail < (needed + volume.f_frsize - 1) / volume.f_frsize))
+        status = -ENOSPC;
 
     /* exFAT has no fallocate support. Let O_DIRECT grow the file while
      * writing Bayer data so glibc does not zero-fill it before the shutter. */
-    int fd = open(ML_HEIF_DIRECT_RAW, O_CREAT | O_EXCL | O_WRONLY | O_DIRECT | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0)
-        return -errno;
-    if (ml_heif_disk_mount(fd) != mount) {
-        close(fd);
-        unlink(ML_HEIF_DIRECT_RAW);
-        return -EAGAIN;
+    if (!status) {
+        int fd = openat(media, ML_HEIF_DIRECT_RAW_NAME,
+                        O_CREAT | O_EXCL | O_WRONLY | O_DIRECT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        status = fd < 0 ? -errno : fd;
     }
-    return fd;
+    close(media);
+    return status;
 }
 
 static uint64_t monotonic_ns(void)

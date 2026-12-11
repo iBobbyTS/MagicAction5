@@ -130,7 +130,7 @@ bool ml_heif_burst_fits(const struct ml_heif_burst_plan *plan)
     if ((plan->width > 4000 && plan->count == 9) || ml_heif_burst_compact_nv21(plan))
         storage_bytes += frame_bytes(plan) * plan->count;
     if ((plan->storage == 2 || (plan->width > 4000 && plan->count == 9)) &&
-        (statvfs(ML_HEIF_NATIVE_DISK_FRAME, &space) ||
+        (statvfs(ML_HEIF_PHOTO_SPOOL, &space) ||
          (uint64_t)space.f_bavail * space.f_frsize < storage_bytes))
         return false;
     return ml_heif_burst_memory_available() >= headroom_kib(plan) &&

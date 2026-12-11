@@ -1,4 +1,4 @@
-/* Claim a prepared HEIC input before starting the ordinary still capture. */
+/* Claim the current photo storage or memory slot before starting capture. */
 #define _GNU_SOURCE
 #include "heif_native_capture.h"
 #include "heif_disk_ticket.h"
@@ -32,15 +32,10 @@ static int reservation_ready(const char *path)
         if (info.st_size > 64) {
             ready = 1;
         } else if (info.st_size == sizeof(struct ml_heif_disk_ticket)) {
-            struct ml_heif_disk_ticket ticket;
-            if (pread(fd, &ticket, sizeof(ticket), 0) == sizeof(ticket) &&
-                !memcmp(ticket.magic, ML_HEIF_DISK_MAGIC, sizeof(ticket.magic)) &&
-                ticket.capacity == ML_HEIF_DISK_CAPACITY) {
-                int disk = open(ML_HEIF_NATIVE_DISK_FRAME, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-                if (disk >= 0) {
-                    ready = ml_heif_disk_reservation(disk, &ticket);
-                    close(disk);
-                }
+            int media = ml_heif_open_spool(fd);
+            if (media >= 0) {
+                ready = 1;
+                close(media);
             }
         }
     }

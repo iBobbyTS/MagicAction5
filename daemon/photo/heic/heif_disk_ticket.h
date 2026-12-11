@@ -1,10 +1,16 @@
 #ifndef ML_HEIF_DISK_TICKET_H
 #define ML_HEIF_DISK_TICKET_H
 
-#include <fcntl.h>
-#include <stdint.h>
-#include <sys/stat.h>
+#include "heif_native_capture.h"
 
+#include <fcntl.h>
+#include <errno.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define ML_HEIF_VOLUME_MAGIC "MLVOL001"
 #define ML_HEIF_DISK_MAGIC "MLDISK02"
 #define ML_HEIF_DISK_CAPACITY (UINT64_C(7296) * 5472 * 3 / 2)
 
@@ -28,13 +34,23 @@ static inline uint64_t ml_heif_disk_mount(int fd)
 #endif
 }
 
-static inline int ml_heif_disk_reservation(int fd, const struct ml_heif_disk_ticket *ticket)
+static inline int ml_heif_open_spool(int reservation)
 {
+    struct ml_heif_disk_ticket ticket;
+    if (pread(reservation, &ticket, sizeof(ticket), 0) != sizeof(ticket) ||
+        memcmp(ticket.magic, ML_HEIF_VOLUME_MAGIC, sizeof(ticket.magic)) ||
+        ticket.capacity || !ticket.mount)
+        return -EINVAL;
+    int fd = open(ML_HEIF_PHOTO_SPOOL, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return -errno;
     struct stat info;
-    return !fstat(fd, &info) && S_ISREG(info.st_mode) &&
-           (uint64_t)info.st_dev == ticket->device && (uint64_t)info.st_ino == ticket->inode &&
-           info.st_size == (off_t)((ticket->capacity + 4095) & ~UINT64_C(4095)) &&
-           ticket->mount && ml_heif_disk_mount(fd) == ticket->mount;
+    if (fstat(fd, &info) || (uint64_t)info.st_dev != ticket.device ||
+        (uint64_t)info.st_ino != ticket.inode || ml_heif_disk_mount(fd) != ticket.mount) {
+        close(fd);
+        return -ESTALE;
+    }
+    return fd;
 }
 
 #endif

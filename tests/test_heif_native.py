@@ -804,7 +804,7 @@ class HeifMemoryReleaseTest(unittest.TestCase):
             self.assertFalse(paused.exists())
             log.assert_called_once_with("HEIC 缓冲恢复: mock rebuild failure")
 
-    def test_disk_ticket_is_private_and_describes_the_reserved_file(self):
+    def test_disk_ticket_is_private_and_describes_the_volume_without_a_frame(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             armed = root / "enabled"
@@ -813,14 +813,17 @@ class HeifMemoryReleaseTest(unittest.TestCase):
             frame = root / "media" / "frame.nv12"
             with (patch.object(heif, "SLOT", slot), patch.object(heif, "DISK_FRAME", frame),
                   patch.object(heif, "ENABLED", armed), patch.object(heif, "STAMP", root / "shutter"),
-                  self.media_mount(root),
-                  patch.object(heif.os, "posix_fallocate", side_effect=lambda fd, _start, size:
-                               os.ftruncate(fd, size), create=True)):
-                heif.reserve_disk_frame(8193)
-                info, length = heif.disk_frame_stat(slot.read_bytes())
+                  self.media_mount(root)):
+                heif.reserve_disk_slot()
+                fd = os.open(frame.parent, os.O_RDONLY)
+                try:
+                    info, size = heif.disk_ticket_stat(slot.read_bytes(), fd, heif.VOLUME_MAGIC)
+                finally:
+                    os.close(fd)
             self.assertEqual(stat.S_IMODE(slot.stat().st_mode), 0o600)
-            self.assertEqual(length, 8193)
-            self.assertEqual(info.st_size, 12288)
+            self.assertTrue(os.path.samestat(info, frame.parent.stat()))
+            self.assertEqual(size, 0)
+            self.assertFalse(frame.exists())
 
     def test_disk_reservation_recovers_orphan_after_storage_returns(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -831,20 +834,18 @@ class HeifMemoryReleaseTest(unittest.TestCase):
             frame.parent.mkdir()
             armed.touch()
             frame.write_bytes(bytes(8192))
-            # An interrupted mount can remove the ticket while the backing
-            # inode is still open. The new ticket must refer to a new inode.
+            # The next slot must not publish an orphan, even if an old
+            # writer still holds its inode.
             with (frame.open("rb") as interrupted, patch.object(heif, "SLOT", slot),
                   patch.object(heif, "DISK_FRAME", frame), patch.object(heif, "ENABLED", armed),
                   patch.object(heif, "STAMP", root / "shutter"),
                   patch.object(heif, "REQUEST", root / "request"),
                   patch.object(heif, "READY", root / "ready"),
-                  self.media_mount(root),
-                  patch.object(heif.os, "posix_fallocate", side_effect=lambda fd, _start, size:
-                               os.ftruncate(fd, size), create=True)):
-                heif.reserve_disk_frame(8193)
-                info, length = heif.disk_frame_stat(slot.read_bytes())
-                self.assertNotEqual(info.st_ino, os.fstat(interrupted.fileno()).st_ino)
-                self.assertEqual(length, 8193)
+                  self.media_mount(root)):
+                heif.reserve_disk_slot()
+                self.assertTrue(slot.exists())
+                self.assertFalse(frame.exists())
+                self.assertEqual(os.fstat(interrupted.fileno()).st_size, 8192)
 
     def test_stale_disk_ticket_is_replaced_before_the_next_shutter(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -855,26 +856,20 @@ class HeifMemoryReleaseTest(unittest.TestCase):
             enabled.touch()
             frame = root / "media" / "frame.nv12"
             frame.parent.mkdir()
-            frame.touch()
-            with frame.open("rb") as detached_frame:
-                old = os.fstat(detached_frame.fileno())
-                slot.write_bytes(heif.DISK_TICKET.pack(heif.DISK_MAGIC, old.st_dev, old.st_ino,
-                                                       heif.DISK_CAPACITY, 100))
-                replacement = frame.with_suffix(".replacement")
-                replacement.touch()
-                os.replace(replacement, frame)
-                with (patch.object(heif, "SLOT", slot), patch.object(heif, "DISK_FRAME", frame),
-                      patch.object(heif, "STAMP", shutter), patch.object(heif, "ENABLED", enabled),
-                      patch.object(heif, "REQUEST", root / "request"),
-                      patch.object(heif, "READY", root / "ready"),
-                      patch.object(heif, "REJECT", root / "reject"), self.media_mount(root),
-                      patch.object(heif, "memory_available", return_value=910000),
-                      patch.object(heif.os, "posix_fallocate", side_effect=lambda fd, _start, size:
-                                   os.ftruncate(fd, size), create=True)):
-                    heif.reserve_native_frame(3648, 2736, 2)
-                    current, length = heif.disk_frame_stat(slot.read_bytes())
-                self.assertNotEqual(current.st_ino, old.st_ino)
-                self.assertEqual(length, heif.DISK_CAPACITY)
+            old = frame.parent.stat()
+            slot.write_bytes(heif.DISK_TICKET.pack(heif.VOLUME_MAGIC, old.st_dev, old.st_ino, 0, 100))
+            frame.parent.rename(root / "detached")
+            with (patch.object(heif, "SLOT", slot), patch.object(heif, "DISK_FRAME", frame),
+                  patch.object(heif, "STAMP", shutter), patch.object(heif, "ENABLED", enabled),
+                  patch.object(heif, "REQUEST", root / "request"),
+                  patch.object(heif, "READY", root / "ready"),
+                  patch.object(heif, "REJECT", root / "reject"), self.media_mount(root),
+                  patch.object(heif, "memory_available", return_value=910000)):
+                heif.reserve_native_frame(3648, 2736, 2)
+                magic, _, inode, size, mount = heif.DISK_TICKET.unpack(slot.read_bytes())
+            self.assertEqual((magic, inode, size, mount), (heif.VOLUME_MAGIC, frame.parent.stat().st_ino, 0, 100))
+            self.assertNotEqual(inode, old.st_ino)
+            self.assertFalse(frame.exists())
             self.assertFalse(shutter.exists())
 
     def test_same_disk_and_inode_are_stale_on_a_new_mount(self):
@@ -908,7 +903,7 @@ class HeifMemoryReleaseTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             frame = Path(folder) / "media" / "frame.nv12"
             with patch.object(heif, "DISK_FRAME", frame):
-                heif.reserve_disk_frame(8193)
+                heif.reserve_disk_slot()
             self.assertFalse(frame.parent.exists())
 
     def test_ticket_is_released_if_media_becomes_read_only_during_cleanup(self):
@@ -938,12 +933,39 @@ class HeifMemoryReleaseTest(unittest.TestCase):
             self.assertFalse(shutter.exists())
             self.assertFalse(slot.exists())
 
-    def test_disk_frame_reuses_the_preallocated_file_without_copy(self):
+    def test_failed_disk_capture_removes_only_its_partial_frame(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            frame = root / "frame.nv12"
+            request = root / "request"
+            with (patch.object(heif, "DISK_FRAME", frame),
+                  patch.object(heif, "SLOT", root / "slot"),
+                  patch.object(heif, "REQUEST", request),
+                  patch.object(heif, "READY", root / "ready")):
+                for replaced in (False, True):
+                    with self.subTest(replaced=replaced):
+                        frame.write_bytes(b"partial")
+                        with frame.open("rb") as original:
+                            info = os.fstat(original.fileno())
+                            request.write_bytes(heif.DISK_TICKET.pack(heif.DISK_MAGIC, info.st_dev,
+                                                                      info.st_ino, 8192, 100))
+                            if replaced:
+                                replacement = root / "replacement"
+                                replacement.write_bytes(b"other frame")
+                                replacement.replace(frame)
+                            self.assertTrue(heif.clear_native_heif_shot(keep_ticket=True))
+                        self.assertFalse(request.exists())
+                        if replaced:
+                            self.assertEqual(frame.read_bytes(), b"other frame")
+                        else:
+                            self.assertFalse(frame.exists())
+
+    def test_disk_frame_moves_the_captured_file_without_copy(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             frame = root / "frame.nv12"
             pixels = bytes(range(48))
-            frame.write_bytes(pixels + bytes(8192 - len(pixels)))
+            frame.write_bytes(pixels + bytes(4096 - len(pixels)))
             info = frame.stat()
             ready = root / "ready.nv12"
             ready.write_bytes(heif.DISK_TICKET.pack(heif.DISK_MAGIC, info.st_dev, info.st_ino, len(pixels), 100))
@@ -954,16 +976,17 @@ class HeifMemoryReleaseTest(unittest.TestCase):
                     self.assertEqual(staged.stat().st_ino, info.st_ino)
                     self.assertEqual(staged.read_bytes(), pixels)
                     self.assertFalse(frame.exists())
+                self.assertFalse(staged.exists())
             clear.assert_called_once_with(keep_ticket=True)
 
-    def test_disk_reservation_is_large_enough_after_a_size_change(self):
+    def test_disk_slot_does_not_reserve_capacity_for_any_geometry(self):
         with tempfile.TemporaryDirectory() as folder:
             absent = Path(folder) / "missing"
             with (patch.object(heif, "SLOT", absent), patch.object(heif, "STAMP", absent),
                   patch.object(heif, "memory_available", return_value=910000),
-                  patch.object(heif, "reserve_disk_frame") as reserve):
+                  patch.object(heif, "reserve_disk_slot") as reserve):
                 heif.reserve_native_frame(3648, 2736, 2)
-            reserve.assert_called_once_with(7296 * 5472 * 3 // 2)
+            reserve.assert_called_once_with()
 
     def test_completed_disk_ticket_uses_geometry_from_capture(self):
         with tempfile.TemporaryDirectory() as folder:
