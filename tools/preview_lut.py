@@ -18,6 +18,7 @@ NODES = EDGE ** 3
 BANK_SIZE = (NODES + 3) // 4
 HEADER_SIZE = 204
 BLOB_SIZE = 39536
+CMT709_65_SHA256 = 'bfccba6ee75326234d1d7536ce546cae9b71997cb61c290d2c676cd2d7940d51'
 
 
 def load_cube(lines):
@@ -54,7 +55,7 @@ def load_cube(lines):
 
 
 def sample_cube(lines):
-    """The 17³ nodes are an exact subset of both 33³ and 65³ source grids."""
+    """Subsample aligned coordinates; separately authored grids may differ."""
     size = len(nodes := load_cube(lines))
     if size == NODES:
         return nodes
@@ -62,6 +63,34 @@ def sample_cube(lines):
     edge = round(size ** (1 / 3))
     return [nodes[r + edge * (g + edge * b)]
             for b in range(0, edge, step) for g in range(0, edge, step) for r in range(0, edge, step)]
+
+
+def cmt_preview(nodes):
+    """Bake the AC204 1600% monitor curve into the 65³ CMT 709 look."""
+    import numpy as np  # Host only, never required on the camera.
+
+    cube = np.asarray(nodes).reshape(65, 65, 65, 3)
+    # Invert the neutral red ramp for our 17 desired grey levels (0..255).
+    # Match normal 8-bit midtones; keep separation up to C-Log2 peak ~0.852.
+    target = [0, 2, 4, 7, 12, 22, 38, 65, 96, 132, 156, 172, 190, 216, 248, 253, 255]
+    i = np.arange(65)
+    axis = np.interp(target, cube[i, i, i, 0] * 255, i / 64)
+    axis[0], axis[-1] = 0, 1
+
+    # A shared offset in Log RGB avoids washing out bright colours.
+    rgb = np.indices((EDGE,) * 3).transpose(1, 2, 3, 0)[..., ::-1] / (EDGE - 1)
+    y = rgb @ [.2126, .7152, .0722]
+    shift = y - np.interp(y, np.linspace(0, 1, EDGE), axis)
+    # Red changes fastest: array indices are B, G, R. Trilinear sampling
+    # happens once here, not on the display path or on the proxy.
+    pos = np.clip(rgb[..., ::-1] - shift[..., None], 0, 1) * 64
+    lower = np.minimum(pos.astype(int), 63)
+    frac = pos - lower
+    result = np.zeros_like(rgb)
+    for corner in np.ndindex(2, 2, 2):
+        weights = np.prod(np.where(corner, frac, 1 - frac), axis=-1)
+        result += cube[tuple(np.moveaxis(lower + corner, -1, 0))] * weights[..., None]
+    return result.reshape(NODES, 3)
 
 
 PROXY_MAGIC = b'MA5P'
@@ -98,10 +127,17 @@ def main():
     parser.add_argument('cube', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('proxy', type=Path, nargs='?', help='optional full-resolution table for the low-rate video')
+    parser.add_argument('--cmt-preview', action='store_true',
+                        help='build only the tuned C-Log2 preview from Canon CMT 709 65³ v1.0 (requires numpy)')
     args = parser.parse_args()
     source = args.cube.read_bytes()
     lines = source.decode('utf-8-sig').splitlines()
-    payload = pack_vig(sample_cube(lines))
+    if args.cmt_preview:
+        if args.proxy or hashlib.sha256(source).hexdigest() != CMT709_65_SHA256:
+            parser.error('--cmt-preview requires the verified C-Log2 CMT 709 65³ cube and no proxy')
+        payload = pack_vig(cmt_preview(load_cube(lines)))
+    else:
+        payload = pack_vig(sample_cube(lines))
     with args.output.open('xb') as f:
         f.write(payload)
     print('source', hashlib.sha256(source).hexdigest(), args.cube.name)

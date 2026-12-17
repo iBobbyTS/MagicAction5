@@ -27,6 +27,15 @@ void ml_request_fps_mode(int integer) {atomic_store(&ml_status.fps_mode_request,
 void ml_request_video_color(int selection) {atomic_store(&ml_status.video_color_request,selection);}
 void ml_sync_log_preview(int carrier) {(void)carrier;}
 int ml_log_preview_mode(void) {return 0;}
+static int stub_hdr_offer,stub_hdr_selection=0,stub_hdr_accept=1;
+static int hdr_enable_calls,hdr_disable_calls;
+int ml_log_preview_hdr_available(void) {return stub_hdr_offer;}
+int ml_log_preview_selection(void) {return stub_hdr_selection;}
+int ml_log_preview_select_hdr(int enabled) {
+    if(!enabled) {hdr_disable_calls++;return 1;}
+    hdr_enable_calls++;
+    return stub_hdr_accept;
+}
 
 static int native_presses;
 static char label[32];
@@ -325,6 +334,82 @@ static void test_dlog_selection(void) {
     memcpy(page+COLOR_PENDING_INDEX,&index,sizeof(index));
     video_color_apply_row(page,NULL);
     assert(native_presses==1 && atomic_load(&ml_status.video_color_request)==-61);
+}
+
+static int preview_scroll_offset;
+static int native_choice_calls;
+static void native_choice(void *page,void *list) {
+    assert(page==preview_choice.page && list==preview_choice.list);
+    assert(int_at(list,SMART_SELECTED)<2);
+    native_choice_calls++;
+}
+static void record_preview_scroll(void *list,int offset) {
+    assert(list==(char *)preview_choice.list+SMART_CORE_LIST);
+    preview_scroll_offset=offset;
+}
+
+static void test_preview_choices(void) {
+    unsigned char list[SMART_ROLLING+1]={0};
+    unsigned char row[ITEM_CACHED_TITLE+sizeof(void *)]={0};
+    void *row_object=row;
+    int padding=3,height=73;
+    memcpy(list+SMART_ROW,&row_object,sizeof(row_object));
+    memcpy(list+SMART_PADDING,&padding,sizeof(padding));
+    memcpy(list+SMART_ROW_HEIGHT,&height,sizeof(height));
+    preview_choice.list=list;
+    preview_choice.model=&preview_choice;
+    preview_choice.stock_count=2;
+    preview_choice.last_effective=-1;
+    color_ew.load=stub_load_color_row;
+    color_ew.share_string=share_color_string;
+    color_ew.scroll=record_preview_scroll;
+    ew.cast=stub_color_cast;
+    ew.new_string=stable_color_string;
+    ew.shadow_string=set_rendered_color;
+
+    for(int row_index=0;row_index<=2;row_index++) {
+        int loading=row_index+padding/2;
+        memcpy(list+SMART_LOADING_INDEX,&loading,sizeof(loading));
+        rendered_color_row=NULL;
+        preview_choice_load_row(list,NULL);
+        assert(int_at(list,SMART_LOADING_INDEX)==loading);
+        assert(loaded_color_index==(row_index==0?loading:2));
+        if(row_index==0)assert(!rendered_color_row);
+        else assert(!strcmp(rendered_color_row,row_index==1?"SDR":"HDR"));
+    }
+
+    int actual=0;
+    memcpy(list+SMART_SELECTED,&actual,sizeof(actual));
+    preview_choice.page=&preview_choice;
+    preview_choice.native_change=(AcSlot){preview_choice.page,native_choice};
+    stub_hdr_selection=0;stub_hdr_offer=1;stub_hdr_accept=1;
+    preview_choice_sync();
+    assert(int_at(list,SMART_SELECTED)==0 && preview_choice.last_effective==0);
+
+    actual=2;
+    memcpy(list+SMART_SELECTED,&actual,sizeof(actual));
+    preview_choice_changed(preview_choice.page,list);
+    assert(hdr_enable_calls==1 && native_choice_calls==0);
+    stub_hdr_selection=2;
+    preview_choice_sync();
+    assert(preview_scroll_offset==-146);
+
+    /* The stock observer redraws its old row after both tap and slide. */
+    actual=1;
+    memcpy(list+SMART_SELECTED,&actual,sizeof(actual));
+    preview_choice_sync();
+    assert(int_at(list,SMART_SELECTED)==2 && hdr_disable_calls==0);
+    list[SMART_ROLLING]=1;
+    memcpy(list+SMART_SELECTED,&actual,sizeof(actual));
+    preview_choice_sync();
+    assert(int_at(list,SMART_SELECTED)==1);
+    list[SMART_ROLLING]=0;
+    preview_choice_changed(preview_choice.page,list);
+    assert(hdr_disable_calls==1 && native_choice_calls==1);
+    stub_hdr_selection=0;
+    preview_choice_sync();
+    assert(int_at(list,SMART_SELECTED)==0);
+    memset(&preview_choice,0,sizeof(preview_choice));
 }
 
 static struct {int size,opacity,offset,layouts;uint32_t color,alignment;} ev_style;
@@ -1381,7 +1466,7 @@ int main(int argc,char **argv) {
     else if(!strcmp(argv[1],"raw-format"))test_raw_format_cycle();
     else if(!strcmp(argv[1],"photo-format"))test_native_photo_format_cycle(0);
     else if(!strcmp(argv[1],"front-photo-format"))test_native_photo_format_cycle(1);
-    else if(!strcmp(argv[1],"dlog-selection"))test_dlog_selection();
+    else if(!strcmp(argv[1],"dlog-selection")) {test_dlog_selection();test_preview_choices();}
     else if(!strcmp(argv[1],"dlog-row-recycling"))test_dlog_row_recycling();
     else if(!strcmp(argv[1],"dlog-carrier-refresh"))test_dlog_carrier_refresh();
     else if(!strcmp(argv[1],"dlog-fast-confirm"))test_dlog_fast_confirm();

@@ -72,7 +72,7 @@ install_capture_daemon() {
         photo/bracket/photo_bracket.py photo/bracket/burst_profiles.py photo/heic/heif_dng.py photo/heic/heif_service.py \
         photo/live_photo/live_photo_pair.py photo/live_photo/live_photo_service.py \
         photo/raw/preview_compactor.py photo/raw/selection.py \
-        video/color/video_color.py video/color/preview_lut.py video/color/video_settings_markers.py \
+        video/color/video_color.py video/color/preview_hdr.py video/color/preview_lut.py video/color/video_settings_markers.py \
         video/frame_rate/integer_fps_profiles.py; do
         install_payload "../daemon/$relative" "$root/$relative"
     done
@@ -89,6 +89,9 @@ install_capture_daemon() {
                 install_payload "$MAGICACTION5_LUT_DIR/$profile.plf" "$root/video/color/$profile.plf" 600
             fi
         done
+        if [ -f "$MAGICACTION5_LUT_DIR/clog2-hdr.vig" ]; then
+            install_payload "$MAGICACTION5_LUT_DIR/clog2-hdr.vig" "$root/video/color/clog2-hdr.vig" 600
+        fi
     fi
     install_payload ../daemon/magicaction5.py "$root/magicaction5.py"
 }

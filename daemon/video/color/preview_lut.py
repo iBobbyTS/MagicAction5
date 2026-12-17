@@ -3,12 +3,20 @@ import ctypes as C
 import hashlib
 import os
 from pathlib import Path
+import struct
 import subprocess
 import time
+
+from .preview_hdr import ViewfinderHLG
 
 
 RUNTIME = Path('/run/magicaction5-video-log')
 READY = RUNTIME / 'lut-ready'
+HDR_READY = RUNTIME / 'hdr-ready'
+HDR = 3
+CMT_HLG = '6400fef27783ce385f8c8ee6a015bb9a7994d52672fe6bdc64ff72a4eaaa5a14'
+CMT_HLG_DETAIL = 'dc4f245bba5bc54c9dfd71f1d82e7f32722547a8b663cb511ee12281f310a15d'
+NATIVE_HLG = '4f4ed2aea9286b0ca47643fad7d4f1616548a3914f820293f41bbc935209e778'
 PLANES = (115, 118)
 SIZE = 39536
 # Output of tools/preview_lut.py for the two calibrated source files.
@@ -16,6 +24,7 @@ TABLES = {
     1: ('dlog', 'f700340c0956ebcbb810c693739d1bdc4f5a9262baa0b456e6f772156ddc079e'),
     2: ('clog2', '58a6323fc2b268c1d8911806edc0599bb46f6cdac80eb2bdf61427f95f9c5c3b'),
 }
+CMT_PREVIEW = 'efb322f9b4a620154f19230d235c23473777413f26d337247040a096078e44d0'
 FLAT = '5e8a31c3e0cb1f07a75449487b838a837c6badf5190a225a5591e8c27d2eab4c'
 ASSISTED = '78565857e44d970b6ad746610415e2821232a497b2133eb1c76da8ddb8194720'
 DRM = '/usr/lib/libdrm.so.2.4.0'
@@ -40,6 +49,44 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def clog2_preview_curve(data):
+    """Resample the verified Canon VIG once, not the recording or proxy LUT."""
+    # Canon lookup levels at each Log grid point. Match the AC204 normal
+    # 8-bit preview midtones, but keep the Log peak (0.852) below the
+    # Canon709 white plateau (0.781) to preserve sunlit detail.
+    curve = (0., 1/16, .094, .125, .151, .201, .253, .316, .374,
+             .433, .498, .540, .581, .646, .708, .800, 1.)
+
+    def offset(r, g, b):
+        # VIG V6 stores red-fastest nodes across four interleaved banks.
+        i = r + 17 * (g + 17 * b)
+        return 204 + 8 * ((i % 4) * 1229 + i // 4)
+
+    def sample(r, g, b, step):
+        pos = offset(max(0, r-step), max(0, g-step), max(0, b-step))
+        return struct.unpack_from('<4H', data, pos)
+
+    output = bytearray(data)
+    for b in range(17):
+        for g in range(17):
+            for r in range(17):
+                y = (2126*r + 7152*g + 722*b) / 10000
+                if y <= 1 or y == 16:
+                    continue
+                i = int(y)
+                level = curve[i] + (y - i) * (curve[i+1] - curve[i])
+                # Shift all three Log channels together to retain colour. The
+                # fractional part is identical, so interpolate on the diagonal.
+                shift = y - 16 * level
+                step = int(shift)
+                weight = shift - step
+                lower = sample(r, g, b, step)
+                upper = sample(r, g, b, step + 1)
+                words = [round(x + (v-x)*weight) for x, v in zip(lower, upper)]
+                struct.pack_into('<4H', output, offset(r, g, b), *words)
+    return bytes(output)
+
+
 def load_tables(directory):
     result = {}
     for key, (profile, expected) in TABLES.items():
@@ -47,9 +94,15 @@ def load_tables(directory):
         if path.is_symlink() or path.stat().st_size != SIZE:
             raise ValueError('invalid AC204 LUT size')
         data = path.read_bytes()
-        if digest(data) != expected:
+        checksum = digest(data)
+        if profile == 'clog2' and checksum == CMT_PREVIEW:
+            # Already shaped by --cmt-preview. Only older Canon 709 tables
+            # need the on-device curve below.
+            result[key] = data
+            continue
+        if checksum != expected:
             raise ValueError('wrong AC204 LUT profile or grid')
-        result[key] = data
+        result[key] = clog2_preview_curve(data) if profile == 'clog2' else data
     return result
 
 
@@ -60,13 +113,14 @@ def intent():
         modes = []
         for side in ('rear', 'front'):
             pid, mode, lut = map(int, (RUNTIME / ('preview-' + side)).read_text().split())
-            if pid <= 1 or mode != 1 or lut not in TABLES:
+            if pid <= 1 or mode != 1 or (lut not in TABLES and lut != HDR):
                 return 0
             os.kill(pid, 0)
             modes.append(lut)
         if modes[0] != modes[1]:
             return 0
-        if (RUNTIME / 'armed').read_text().startswith('["' + TABLES[modes[0]][0] + '",'):
+        profile = 'clog2' if modes[0] == HDR else TABLES[modes[0]][0]
+        if (RUNTIME / 'armed').read_text().startswith('["' + profile + '",'):
             return modes[0]
     except (OSError, ValueError, OverflowError):
         pass
@@ -106,6 +160,8 @@ class VideoPlanes:
         self.ids = {}
         self.original = {}
         self.keys = {}
+        self.hdr = None
+        self.hdr_pending = None
 
     def display_client(self):
         pid = int(subprocess.check_output(['pidof', 'weston'], timeout=2))
@@ -123,6 +179,7 @@ class VideoPlanes:
                 if fd < 0:
                     continue
                 if os.fstat(fd).st_rdev == os.fstat(self.own).st_rdev and self.master(fd) == 1:
+                    self.weston = proc
                     return fd
                 os.close(fd)
         raise OSError('no active compositor')
@@ -199,8 +256,54 @@ class VideoPlanes:
         for plane in PLANES:
             self.properties(plane)
 
+    def enable_hdr(self, directory):
+        path = directory / 'clog2-hdr.vig'
+        if not path.exists():
+            return
+        if path.is_symlink() or path.stat().st_size != SIZE:
+            raise ValueError('invalid CMT HLG preview table')
+        data = path.read_bytes()
+        if digest(data) not in (CMT_HLG, CMT_HLG_DETAIL):
+            raise ValueError('invalid CMT HLG preview table')
+        self.hdr = ViewfinderHLG(self.weston, RUNTIME)
+        self.make(HDR, data)
+
+    def update_hdr(self):
+        # Weston owns both panel transforms and high brightness. Replace
+        # only the stock HLG video LUTs, and only as a pair.
+        if not self.hdr.enter(lambda: intent() == HDR):
+            return False
+        changes = {}
+        for plane in PLANES:
+            current, active = self.properties(plane)
+            if not active or not current:
+                return False
+            if current != self.ids[HDR]:
+                if digest(self.read(current)) != NATIVE_HLG:
+                    return False
+                changes[plane] = self.ids[HDR]
+        if changes and intent() == HDR:
+            self.apply(changes)
+        return all(self.properties(p) == (self.ids[HDR], True) for p in PLANES)
+
     def update(self, profile):
         self.stock_assist = False
+        if profile == HDR and self.hdr is not None:
+            if self.hdr_pending is None:
+                # Keep SDR visible while collecting the pool. Weston will
+                # replace it when the first HLG frames arrive.
+                self.hdr_pending = time.monotonic()
+            if self.update_hdr():
+                self.hdr_pending = time.monotonic()
+                return True
+            if time.monotonic() - self.hdr_pending > 3:
+                raise OSError('HLG display handoff timed out')
+            return False
+        if self.hdr_pending is not None:
+            self.hdr.restore()  # returning to SDR also resets the two VIGs
+            self.hdr_pending = None
+        if profile == HDR:
+            profile = 0
         changes = {}
         for plane in PLANES:
             current, active = self.properties(plane)
@@ -243,7 +346,7 @@ class VideoPlanes:
 
     def close(self):
         try:
-            if self.original:
+            if self.original or self.hdr_pending is not None:
                 self.update(0)
         finally:
             for number in self.ids.values():
@@ -267,6 +370,11 @@ def watch_preview_lut(stop, log):
         try:
             device = VideoPlanes()
             device.open(tables)
+            try:
+                device.enable_hdr(directory)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                device.hdr = None
+                log(f'HDR 预览未启用: {exc}')
             previous = 0
             heartbeat = 0
             last_request = 0
@@ -275,8 +383,10 @@ def watch_preview_lut(stop, log):
                 if time.monotonic() - heartbeat >= 1:
                     heartbeat = time.monotonic()
                     READY.touch(mode=0o600)
+                    if device.hdr is not None:
+                        HDR_READY.touch(mode=0o600)
                 profile = intent()
-                if profile or previous or device.original:
+                if profile or previous or device.original or device.hdr_pending is not None:
                     applied = profile if device.update(profile) else 0
                     # The native GUI can confirm D-Log M later than our first
                     # request. Ask it to exit again only when the measured
@@ -294,10 +404,13 @@ def watch_preview_lut(stop, log):
                     previous = applied
                     if not profile:
                         device.original.clear()
-                stop.wait(0.08 if profile else 0.20)
+                settling = profile == HDR and not previous
+                interval = 0.08 if profile else 0.20
+                stop.wait(0.015 if settling else interval)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
             log(f'预览 LUT 暂停: {exc}')
         finally:
+            HDR_READY.unlink(missing_ok=True)
             READY.unlink(missing_ok=True)
             if device is not None:
                 try:

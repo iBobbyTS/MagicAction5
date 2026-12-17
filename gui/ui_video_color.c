@@ -10,12 +10,15 @@
 enum {
     VIDEO_COLOR_CARD_MODEL=0xc370, VIDEO_COLOR_CARD_CMD=3642, COLOR_DLOG_M_VALUE=5,
     COLOR_MODEL=0x6d8, COLOR_RIGHT_LIST=0xe38, COLOR_CONFIRM_BUTTON=0x1e88,
+    COLOR_LEFT_LIST=0x6f8, COLOR_LEFT_MODEL=0x6d0,
     COLOR_APPLY_TIMER=0x3d78, COLOR_APPLY_SLOT=0x3d98,
     COLOR_PENDING_INDEX=0x4cd4, SMART_MODEL=0xa8, SMART_CORE_LIST=0xc0,
+    SMART_SELECT_SLOT=0xb0,
     SMART_ROW=0x1a8, SMART_LOAD_SLOT=0x1c8, SMART_LOADING_INDEX=0x1ec,
     SMART_ROW_HEIGHT=0x200, SMART_ROW_COUNT=0x204,
     SMART_OPTION_OBSERVER=0x640, SMART_CHANGE_SLOT=0x660, SMART_REFRESH_SLOT=0x6f8,
     SMART_PADDING=0x720, SMART_SELECTED=0x724, SMART_RANGE=0x72c, SMART_FORWARD_OPTION=0x73c,
+    SMART_ROLLING=0x73e,
     ITEM_TITLE=0xa8, ITEM_CACHED_TITLE=0xae8, BUTTON_TOUCH_SLOT=0x110, BUTTON_RELEASE_SLOT=0x5a8,
     CORE_TIMER_HANDLE=0x30
 };
@@ -37,6 +40,11 @@ static struct {
 } video_color_list;
 static void *video_color_button,*video_color_text;
 static int video_color_card_profile;
+static struct {
+    void *page,*list,*model;
+    int stock_count,original_range,last_effective;
+    AcSlot native_change;
+} preview_choice;
 
 void prepare_video_color_list(void) {
 #define COLOR_SYMBOL(field,name) do {void *symbol=dlsym(RTLD_DEFAULT,name); if(!symbol)return; memcpy(&color_ew.field,&symbol,sizeof(symbol));} while(0)
@@ -96,6 +104,30 @@ static void video_color_load_row(void *self,void *sender) {
         void *cached=color_ew.share_string(title);
         memcpy((char *)row+ITEM_CACHED_TITLE,&cached,sizeof(cached));
         ew.shadow_string((char *)row+ITEM_TITLE,title);
+    }
+}
+
+/* When the active carrier is C-Log2 with HDR available, the restoration
+   list gains one synthetic last row.  The two native rows keep their stock
+   application path; the last row maps to the separate HDR live preview. */
+static void preview_choice_load_row(void *self,void *sender) {
+    int loading=int_at(self,SMART_LOADING_INDEX);
+    int padding=int_at(self,SMART_PADDING)/2;
+    int row=loading-padding;
+    if(self!=preview_choice.list || row<preview_choice.stock_count-1 || row>preview_choice.stock_count) {
+        color_ew.load(self,sender);
+        return;
+    }
+    int template_index=preview_choice.stock_count+padding-1;
+    memcpy((char *)self+SMART_LOADING_INDEX,&template_index,sizeof(template_index));
+    color_ew.load(self,sender);
+    memcpy((char *)self+SMART_LOADING_INDEX,&loading,sizeof(loading));
+    void *template=pointer_at(self,SMART_ROW);
+    if(template && ew.cast(template,color_ew.row_class)) {
+        void *title=string(row==preview_choice.stock_count?"HDR":"SDR");
+        void *cached=color_ew.share_string(title);
+        memcpy((char *)template+ITEM_CACHED_TITLE,&cached,sizeof(cached));
+        ew.shadow_string((char *)template+ITEM_TITLE,title);
     }
 }
 
@@ -224,6 +256,81 @@ static void video_color_scroll_to(int index) {
                     -index*int_at(video_color_list.list,SMART_ROW_HEIGHT));
 }
 
+static void preview_choice_scroll_to(int index) {
+    if(!preview_choice.list || index<0)return;
+    memcpy((char *)preview_choice.list+SMART_SELECTED,&index,sizeof(index));
+    color_ew.scroll((char *)preview_choice.list+SMART_CORE_LIST,
+                    -index*int_at(preview_choice.list,SMART_ROW_HEIGHT));
+}
+
+/* The stock left-list action writes SMART_SELECTED straight into its
+   database model.  Index 2 is only our synthetic HDR row, so never pass it
+   to the original action.  Rows 0/1 keep the stock switch and SDR behavior. */
+static void preview_choice_changed(void *self,void *sender) {
+    if(self!=preview_choice.page || sender!=preview_choice.list)return;
+    int index=int_at(sender,SMART_SELECTED);
+    if(index==preview_choice.stock_count) {
+        if(!ml_log_preview_select_hdr(1))preview_choice_scroll_to(ml_log_preview_selection());
+    } else if(index>=0 && index<preview_choice.stock_count) {
+        (void)ml_log_preview_select_hdr(0);
+        preview_choice.native_change.method(self,sender);
+    }
+}
+
+
+static void preview_choice_detach(void) {
+    if(!preview_choice.page)return;
+    void *list=preview_choice.list;
+    if(color_slot_is(list,SMART_LOAD_SLOT,list,preview_choice_load_row))
+        set_color_slot(list,SMART_LOAD_SLOT,list,color_ew.load);
+    AcSlot change;
+    memcpy(&change,(char *)list+SMART_SELECT_SLOT,sizeof(change));
+    if(change.object==preview_choice.native_change.object && change.method==preview_choice_changed)
+        set_color_slot(list,SMART_SELECT_SLOT,preview_choice.native_change.object,preview_choice.native_change.method);
+    if(color_ew.range)color_ew.range(list,preview_choice.original_range);
+    int index=color_ew.index(preview_choice.model);
+    if(index<0 || index>=preview_choice.stock_count)index=0;
+    preview_choice_scroll_to(index);
+    memset(&preview_choice,0,sizeof(preview_choice));
+}
+
+static int preview_choice_mount(void *page) {
+    void *list=(char *)page+COLOR_LEFT_LIST;
+    void *model=pointer_at(page,COLOR_LEFT_MODEL);
+    if(!ew.cast(list,color_ew.smart_class) || pointer_at(list,VIEW_PARENT)!=page
+       || !model || !ew.cast(model,color_ew.enum_class)
+       || pointer_at(list,SMART_MODEL)!=model
+       || !color_slot_is(list,SMART_LOAD_SLOT,list,color_ew.load))return 0;
+    int count=color_ew.count(model), padding=int_at(list,SMART_PADDING);
+    if(count!=2 || (padding!=3 && padding!=5)
+       || int_at(list,SMART_ROW_COUNT)!=count+padding-1)return 0;
+    AcSlot change;
+    memcpy(&change,(char *)list+SMART_SELECT_SLOT,sizeof(change));
+    if(change.object!=page || !change.method)return 0;
+    preview_choice.page=page;preview_choice.list=list;preview_choice.model=model;
+    preview_choice.stock_count=count;preview_choice.original_range=int_at(list,SMART_RANGE);
+    preview_choice.native_change=change;
+    preview_choice.last_effective=-1;
+    set_color_slot(list,SMART_LOAD_SLOT,list,preview_choice_load_row);
+    set_color_slot(list,SMART_SELECT_SLOT,change.object,preview_choice_changed);
+    color_ew.range(list,count);
+    return 1;
+}
+
+static void preview_choice_sync(void) {
+    /* Native onOptionChange restores its two-state index after a gesture.
+       Only the selection callback is input; a redraw must never clear HDR. */
+    unsigned char *list=preview_choice.list;
+    if(!list || list[SMART_ROLLING])return;
+    int desired=ml_log_preview_selection();
+    if(desired!=preview_choice.last_effective ||
+       (desired==2 && int_at(list,SMART_SELECTED)!=desired)) {
+        preview_choice_scroll_to(desired);
+        preview_choice.last_effective=desired;
+    }
+}
+
+
 static void video_color_stock_option_changed(void *self,void *sender) {
     if(self==video_color_list.list && video_color_is_selected(stock_color_index())) {
         unsigned char *list=self;
@@ -311,13 +418,23 @@ void update_video_color_option(void *root,int32_t *changed) {
         if(!(int_at(page,VIEW_FLAGS)&FLAG_VISIBLE) || !geometry)page=NULL;
     }
     int custom_count=atomic_load(&ml_status.clog2_ready)?2:1;
-    if(page!=video_color_list.page || (page && (pointer_at(page,COLOR_MODEL)!=video_color_list.model
-        || custom_count!=video_color_list.custom_count))) {
+    int remount=page!=video_color_list.page || (page && (pointer_at(page,COLOR_MODEL)!=video_color_list.model
+        || custom_count!=video_color_list.custom_count));
+    int hdr_offer=atomic_load(&ml_status.video_color_active)==ML_COLOR_CLOG2 &&
+                  ml_log_preview_hdr_available();
+    /* This list shares the page's existing lock, so restore it before the
+       right list releases that lock. */
+    if(preview_choice.page && (!hdr_offer || preview_choice.page!=page || remount
+       || (page && pointer_at(page,COLOR_LEFT_MODEL)!=preview_choice.model)))
+        preview_choice_detach();
+    if(remount) {
         detach_video_color_list();
         if(page)mount_video_color_list(page,custom_count);
         atomic_store(&ml_status.video_color_menu,video_color_list.page!=NULL);
         if(changed)*changed=1;
     }
+    if(hdr_offer && page && video_color_list.page && !preview_choice.page)preview_choice_mount(page);
+    if(preview_choice.page)preview_choice_sync();
     if(!video_color_list.page)return;
     int index=stock_color_index();
     int active=video_color_is_selected(index);

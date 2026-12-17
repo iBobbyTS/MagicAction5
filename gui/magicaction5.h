@@ -94,6 +94,9 @@ void ml_prepare_log_preview(int front);
 void ml_sync_log_preview(int carrier);
 void ml_refresh_log_preview(void);
 int ml_log_preview_mode(void);
+int ml_log_preview_hdr_available(void);
+int ml_log_preview_selection(void);
+int ml_log_preview_select_hdr(int enabled);
 void ml_ui_tick(void *ew_context,int32_t *changed);
 
 /* 间隔阶梯（秒），与 daemon 共享语义 */

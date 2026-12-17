@@ -17,6 +17,40 @@ static struct {
     int bound;
 } preview;
 static _Atomic int view_mode, lut_available, lut_request, retry_assist;
+static _Atomic int hdr_available, hdr_offer, hdr_marker_seen;
+
+/* HDR is a live preview choice shared by both screens.  It lives in the
+ * video runtime tmpfs, never in saved settings, and is removed as soon as
+ * the choice ceases to be valid (including entry to playback). */
+static int hdr_marker(void)
+{
+    struct stat st;
+    if (lstat(ML_LOG_RUNTIME "preview-hdr", &st) || !S_ISREG(st.st_mode) || st.st_uid)
+        return 0;
+    int fd = open(ML_LOG_RUNTIME "preview-hdr", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0)
+        return 0;
+    char value[3] = {0};
+    ssize_t count = read(fd, value, sizeof(value));
+    close(fd);
+    return count > 0 && value[0] == '1';
+}
+
+static int write_hdr_marker(void)
+{
+    const char *path = ML_LOG_RUNTIME "preview-hdr";
+    char temp[96];
+    snprintf(temp, sizeof(temp), "%s.%ld", path, (long)getpid());
+    int fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0)
+        return 0;
+    ssize_t count = write(fd, "1\n", 2);
+    close(fd);
+    if (count == 2 && rename(temp, path) == 0)
+        return 1;
+    unlink(temp);
+    return 0;
+}
 
 void ml_prepare_log_preview(int front)
 {
@@ -33,22 +67,42 @@ void ml_prepare_log_preview(int front)
 
 void ml_sync_log_preview(int carrier)
 {
-    if (!preview.bound)
+    if (!preview.bound) {
+        atomic_store(&hdr_offer, 0);
         return;
-    int mode = ML_PREVIEW_STOCK;
-    if (carrier && (!preview.playing || !preview.playing(NULL))) {
-        void *model = parameter_ew.auto_object(preview.control_auto, preview.control_class);
-        if (!model)
-            return;
-        int value = preview.get_switch(model);
-        if (!value)
-            value = preview.get_init_switch(model);
-        if (value == 1 || value == 2)
-            mode = value == 1 ? ML_PREVIEW_SDR : ML_PREVIEW_FLAT;
     }
+    int mode = ML_PREVIEW_STOCK;
+    int playing = preview.playing && preview.playing(NULL);
     int profile = atomic_load(&ml_status.video_color_active);
+    int hdr = 0;
+    int offered = carrier && !playing && profile == ML_COLOR_CLOG2 &&
+                  preview.playing && preview.display_assist &&
+                  atomic_load(&lut_available) && atomic_load(&hdr_available);
+    atomic_store(&hdr_offer, offered);
+    if (atomic_load(&hdr_marker_seen)) {
+        if (offered)
+            hdr = 1;
+        else if (atomic_exchange(&hdr_marker_seen, 0))
+            (void)unlink(ML_LOG_RUNTIME "preview-hdr");
+    }
+    if (carrier && !playing) {
+        void *model = parameter_ew.auto_object(preview.control_auto, preview.control_class);
+        if (!model && !hdr)
+            return;
+        if (model) {
+            int value = preview.get_switch(model);
+            if (!value)
+                value = preview.get_init_switch(model);
+            if (value == 1 || value == 2)
+                mode = value == 1 ? ML_PREVIEW_SDR : ML_PREVIEW_FLAT;
+        }
+    }
+    if (hdr)
+        mode = 3;
     int lut = mode == ML_PREVIEW_SDR && preview.display_assist && preview.playing &&
               atomic_load(&lut_available) ? profile : ML_COLOR_STOCK;
+    if (hdr)
+        lut = 3;
     int previous = atomic_exchange(&view_mode, mode);
     int prior_lut = atomic_exchange(&lut_request, lut);
     int retry = atomic_exchange(&retry_assist, 0);
@@ -65,6 +119,32 @@ int ml_log_preview_mode(void)
     return atomic_load(&view_mode);
 }
 
+int ml_log_preview_hdr_available(void)
+{
+    return atomic_load(&hdr_offer);
+}
+
+int ml_log_preview_selection(void)
+{
+    int mode = atomic_load(&view_mode);
+    return mode == 3 ? 2 : mode == ML_PREVIEW_SDR ? 1 : 0;
+}
+
+int ml_log_preview_select_hdr(int enabled)
+{
+    if (!enabled) {
+        (void)unlink(ML_LOG_RUNTIME "preview-hdr");
+        atomic_store(&hdr_marker_seen, 0);
+        return 1;
+    }
+    if (!atomic_load(&hdr_offer))
+        return 0;
+    int written = write_hdr_marker();
+    if (written)
+        atomic_store(&hdr_marker_seen, 1);
+    return written;
+}
+
 void ml_refresh_log_preview(void)
 {
     if (!preview.bound)
@@ -73,8 +153,15 @@ void ml_refresh_log_preview(void)
     int ready = access(ML_PREVIEW_READY, R_OK) == 0;
     struct stat st;
     time_t now = time(NULL);
-    atomic_store(&lut_available, ready && !lstat(ML_LOG_RUNTIME "lut-ready", &st) &&
-                 S_ISREG(st.st_mode) && st.st_uid == 0 && st.st_mtime <= now && now - st.st_mtime < 4);
+    int lut_marker = !lstat(ML_LOG_RUNTIME "lut-ready", &st) &&
+                     S_ISREG(st.st_mode) && st.st_uid == 0;
+    atomic_store(&lut_available, ready && lut_marker && st.st_mtime <= now && now - st.st_mtime < 4);
+    struct stat hdr_st;
+    int hdr_ready = lut_marker && !lstat(ML_LOG_RUNTIME "hdr-ready", &hdr_st) &&
+                    S_ISREG(hdr_st.st_mode) && hdr_st.st_uid == 0 &&
+                    hdr_st.st_mtime <= now && now - hdr_st.st_mtime < 4;
+    atomic_store(&hdr_available, ready && hdr_ready);
+    atomic_store(&hdr_marker_seen, hdr_marker());
     static long long last_retry;
     if (atomic_load(&lut_available) && st.st_size > 0 && st.st_size < 24) {
         int marker = open(ML_LOG_RUNTIME "lut-ready", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
