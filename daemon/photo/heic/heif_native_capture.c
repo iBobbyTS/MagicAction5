@@ -468,11 +468,15 @@ int ml_heif_stage_direct_frame(int source, const struct ml_heif_direct_frame *fr
     int ticket = lock_frame_ticket(&info);
     if (ticket < 0)
         return ticket;
-    if (!access(ML_HEIF_RAW_OUTPUT, F_OK)) {
+    /* The app reserves the Bayer spool before requesting the matching YUV.
+     * Paired DNGs also need the reduced frame, but unlike RAW-only their
+     * full NV21 must still go to the HEIC encoder. */
+    bool raw_only = !access(ML_HEIF_RAW_OUTPUT, F_OK);
+    if (raw_only || !access(ML_HEIF_DIRECT_RAW, F_OK))
         stage_dng_preview(source, frame, stride, chroma_offset, length, layout->proxy_width,
                           ML_HEIF_DNG_PREVIEW_TEMP, ML_HEIF_DNG_PREVIEW);
+    if (raw_only)
         return ticket;
-    }
     int out = info.st_size == sizeof(struct ml_heif_disk_ticket) ?
               open_disk_frame(ticket, payload) : -EINVAL;
     if (out < 0) {

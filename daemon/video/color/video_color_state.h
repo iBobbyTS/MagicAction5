@@ -4,8 +4,35 @@
 #include <fcntl.h>
 #include <string.h>
 #include <unistd.h>
+#include <stdint.h>
+#include <time.h>
 
 #define ML_LOG_RUNTIME "/run/magicaction5-video-log/"
+#define ML_LOG_APPLIED ML_LOG_RUNTIME "main-isp"
+
+/* Two independent confirmations from the main (never preview) ISP. The
+ * profile occupies the low byte; a process restart discards this tmpfs file. */
+static inline uint64_t ml_color_clock_ms(void)
+{
+    struct timespec t;
+#ifdef CLOCK_BOOTTIME
+    if (clock_gettime(CLOCK_BOOTTIME, &t))
+#else
+    if (clock_gettime(CLOCK_MONOTONIC, &t))
+#endif
+        return 0;
+    return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static inline int ml_profile_confirmed(const uint64_t applied[2], unsigned profile, uint64_t now)
+{
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!profile || !applied[i] || (applied[i] & 255) != profile || now - (applied[i] >> 8) > 1000)
+            return 0;
+    }
+    return 1;
+}
+
 #define ML_CLOG2_READY ML_LOG_RUNTIME "clog2-ready"
 #define ML_PREVIEW_READY ML_LOG_RUNTIME "preview-ready"
 #define ML_PREVIEW_REAR ML_LOG_RUNTIME "preview-rear"

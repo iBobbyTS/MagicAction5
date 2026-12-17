@@ -8,6 +8,7 @@ While idle, the worker closes its Binder connection to allow power-off.
 import json
 import os
 import select
+import signal
 import sys
 import threading
 import time
@@ -19,7 +20,8 @@ if __package__:
     from .camera_control import Camera
     from .control_socket import open_command_socket, receive_command
     from .photo.bracket.photo_bracket import run_bracket
-    from .photo.heic.heif_service import hdr_output_mode, native_heif_busy, native_heif_ready, watch_native_heif
+    from .photo.heic.heif_service import (HEIC_QP, hdr_output_mode, native_heif_busy, native_heif_ready,
+                                          set_photo_encoding, watch_native_heif)
     from .photo.interval import PHOTO_MODE, key_monitor, prepare_interval
     from .photo.interval_power import IntervalPower, IntervalPreview
     from .photo.live_photo.live_photo_service import (
@@ -28,6 +30,7 @@ if __package__:
     )
     from .photo.raw.selection import confirm_raw_only, select_raw_only
     from .photo.session import PhotoSession, read_burst_selection
+    from .video.color.preview_lut import watch_preview_lut
     from .video.color.video_color import select_video_color
     from .video.frame_rate.integer_fps_profiles import RUNTIME as FPS_RUNTIME, integer_mode_selected, select_video_rate_mode
 else:
@@ -36,7 +39,8 @@ else:
     from camera_control import Camera
     from control_socket import open_command_socket, receive_command
     from photo.bracket.photo_bracket import run_bracket
-    from photo.heic.heif_service import hdr_output_mode, native_heif_busy, native_heif_ready, watch_native_heif
+    from photo.heic.heif_service import (HEIC_QP, hdr_output_mode, native_heif_busy, native_heif_ready,
+                                          set_photo_encoding, watch_native_heif)
     from photo.interval import PHOTO_MODE, key_monitor, prepare_interval
     from photo.interval_power import IntervalPower, IntervalPreview
     from photo.live_photo.live_photo_service import (
@@ -45,6 +49,7 @@ else:
     )
     from photo.raw.selection import confirm_raw_only, select_raw_only
     from photo.session import PhotoSession, read_burst_selection
+    from video.color.preview_lut import watch_preview_lut
     from video.color.video_color import select_video_color
     from video.frame_rate.integer_fps_profiles import RUNTIME as FPS_RUNTIME, integer_mode_selected, select_video_rate_mode
 
@@ -55,6 +60,45 @@ def log(msg):
             f.write(time.strftime("[%H:%M:%S] ") + msg + "\n")
     except OSError:
         pass
+
+
+PROXY_RESTORE = "/run/magicaction5-video-log/proxy-restore"
+PROXY_RECORD = "/run/magicaction5-video-log/proxy-record"
+
+
+def publish_proxy_restore(enabled):
+    """The camera process latches this marker when each Log recording starts."""
+    publish_marker(PROXY_RESTORE, enabled, "代理还原开关未发布")
+
+
+def publish_proxy_record(enabled):
+    """Independent of restoration: 0 makes the camera-side hook hand the stock
+    engine a recording mode without its proxy stream the next time the engine is
+    created (camera-service start), so no low-rate video file is written."""
+    publish_marker(PROXY_RECORD, enabled, "代理录制开关未发布")
+
+
+def publish_video_settings(cfg):
+    """Both markers from the saved configuration."""
+    publish_proxy_restore(cfg["proxy_restore"] == 1)
+    publish_proxy_record(cfg["proxy_record"] == 1)
+
+
+def video_settings_present():
+    return os.path.exists(PROXY_RESTORE) and os.path.exists(PROXY_RECORD)
+
+
+def publish_marker(path, enabled, message):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as stream:
+            stream.write("1" if enabled else "0")
+        os.chmod(tmp, 0o600)
+        os.rename(tmp, path)
+    except OSError as exc:
+        log(f"{message}: {exc}")
+
 
 
 def write_status(running, frames, interval, state, enabled, next_at=0.0, profile=-1,
@@ -84,11 +128,19 @@ def main():
     with open_command_socket(RUN) as control_sock:
         # The old service and its encoder subprocess have exited before restart.
         HEIC_ENCODING.unlink(missing_ok=True)
-        run(control_sock)
+        stop = threading.Event()
+        display = threading.Thread(target=watch_preview_lut, args=(stop, log), daemon=True)
+        display.start()
+        try:
+            run(control_sock)
+        finally:
+            stop.set()
+            display.join(timeout=3)
 
 
 def run(control_sock):
-    cfg = {"interval": 5, "enabled": 0, "interval_power": 0, "computational_photo": 0, "live_photo": 0}
+    cfg = {"interval": 5, "enabled": 0, "interval_power": 0, "computational_photo": 0, "live_photo": 0,
+           "heic_quality": len(HEIC_QP) - 1, "raw_lossless": 1, "proxy_restore": 1, "proxy_record": 1}
     try:
         with open(CFG_DIR + "/config.json") as stream:
             stored = json.load(stream)
@@ -98,6 +150,10 @@ def run(control_sock):
                     cfg[key] = stored[key]
     except (OSError, ValueError):
         pass
+    cfg["heic_quality"], cfg["raw_lossless"] = set_photo_encoding(cfg["heic_quality"], cfg["raw_lossless"])
+    cfg["proxy_restore"] = int(cfg["proxy_restore"] == 1)
+    cfg["proxy_record"] = int(cfg["proxy_record"] == 1)
+    publish_video_settings(cfg)
     interval = cfg["interval"]
     interval_power = cfg["interval_power"] == 1
     power_session = IntervalPower(RUN, log)
@@ -143,6 +199,11 @@ def run(control_sock):
         os.replace(CFG_DIR + "/config.json.tmp", CFG_DIR + "/config.json")
 
     def publish(running, frames, interval, message, enabled, *args, **kwargs):
+        # The display service owns the runtime directory and may recreate it.
+        if not os.path.isfile(PROXY_RESTORE):
+            publish_proxy_restore(cfg["proxy_restore"] == 1)
+        if not os.path.isfile(PROXY_RECORD):
+            publish_proxy_record(cfg["proxy_record"] == 1)
         ready = live_photo_ready()
         single = read_burst_selection() is False
         effective_live = photo.live_available(ready, single)
@@ -161,6 +222,7 @@ def run(control_sock):
             "photo_hdr": int(not photo.transition_failed and bool(hdr_output_mode())),
             "photo_transition_failed": int(photo.transition_failed),
             "photo_format_target": photo_format_target,
+            "heic_quality": cfg["heic_quality"], "raw_lossless": cfg["raw_lossless"], "proxy_restore": cfg["proxy_restore"], "proxy_record": cfg["proxy_record"],
             "fps_ready": int((FPS_RUNTIME / "current-usf-candidate.json").is_file()),
             "integer_fps": int(integer_mode_selected()),
         })
@@ -213,6 +275,10 @@ def run(control_sock):
     while True:
         now = time.monotonic()
         cmd, reply_peer = receive_command(control_sock)
+        # The runtime directory belongs to qmmf-server and is emptied whenever it
+        # stops; the camera-side hooks would fall back to their defaults.
+        if not video_settings_present():
+            publish_video_settings(cfg)
         if cmd.startswith("interval "):
             try:
                 v = int(cmd.split()[1])
@@ -221,6 +287,25 @@ def run(control_sock):
                     save_cfg()
             except ValueError:
                 pass
+        elif cmd.startswith(("heic-quality ", "raw-lossless ", "proxy-restore ", "proxy-record ")):
+            key, _, value = cmd.partition(" ")
+            key = key.replace("-", "_")
+            limit = len(HEIC_QP) if key == "heic_quality" else 2
+            if (len(value) == 1 and value.isdecimal() and int(value) < limit
+                    and not running and not bracket["bracket_running"] and not native_heif_busy()):
+                previous = cfg[key]
+                cfg[key] = int(value)
+                try:
+                    save_cfg()
+                except OSError as exc:
+                    cfg[key] = previous
+                    log(f"照片编码设置未保存: {exc}")
+                else:
+                    set_photo_encoding(cfg["heic_quality"], cfg["raw_lossless"])
+                    publish_video_settings(cfg)
+            publish(running, frames, interval, "拍摄中" if running else "就绪",
+                    photo.interval_enabled, next_at, profile, profile_at)
+            last_status = time.monotonic()
         elif cmd.startswith("interval-settings "):
             try:
                 _, enable, seconds, power = cmd.split()
@@ -549,4 +634,5 @@ def run(control_sock):
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check-idle"]:
         sys.exit(0 if Camera().idle() else "Camera is busy or its state is unavailable")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     main()

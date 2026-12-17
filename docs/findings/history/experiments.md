@@ -552,5 +552,7 @@ ImageSettingPage 同级）：顶部 MiniStatusWin ×2、中部 SmartList ×2 叠
 - 短按电源是待机；关机从唤醒拍摄页长按验证。ADB 消失与 USB 充电图标都不能单独
   证明最终电源状态，纯电池与 USB 场景须分别观察。
 - 相机默认自动关机会杀 ADB——已设「从不」（2026-11-14）。
+- 2026-12-14 记录的快拍离线现象，已用次日原厂日志和固件核实，见[快拍恢复与休眠](../../device/snapshot-recovery.md)。
+  自动化期间的意外录像按[快拍会话操作纪律](../../device/safety.md#快拍会话)立即停录并报告。
 - `nm -D` 看导出：客户端库 getter 命名 `camera_get_*`，无 `camera_set_*` 格式类。
 - map2code 的 strcmp 链顺序 ≠ 枚举数值顺序，必须回读 rodata 字符串地址严格对应。

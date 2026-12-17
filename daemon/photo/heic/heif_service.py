@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime
 from fractions import Fraction
 
@@ -64,6 +64,9 @@ PHOTO_PUBLICATION = struct.Struct("<5Q")
 DNG_PREVIEW_YUV_LIMIT = DIRECT_FRAME_LAYOUT.size + 1280 * 720 * 3 // 2
 DIRECT_RAW_PROFILE = NATIVE / "direct-raw-profile.json"
 SAVED_RAW_PROFILE = NATIVE_ENABLE.with_name("raw-calibration.json")
+# Immutable snapshot shared by the daemon and its native photo worker.
+HEIC_QP = (30, 24, 18, 12, None)  # Max preserves the camera's original encoder defaults.
+PHOTO_ENCODING = (len(HEIC_QP) - 1, 1)
 BURST = NATIVE / "burst"
 BURST_HEADROOM = NATIVE / "burst.headroom"
 BURST_PLAN = struct.Struct("<QIIIIII")
@@ -108,6 +111,21 @@ if _renameat2 is not None:
 
 def heif_ready():
     return all(path.is_file() and not path.is_symlink() for path in (WORKER, PACKER))
+
+
+def set_photo_encoding(quality, lossless):
+    global PHOTO_ENCODING
+    if type(quality) is not int or not 0 <= quality < len(HEIC_QP):
+        quality = len(HEIC_QP) - 1
+    if type(lossless) is not int or lossless not in (0, 1):
+        lossless = 1
+    PHOTO_ENCODING = (quality, lossless)
+    return PHOTO_ENCODING
+
+
+def encoder_environment():
+    qp = HEIC_QP[PHOTO_ENCODING[0]]
+    return dict(os.environ, MAGICACTION5_HEIC_QP="" if qp is None else str(qp))
 
 
 def native_heif_ready():
@@ -743,7 +761,12 @@ def recover_disk_capture_memory(mode, dimensions, log, *, pause_live=False, publ
     if published_single_heic and direct_shutter_active():
         # The still controller waits for this link to go away before reporting
         # idle. STAMP still excludes the next shutter and format changes.
-        DIRECT_SHUTTER.unlink(missing_ok=True)
+        # Retire the owned Bayer spool *before* dropping its direct link;
+        # otherwise the normal cleanup no longer has proof of ownership.
+        if mode[3] == 2:
+            clear_direct_receipts()
+        else:
+            DIRECT_SHUTTER.unlink(missing_ok=True)
     with pause_for_heic() if pause_live else nullcontext():
         release_native_photo_memory(dimensions, mode[3], minimum)
         label = "L 档拍后回收" if large else "恢复下次拍摄内存"
@@ -908,18 +931,18 @@ def publish_native_still(frame, output, dimensions, metadata, *,
             if identifier is not None:
                 arguments.append(identifier)
             if single_thumbnail:
-                if hdr_source is not None or identifier is not None or not output.is_relative_to("/mnt/media_rw/emulated/DCIM"):
-                    raise ValueError("单预览仅用于内置存储的普通 HEIC 单拍")
+                if identifier is not None or not output.is_relative_to("/mnt/media_rw/emulated/DCIM"):
+                    raise ValueError("单预览仅用于内置存储的非动态 HEIC 单拍")
                 arguments.append("--single-thumbnail")
             timeout = 20
             descriptors = (raw, reference)
-            hdr_input = None
+            hdr_input = settings = None
             try:
                 if hdr_source is not None:
-                    source_path, hdr_settings = hdr_source
+                    raw_result, hdr_settings = hdr_source
                     with open(Path(directory) / "settings", "xb") as config:
                         config.write(hdr_settings)
-                    hdr_input = os.open(source_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                    hdr_input = open_direct_raw(dimensions, raw_result)
                     settings = os.open(Path(directory) / "settings", os.O_RDONLY | os.O_CLOEXEC)
                     descriptors = (hdr_input, settings, reference)
                     arguments = [sys.executable, "-I", "-B", str(WORKER), "--raw-hdr",
@@ -927,17 +950,19 @@ def publish_native_still(frame, output, dimensions, metadata, *,
                                  str(PACKER), str(width), str(height)]
                     if identifier is not None:
                         arguments.append(identifier)
+                    elif single_thumbnail:
+                        arguments.append("--single-thumbnail")
                     timeout = 38
                 if memory_available() < single_photo_encoder_memory(dimensions, hdr_source is not None):
                     raise RuntimeError("相机尚未归还 HEIC 编码所需内存")
-                result = subprocess.run(arguments,
+                result = subprocess.run(arguments, env=encoder_environment(),
                                         pass_fds=descriptors, timeout=timeout, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             finally:
                 if hdr_input is not None:
                     os.close(hdr_input)
-                if hdr_source is not None and len(descriptors) == 3:
-                    os.close(descriptors[1])
+                if settings is not None:
+                    os.close(settings)
                 # Bayer is written by the camera app while the encoder runs.
                 # Preserve its DNG even if the encoder exits with an error.
                 if finish_raw is not None:
@@ -1131,7 +1156,7 @@ def wait_for_direct_raw(record, dimensions, deadline):
 
 def scale_dng_thumbnail(nv21, width, height):
     """Use the center of each sample cell, keeping interleaved VU pairs intact."""
-    out_w, out_h = 160, 120 if width == 960 else 90
+    out_w, out_h = 160, 120 if width * 3 == height * 4 else 90
     xs = [(2 * x + 1) * width // (2 * out_w) for x in range(out_w)]
     # The source chroma plane is half the width in VU pairs and half the
     # height in rows; use the same center-based mapping as for luma.
@@ -1158,7 +1183,29 @@ def encode_dng_preview(record, dimensions, *, path=None, log=None):
     if (timestamp != record["timestamp_ns"] or (width, height) != (expected_width, 720) or
             len(data) != header + width * height * 3 // 2):
         raise ValueError("DNG 预览与本次 Bayer 曝光不匹配")
-    nv21 = memoryview(data)[header:]
+    return encode_dng_images(memoryview(data)[header:], width, height, log)
+
+
+def burst_companion_preview(frame, stamp, dimensions, log):
+    # Reuse the HEIC thumbnail's same-exposure, raw NV21 samples. The
+    # primary ISP buffer and tmpfs queue have already been returned.
+    match = BURST_TILE_NAME.fullmatch(frame.name)
+    if not match or int(match[2]) != stamp:
+        raise ValueError("连拍预览时间戳不匹配")
+    height = 240 if dimensions[0] * 3 == dimensions[1] * 4 else 180
+    size = 320 * height * 3 // 2
+    fd = os.open(frame.with_suffix(".preview"), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_size != size:
+            raise ValueError("连拍预览尺寸无效")
+        nv21 = stream.read(size)
+    if len(nv21) != size:
+        raise ValueError("连拍预览不完整")
+    return encode_dng_images(nv21, 320, height, log)
+
+
+def encode_dng_images(nv21, width, height, log):
     preview = encode_dng_jpeg(nv21, width, height)
     try:
         thumbnail = encode_dng_jpeg(*scale_dng_thumbnail(nv21, width, height))
@@ -1186,37 +1233,75 @@ def encode_dng_jpeg(nv21, width, height):
     return jpeg, width, height
 
 
-def publish_direct_dng(output, dimensions, record, exif_fields, raw_result, *, unique_name=False,
-                       preview=None, thumbnail=None, log=None):
-    (device, inode, mount), gain = raw_result
-    calibration = heif_dng.parse_calibration(direct_receipt(DIRECT_RAW_PROFILE, 4096))
+@contextmanager
+def prepare_dng(source, fd, directory, dimensions, record, fields, calibration, gain, *,
+                preview=None, thumbnail=None, log=None):
+    """Choose a fully synced candidate, retaining the original Bayer until then."""
+    with ExitStack() as cleanup:
+        candidate = source
+        if PHOTO_ENCODING[1]:
+            try:
+                tmp = cleanup.enter_context(tempfile.TemporaryDirectory(prefix=".magicaction5-raw-", dir=directory))
+                staged = Path(tmp) / "tiled.DNG"
+                with staged.open("xb") as stream:
+                    sizes = heif_dng.compress_tiles(PACKER, fd, stream.fileno(), dimensions)
+                    embedded = heif_dng.write_header(stream.fileno(), dimensions, record, fields, calibration, gain,
+                                                     preview=preview, thumbnail=thumbnail, tiles=sizes)
+                    if preview is not None and not embedded:
+                        raise OSError("无损 RAW 预览写入失败")
+                candidate = staged
+            except (AttributeError, OSError, ValueError) as exc:
+                # Release any partial output before falling back, especially on ENOSPC.
+                cleanup.close()
+                if log is not None:
+                    log(f"无损 RAW 压缩失败，保留未压缩 RAW ({exc})")
+        if candidate == source:
+            embedded = heif_dng.write_header(fd, dimensions, record, fields, calibration, gain,
+                                             preview=preview, thumbnail=thumbnail)
+        yield candidate, embedded
+
+
+def open_direct_raw(dimensions, raw_result):
+    (device, inode, mount), _ = raw_result
     fd = os.open(DIRECT_RAW, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as raw:
-        info = os.fstat(raw.fileno())
+    try:
+        info = os.fstat(fd)
         payload = dimensions[0] * dimensions[1] * 2
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
                 (info.st_dev, info.st_ino, disk_mount_id(fd)) != (device, inode, mount) or
                 info.st_size != heif_dng.HEADER_BYTES + ((payload + 4095) & ~4095)):
             raise ValueError("DNG 的 Bayer 磁盘暂存无效")
-        embedded = heif_dng.write_header(fd, dimensions, record, exif_fields, calibration, gain,
-                                         preview=preview, thumbnail=thumbnail)
-        if preview is not None and not embedded and log is not None:
-            log("仅 RAW: JPEG 预览写入失败，已保留 Bayer 数据")
-        folder = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
-            if disk_mount_id(folder) == mount:
-                output = publish_dng_file(DIRECT_RAW, folder, output, unique_name)
-            else:
-                with tempfile.TemporaryDirectory(prefix=".magicaction5-dng-", dir=output.parent) as temporary:
-                    stage = Path(temporary) / "still.DNG"
-                    with stage.open("xb") as stream:
-                        shutil.copyfileobj(raw, stream, length=256 * 1024)
-                        stream.flush()
-                        os.fsync(stream.fileno())
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def publish_direct_dng(output, dimensions, record, exif_fields, raw_result, *, unique_name=False,
+                       preview=None, thumbnail=None, log=None):
+    (_, _, mount), gain = raw_result
+    calibration = heif_dng.parse_calibration(direct_receipt(DIRECT_RAW_PROFILE, 4096))
+    fd = open_direct_raw(dimensions, raw_result)
+    with os.fdopen(fd, "rb") as raw:
+        with prepare_dng(DIRECT_RAW, fd, output.parent, dimensions, record, exif_fields, calibration, gain,
+                         preview=preview, thumbnail=thumbnail, log=log) as (stage, embedded):
+            if preview is not None and not embedded and log is not None:
+                log("RAW: JPEG 预览写入失败，已保留 Bayer 数据")
+            folder = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                if stage != DIRECT_RAW or disk_mount_id(folder) == mount:
                     output = publish_dng_file(stage, folder, output, unique_name)
-            os.fsync(folder)
-        finally:
-            os.close(folder)
+                else:
+                    with tempfile.TemporaryDirectory(prefix=".magicaction5-dng-", dir=output.parent) as temporary:
+                        copy = Path(temporary) / "still.DNG"
+                        with copy.open("xb") as stream:
+                            shutil.copyfileobj(raw, stream, length=256 * 1024)
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                        output = publish_dng_file(copy, folder, output, unique_name)
+                os.fsync(folder)
+            finally:
+                os.close(folder)
     return output
 
 
@@ -1240,39 +1325,52 @@ def publish_dng_file(stage, folder, output, unique_name):
 
 
 def publish_direct_heic(frame, output, dimensions, record, live_timing, *,
-                        raw_result=None, raw_deadline=None, hdr_mode=0, single_thumbnail=False):
+                        raw_result=None, raw_deadline=None, hdr_mode=0, single_thumbnail=False, log=None):
     fields = capture_exif_fields(record)
     hdr_source = None
-    if hdr_mode:
-        if raw_result is None:
-            if raw_deadline is None:
-                raise RuntimeError("HDR HEIC 缺少同一次曝光的 RAW")
-            raw_result = wait_for_direct_raw(record, dimensions, raw_deadline)
-            raw_deadline = None
-        dng = output.with_suffix(".DNG") if hdr_mode == 2 else frame.parent / "render.DNG"
-        publish_direct_dng(dng, dimensions, record, fields, raw_result)
-        calibration = heif_dng.parse_calibration(direct_receipt(DIRECT_RAW_PROFILE, 4096))
-        settings = heif_dng.hdr_render_settings(calibration, record, raw_result[1])
-        hdr_source = dng, settings
-    elif raw_result is not None:
-        publish_direct_dng(output.with_suffix(".DNG"), dimensions, record, fields, raw_result)
-
-    exif = frame.parent / "capture.tiff"
-    with exif.open("xb") as stream:
-        stream.write(heif_dng.encode_tiff({}, fields))
+    save_raw = hdr_mode != 1 and (raw_result is not None or raw_deadline is not None)
 
     def finish_raw():
-        result = wait_for_direct_raw(record, dimensions, raw_deadline)
-        publish_direct_dng(output.with_suffix(".DNG"), dimensions, record, fields, result)
+        nonlocal save_raw
+        if not save_raw:
+            return
+        save_raw = False
+        result = raw_result or wait_for_direct_raw(record, dimensions, raw_deadline)
+        preview = thumbnail = None
+        try:
+            preview, thumbnail = encode_dng_preview(record, dimensions, log=log)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            if log is not None:
+                log(f"HEIC+RAW: 同帧 DNG 预览不可用，保留 Bayer ({exc})")
+        publish_direct_dng(output.with_suffix(".DNG"), dimensions, record, fields, result,
+                           preview=preview, thumbnail=thumbnail, log=log)
 
-    if live_timing is None:
-        destination = publish_native_still(frame, output, dimensions, exif, pixel_format="NV21",
-                                           finish_raw=finish_raw if raw_deadline is not None else None,
-                                           hdr_source=hdr_source, single_thumbnail=single_thumbnail)
-    else:
-        destination = publish_live_heic(frame, output, dimensions, exif, live_timing, pixel_format="NV21",
-                                        hdr_source=hdr_source)
-    return destination
+    try:
+        if hdr_mode:
+            if raw_result is None:
+                if raw_deadline is None:
+                    raise RuntimeError("HDR HEIC 缺少同一次曝光的 RAW")
+                raw_result = wait_for_direct_raw(record, dimensions, raw_deadline)
+            calibration = heif_dng.parse_calibration(direct_receipt(DIRECT_RAW_PROFILE, 4096))
+            settings = heif_dng.hdr_render_settings(calibration, record, raw_result[1])
+            # Render from the verified, page-aligned Bayer spool. Only then can
+            # publication turn it into an uncompressed or tiled, dual-preview DNG.
+            hdr_source = raw_result, settings
+        elif raw_result is not None:
+            finish_raw()
+
+        exif = frame.parent / "capture.tiff"
+        with exif.open("xb") as stream:
+            stream.write(heif_dng.encode_tiff({}, fields))
+        if live_timing is None:
+            return publish_native_still(frame, output, dimensions, exif, pixel_format="NV21",
+                                        finish_raw=finish_raw if save_raw else None,
+                                        hdr_source=hdr_source, single_thumbnail=single_thumbnail)
+        return publish_live_heic(frame, output, dimensions, exif, live_timing, pixel_format="NV21",
+                                 hdr_source=hdr_source)
+    finally:
+        # Also cover errors before the encoder subprocess could be started.
+        finish_raw()
 
 
 def direct_burst_frames(directory, wall, count, metadata, folders, *, raw_only=False):
@@ -1445,7 +1543,8 @@ def run_burst_worker(arguments, scratch):
     # Use a separate process for GStreamer and a file for firmware logs.
     trace = scratch / "worker.log"
     with trace.open("wb") as output:
-        result = subprocess.run(arguments, stdin=subprocess.DEVNULL, stdout=output, stderr=output, timeout=19)
+        result = subprocess.run(arguments, env=encoder_environment(), stdin=subprocess.DEVNULL,
+                                stdout=output, stderr=output, timeout=19)
     if result.returncode:
         with trace.open("rb") as output:
             output.seek(max(0, trace.stat().st_size - 4096))
@@ -1480,7 +1579,8 @@ def stage_burst_dngs(destination, frames, directory, dimensions, *, raw_only=Fal
         if stamp not in gains:
             raise ValueError("DNG 连拍缺少本帧镜头增益")
         fd = os.open(directory / f"{stamp}.rawz", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as source, (destination / frame.with_suffix(".DNG").name).open("xb") as output:
+        target = destination / frame.with_suffix(".DNG").name
+        with os.fdopen(fd, "rb") as source, target.open("x+b") as output:
             info = os.fstat(fd)
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                     or not 0 < info.st_size <= extent + 1024**2):
@@ -1488,16 +1588,21 @@ def stage_burst_dngs(destination, frames, directory, dimensions, *, raw_only=Fal
             if restore(fd, output.fileno(), extent):
                 raise ValueError("DNG 连拍的 Bayer 恢复失败")
             preview = thumbnail = None
-            if raw_only:
-                try:
+            try:
+                if raw_only:
                     preview, thumbnail = encode_dng_preview(record, dimensions,
                                                             path=BURST / f"preview-{stamp}.nv21", log=log)
-                except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                    if log is not None:
-                        log(f"仅 RAW 连拍: {stamp} 预览不可用，保留 Bayer ({exc})")
-            embedded = heif_dng.write_header(output.fileno(), dimensions, record, capture_exif_fields(record),
-                                             calibration, gains[stamp], preview=preview, thumbnail=thumbnail)
-            all_previews &= bool(embedded and thumbnail)
+                else:
+                    preview, thumbnail = burst_companion_preview(frame, stamp, dimensions, log)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                if log is not None:
+                    log(f"RAW 连拍: {stamp} 预览不可用，保留 Bayer ({exc})")
+            with prepare_dng(target, output.fileno(), destination, dimensions, record, capture_exif_fields(record),
+                             calibration, gains[stamp], preview=preview, thumbnail=thumbnail, log=log) as (stage, embedded):
+                if stage != target:
+                    # Both paths belong to this unpublished burst staging directory.
+                    os.replace(stage, target)
+                all_previews &= bool(embedded and thumbnail)
             if hasattr(os, "posix_fadvise"):
                 os.posix_fadvise(source.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
                 os.posix_fadvise(output.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
@@ -1531,12 +1636,18 @@ def publish_direct_burst(args, spec, scratch, frames, log, *, raw, dimensions, r
             os.fsync(folder)
         finally:
             os.close(folder)
-        if raw_only and all_previews and frames[0][2]["output"].endswith(".DNG"):
-            try:
-                write_photo_publications(frames[0][2]["requested_wall_ns"],
-                                         [output.with_suffix(".DNG") for _, output, _ in frames])
-            except (OSError, ValueError, OverflowError) as exc:
-                log(f"仅 RAW 连拍: 入库回执不可用，已保留 DNG ({exc})")
+        if raw_only:
+            if not all_previews or not frames[0][2]["output"].endswith(".DNG"):
+                return
+            published = [output.with_suffix(".DNG") for _, output, _ in frames]
+        else:
+            if not parent.is_relative_to("/mnt/media_rw/emulated/DCIM"):
+                return
+            published = [output for _, output, _ in frames]
+        try:
+            write_photo_publications(frames[0][2]["requested_wall_ns"], published)
+        except (OSError, ValueError, OverflowError) as exc:
+            log(f"连拍: 入库回执不可用，已保留成片 ({exc})")
 
 
 def finish_direct_burst():
@@ -1775,20 +1886,20 @@ def watch_native_heif(log):
                                     )
                                     if direct_result:
                                         publishing = True
-                                        thumbnail = (storage == 1 and not hdr_mode and live_wall is None and
+                                        thumbnail = (live_wall is None and
                                                      output.is_relative_to("/mnt/media_rw/emulated/DCIM"))
                                         destination = publish_direct_heic(frame, output, captured_dimensions,
                                                                           direct_result[1], live_timing,
                                                                           raw_result=raw_result,
                                                                           raw_deadline=raw_deadline,
-                                                                          hdr_mode=hdr_mode, single_thumbnail=thumbnail)
+                                                                          hdr_mode=hdr_mode, single_thumbnail=thumbnail, log=log)
                                         if thumbnail:
                                             try:
-                                                report_photo_publication(output, destination, direct_result[1])
+                                                reported = report_photo_publication(output, destination, direct_result[1])
                                             except (OSError, ValueError) as exc:
                                                 log(f"HEIC 入库回执失败，文件已保留: {exc}")
                                             else:
-                                                published_single_heic = True
+                                                published_single_heic = bool(reported)
                                     elif hdr_mode:
                                         raise RuntimeError("HDR HEIC 需要同帧 RAW 直出")
                                     elif live_timing is None:

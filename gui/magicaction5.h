@@ -64,13 +64,19 @@ typedef struct {
     _Atomic int burst_blocked;
     _Atomic int native_heif_ready, native_heif, native_heif_busy, photo_format_request, photo_format_target;
     _Atomic int photo_hdr, photo_hdr_request;
+    _Atomic int encoding_ready, heic_quality, raw_lossless;
+    _Atomic int proxy_restore;             /* LRV uses the restored picture: 0/1 */
+    _Atomic int proxy_record;              /* LRV file is recorded at all: 0/1 */
+    _Atomic int heic_quality_request, raw_lossless_request, proxy_restore_request, proxy_record_request; /* index + 1; zero is idle */
     _Atomic int fps_ready, integer_fps, fps_mode_request, fps_profile_request;
+    _Atomic int thermal_load, thermal_sensor, thermal_warning;
 } MlStatus;
 
 extern MlStatus ml_status;
 extern char ml_ui_debug[65536];
 extern _Atomic int ml_ui_debug_ready;
 
+void ml_sample_heat(void);
 int ml_ui_prepare(int front_display);
 int ml_prepare_fps_labels(int front);
 void ml_request_enable(int enabled);

@@ -31,7 +31,7 @@ def receive_command(control_sock):
         return "", None
     command = payload.decode("ascii").strip()
     wants_reply = command.startswith(("enable ", "interval-settings ", "video-color ", "bracket-enable ", "live-enable ",
-                                      "fps-mode ", "photo-format ", "photo-hdr "))
+                                      "fps-mode ", "photo-format ", "photo-hdr ", "heic-quality ", "raw-lossless ", "proxy-restore ", "proxy-record "))
     return command, peer if wants_reply else None
 
 

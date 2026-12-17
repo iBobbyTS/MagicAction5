@@ -77,6 +77,23 @@ static void *pointer_at(const void *object, size_t offset)
     return pointer;
 }
 
+/* Both scene variants occur on AC204 with the same Gamma151 chromatix.
+ * Do not relax the pass label, use case, feature or sensor selector. */
+static bool matches_selector(const uint32_t *mode, const uint32_t expected[15])
+{
+    return mode && (mode[12] == 0 || mode[12] == 22) &&
+           !memcmp(mode, expected, 12 * sizeof(*mode)) &&
+           mode[13] == expected[13] && mode[14] == expected[14];
+}
+
+static _Atomic uint64_t *applied;
+
+static void publish_color(unsigned channel, int color)
+{
+    if (applied)
+        atomic_store(&applied[channel], color ? (ml_color_clock_ms() << 8) | (unsigned)color : 0);
+}
+
 static bool is_recording_pass(const void *object, size_t label_offset, const void *input)
 {
     const char *label = pointer_at(object, label_offset);
@@ -84,7 +101,7 @@ static bool is_recording_pass(const void *object, size_t label_offset, const voi
         return false;
     const uint32_t *mode = pointer_at(input, 0x1f58);
     static const uint32_t dlogm_uhd[] = {7, 0, 0, 1, 12, 2, 2, 3, 13, 4, 0, 5, 0, 6, 0};
-    return mode && !memcmp(mode, dlogm_uhd, sizeof(dlogm_uhd));
+    return matches_selector(mode, dlogm_uhd);
 }
 
 static int viewfinder_pass(const void *object, size_t label_offset, const void *input)
@@ -98,7 +115,7 @@ static int viewfinder_pass(const void *object, size_t label_offset, const void *
         {7, 0, 0, 1, 12, 2, 0, 3, 12, 4, 0, 5, 0, 6, 0},
     };
     for (size_t i = 0; mode && i < ARRAY_LEN(preview_pass); ++i)
-        if (!strcmp(label, preview_pass[i]) && !memcmp(mode, selectors[i], sizeof(selectors[i])))
+        if (!strcmp(label, preview_pass[i]) && matches_selector(mode, selectors[i]))
             return (int)i;
     return -1;
 }
@@ -132,9 +149,11 @@ static int gamma_execute(void *object, void *input)
     gamma_programmed = false;
     int view = -1, mode = 0;
     void *previous_chromatix = NULL;
-    if (is_recording_pass(object, 0xc0, input)) {
+    bool recording = is_recording_pass(object, 0xc0, input);
+    int color = ML_COLOR_STOCK;
+    if (recording) {
         log_once(&gamma_seen, "stock main recording Gamma151 reached");
-        int color = ml_active_video_color();
+        color = ml_active_video_color();
         if (color)
             gamma_override = profile_gamma(color, false, true);
     } else if ((view = viewfinder_pass(object, 0xc0, input)) >= 0) {
@@ -151,6 +170,8 @@ static int gamma_execute(void *object, void *input)
         }
     }
     int result = original_gamma_execute(object, input);
+    if (recording && (!color || (!result && gamma_programmed)))
+        publish_color(0, color);
     if (view >= 0) {
         if (previous_chromatix && !pointer_at(object, 0x198))
             memcpy((char *)object + 0x198, &previous_chromatix, sizeof(previous_chromatix));
@@ -238,8 +259,11 @@ static int cc_commands(void *object, void *input, void *offsets)
                 color = (mode + 1) / 2;
         }
     }
-    if (!color)
+    if (!color) {
+        if (recording)
+            publish_color(1, ML_COLOR_STOCK);
         return original_cc_commands(object, input, offsets);
+    }
     const uint32_t *stock = pointer_at(object, 0x30);
     uint32_t registers[21];
     if (!stock)
@@ -260,9 +284,11 @@ static int cc_commands(void *object, void *input, void *offsets)
     memcpy(shadow, object, sizeof(shadow));
     shadow[6] = (uintptr_t)registers;
     int result = original_cc_commands(shadow, input, offsets);
-    if (!result && recording)
+    if (!result && recording) {
+        publish_color(1, color);
         log_once(&tuning[color - 1].cc_applied, color == ML_COLOR_CLOG2 ?
                  "C-Log2 IPECC141 programmed" : "calibrated IPECC141 programmed");
+    }
     if (!result && view >= 0 && atomic_load(&preview_cc_applied[view]) != color) {
         atomic_store(&preview_cc_applied[view], color);
         fprintf(stderr, "magicaction5-video-log: viewfinder %d color matrix profile %d\n", view, color);
@@ -376,6 +402,18 @@ static void *wait_for_camx(void *unused)
         dl_iterate_phdr(find_camx, &base);
         if (!base)
             usleep(100000);
+    }
+    int state = open(ML_LOG_APPLIED, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (state >= 0) {
+        if (!ftruncate(state, 16)) {
+            void *mapping = mmap(NULL, 16, PROT_READ | PROT_WRITE, MAP_SHARED, state, 0);
+            if (mapping != MAP_FAILED) {
+                applied = mapping;
+                publish_color(0, 0);
+                publish_color(1, 0);
+            }
+        }
+        close(state);
     }
     if (!base || !install_callbacks(base)) {
         fputs("magicaction5-video-log: native CamX callbacks unavailable\n", stderr);

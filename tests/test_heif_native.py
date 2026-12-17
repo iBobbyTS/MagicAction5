@@ -1,6 +1,7 @@
 import ctypes
 import errno
 import io
+import importlib.util
 import json
 import os
 from contextlib import contextmanager, nullcontext
@@ -233,6 +234,36 @@ class DngPreviewTest(unittest.TestCase):
 
 
 class HeifBurstTest(unittest.TestCase):
+    def test_thumbnail_stripes_and_batch_use_one_session_without_frame_reordering(self):
+        # Import the device worker with only its unavailable shared libraries stubbed.
+        path = Path(heif.__file__).with_name("heif_grid.py")
+        spec = importlib.util.spec_from_file_location("grid_worker", path)
+        grid = importlib.util.module_from_spec(spec)
+        with patch.object(ctypes, "CDLL"):
+            spec.loader.exec_module(grid)
+        small = grid.Thumbnail(640, 480)
+        for index in range(3):
+            y = ctypes.create_string_buffer(bytes([index]) * (640 * 160))
+            uv = ctypes.create_string_buffer(bytes([50 + index, 100 + index]) * (640 * 40))
+            small.sample(ctypes.addressof(y), ctypes.addressof(uv), index * 160, 160, 1)
+        self.assertEqual(small.filled, 320 * 240 * 3 // 2)
+        self.assertEqual(small.storage, b"".join(bytes([i]) * (320 * 80) for i in range(3)) +
+                         b"".join(bytes([50 + i, 100 + i]) * (320 * 20) for i in range(3)))
+        seen = []
+        def encode(planes, *, final):
+            seen.append((ctypes.string_at(planes[0], 1), final))
+            return [seen[-1][0]]
+        with tempfile.TemporaryDirectory() as folder:
+            frames = [Path(folder) / name for name in ("03-110.tiles", "01-120.tiles", "02-130.tiles")]
+            for i, frame in enumerate(frames):
+                frame.with_suffix(".preview").write_bytes(bytes([i]) * len(small.storage))
+            with patch.object(grid, "grid_encoder", return_value=nullcontext(encode)) as session:
+                result = grid.burst_thumbnails(frames, "packer", 640, 480)
+                session.assert_called_once_with(320, 240, "packer", chroma_order="NV21", layout=(1, 1),
+                                                bitrate=1200000, auxiliary=True)
+                self.assertEqual(seen, [(bytes([0]), False), (bytes([1]), False), (bytes([2]), True)])
+                self.assertEqual(result, {frame: bytes([i]) for i, frame in enumerate(frames)})
+
     def test_large_three_shot_heic_raw_spills_before_encoding(self):
         cases = (
             ((7296, 5472), 3, 2, False, ["spill", "encoder_ready", "--encode-spilled-tiles"]),
@@ -307,6 +338,48 @@ class HeifBurstTest(unittest.TestCase):
                             heif.save_direct_burst((3648, 2736, 2, storage), wall, Mock())
                 encode.assert_not_called()
                 publish.assert_not_called()
+
+    def test_burst_companion_rejects_other_timestamp_and_preserves_chroma_pairs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            frame = Path(folder) / "02-140.tiles"
+            for dims, h in (((4000, 2256), 180), ((7296, 5472), 240)):
+                nv21 = b"y" * (320 * h) + b"vu" * (320 * h // 4)
+                path = frame.with_suffix(".preview")
+                path.write_bytes(nv21)
+                with patch.object(heif, "encode_dng_jpeg", side_effect=lambda *args: args):
+                    with self.assertRaises(ValueError):
+                        heif.burst_companion_preview(frame, 141, dims, None)
+                    preview, small = heif.burst_companion_preview(frame, 140, dims, None)
+                    self.assertEqual(preview, (nv21, 320, h))
+                    self.assertEqual(small[1:], (160, h // 2))
+                    self.assertEqual(small[0], b"y" * (80 * h) + b"vu" * (20 * h))
+                    path.write_bytes(nv21[:-1])
+                    with self.assertRaises(ValueError):
+                        heif.burst_companion_preview(frame, 140, dims, None)
+
+    def test_heic_burst_reports_only_actual_heic_files_in_exposure_order(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            parent = root / "DJI_20261211120000_0001_D.HEIC"
+            frames = [(root / f"{order:02d}-{stamp}.tiles", root / f"{parent.stem}_{i:03d}.HEIC",
+                       {"timestamp_ns": stamp, "requested_wall_ns": 77, "output": str(parent)})
+                      for i, (order, stamp) in enumerate(((2, 10), (1, 20), (3, 30)), 1)]
+            def pack(args, scratch):
+                for frame, _, _ in frames:
+                    (Path(args[2]) / frame.with_suffix(".HEIC").name).write_bytes(frame.stem.encode())
+            receipt = root / "published"
+            with (patch.object(heif, "run_burst_worker", side_effect=pack),
+                  patch.object(heif, "capture_result_tiff", return_value=b"metadata"),
+                  patch.object(heif, "PHOTO_PUBLISHED", receipt),
+                  patch.object(Path, "is_relative_to", return_value=True)):
+                heif.publish_direct_burst([], [], root, frames, Mock(), raw=None, dimensions=(4000, 2256))
+            self.assertFalse(parent.exists())
+            identities = list(heif.PHOTO_PUBLICATION.iter_unpack(receipt.read_bytes()))
+            self.assertEqual(len(identities), 3)
+            for identity, (frame, out, _) in zip(identities, frames):
+                self.assertEqual(out.read_bytes(), frame.stem.encode())
+                self.assertEqual(identity[0], 77)
+                self.assertEqual(identity[2], out.stat().st_ino)
 
     def test_raw_burst_publishes_only_dng(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -743,12 +816,12 @@ class HeifDirectCaptureTest(unittest.TestCase):
                 self.assertEqual(output.with_suffix(".DNG").is_file(), hdr_mode != 1)
                 self.assertFalse(output.exists())
 
-    def test_only_published_internal_sdr_single_shots_release_before_reclaim(self):
+    def test_only_published_internal_stills_release_before_reclaim(self):
         class StopWatcher(Exception):
             pass
 
-        for receipt_failed, sdr in ((False, True), (True, True), (False, False)):
-            with self.subTest(receipt_failed=receipt_failed, sdr=sdr), tempfile.TemporaryDirectory() as folder:
+        for receipt_failed, hdr, storage in ((False, 0, 1), (True, 0, 1), (False, 1, 2), (False, 2, 2), (False, 0, 2)):
+            with self.subTest(receipt_failed=receipt_failed, hdr=hdr, storage=storage), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
                 enabled, stamp, ready = (root / name for name in ("enabled", "stamp", "ready"))
                 for path in (enabled, stamp, ready):
@@ -757,7 +830,7 @@ class HeifDirectCaptureTest(unittest.TestCase):
                 destination = source.with_suffix(".HEIC")
                 record = {"timestamp_ns": 100}
                 dimensions = (8000, 4512)
-                mode = (*dimensions, 2, 1)
+                mode = (*dimensions, 2, storage)
                 log = Mock()
 
                 with (
@@ -769,7 +842,8 @@ class HeifDirectCaptureTest(unittest.TestCase):
                     patch.object(heif, "direct_shutter_active", return_value=True),
                     patch.object(heif, "disk_capture_dimensions", return_value=dimensions),
                     patch.object(heif, "direct_photo", return_value=(source, record)),
-                    patch.object(heif, "hdr_output_mode", return_value=0 if sdr else 1),
+                    patch.object(heif, "hdr_output_mode", return_value=hdr),
+                    patch.object(heif, "direct_raw_result", return_value=((1, 2, 3), (1,) * 663)),
                     patch.object(heif, "stage_native_frame", return_value=(nullcontext(), root / "frame")),
                     patch.object(heif, "wait_for_native_encoder"),
                     patch.object(heif, "publish_direct_heic", return_value=destination),
@@ -779,8 +853,38 @@ class HeifDirectCaptureTest(unittest.TestCase):
                     self.assertRaises(StopWatcher),
                 ):
                     heif.watch_native_heif(log)
-                self.assertEqual(report.call_count, int(sdr))
-                finish.assert_called_once_with(mode, dimensions, log, published_single_heic=sdr and not receipt_failed)
+                report.assert_called_once_with(source, destination, record)
+                finish.assert_called_once_with(mode, dimensions, log, published_single_heic=not receipt_failed)
+
+    def test_hdr_companion_is_written_once_after_render_even_on_encoder_error(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                bayer = ((1, 2, 3), (1,) * 663)
+                record = {"timestamp_ns": 42}
+                output = root / "example.HEIC"
+                events = []
+                def render(*args, **kwargs):
+                    self.assertEqual(kwargs["hdr_source"], (bayer, b"settings"))
+                    self.assertTrue(kwargs["single_thumbnail"])
+                    events.append("render")
+                    if fail:
+                        raise RuntimeError("injected failure")
+                    kwargs["finish_raw"]()
+                    return output
+                with (patch.object(heif, "capture_exif_fields", return_value={}),
+                      patch.object(heif, "direct_receipt", return_value=b"calibration"),
+                      patch.object(dng, "parse_calibration", return_value={}),
+                      patch.object(dng, "hdr_render_settings", return_value=b"settings"),
+                      patch.object(heif, "encode_dng_preview", return_value=("view", "thumb")),
+                      patch.object(heif, "publish_direct_dng", side_effect=lambda *a, **k: events.append("dng")) as save,
+                      patch.object(heif, "publish_native_still", side_effect=render),
+                      self.assertRaisesRegex(RuntimeError, "injected failure") if fail else nullcontext()):
+                    heif.publish_direct_heic(root / "frame", output, (4000, 2256), record, None,
+                                             raw_result=bayer, hdr_mode=2, single_thumbnail=True)
+                self.assertEqual(events, ["render", "dng"])
+                self.assertEqual(save.call_args.kwargs["thumbnail"], "thumb")
+                self.assertEqual(save.call_args.kwargs["preview"], "view")
 
     def test_direct_shutter_must_reference_the_active_receipt(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -1032,15 +1136,19 @@ class HeifMemoryReleaseTest(unittest.TestCase):
                     release.assert_not_called()
 
     def test_published_single_heic_can_finish_before_reclaiming_for_next_shot(self):
-        for dimensions, minimum in (((4000, 2256), heif.DISK_CAPTURE_MEMORY),
-                                    ((8000, 4512), heif.LARGE_RECOVERY_MEMORY)):
+        for dimensions, storage, minimum in (((4000, 2256), 1, heif.DISK_CAPTURE_MEMORY),
+                                             ((4000, 2256), 2, heif.DISK_CAPTURE_MEMORY),
+                                             ((8000, 4512), 1, heif.LARGE_RECOVERY_MEMORY)):
             for needs_recovery in (False, True):
                 with (self.subTest(dimensions=dimensions, needs_recovery=needs_recovery),
                       tempfile.TemporaryDirectory() as folder):
                     root = Path(folder)
                     volume = root / "media"
                     volume.mkdir()
-                    mode = (*dimensions, 2, 1)
+                    mode = (*dimensions, 2, storage)
+                    raw = root / "direct.raw16"
+                    if storage == 2:
+                        raw.touch()
                     enabled, stamp, direct, receipt = (root / name for name in
                                                         ("enabled", "shutter", "direct.shutter", "photo-published"))
                     enabled.touch()
@@ -1049,8 +1157,9 @@ class HeifMemoryReleaseTest(unittest.TestCase):
                     receipt.write_bytes(b"published")
                     log = Mock()
 
-                    def reclaim(size, storage, target):
-                        self.assertEqual((size, storage, target), (dimensions, 1, minimum))
+                    def reclaim(size, actual_storage, target):
+                        self.assertFalse(raw.exists())
+                        self.assertEqual((size, actual_storage, target), (dimensions, storage, minimum))
                         self.assertFalse(heif.direct_shutter_active())
                         self.assertTrue(stamp.exists())
                         self.assertTrue(heif.native_heif_busy())
@@ -1058,7 +1167,7 @@ class HeifMemoryReleaseTest(unittest.TestCase):
                         heif.reserve_native_frame(*mode[:3])
                         raise RuntimeError("simulated reclaim failure")
 
-                    with (patch.multiple(heif, ENABLED=enabled, STAMP=stamp, DIRECT_SHUTTER=direct,
+                    with (patch.multiple(heif, ENABLED=enabled, STAMP=stamp, DIRECT_SHUTTER=direct, DIRECT_RAW=raw,
                                          PHOTO_PUBLISHED=receipt, DISK_FRAME=volume / ".scratch" / "frame.nv12",
                                          SLOT=root / "slot", REQUEST=root / "request", READY=root / "ready",
                                          REJECT=root / "reject", HEIC_READY=root / "live-ready"),
@@ -1071,6 +1180,7 @@ class HeifMemoryReleaseTest(unittest.TestCase):
                     self.assertEqual(release.call_count, int(needs_recovery))
                     self.assertFalse(stamp.exists())
                     self.assertFalse(direct.exists())
+                    self.assertFalse(raw.exists())
                     self.assertEqual(receipt.read_bytes(), b"published")
                     if needs_recovery:
                         log.assert_called_once_with("HEIC 缓冲恢复: simulated reclaim failure")

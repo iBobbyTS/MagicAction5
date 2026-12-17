@@ -1,5 +1,6 @@
 """Build a DNG header around the camera's already staged Bayer strip."""
 from fractions import Fraction
+import ctypes
 import json
 import math
 import os
@@ -154,7 +155,26 @@ def jpeg_directory(jpeg, width, height, offset):
     }
 
 
-def write_header(fd, dimensions, record, exif, calibration, gain, *, preview=None, thumbnail=None):
+TILE_ROWS = 48
+
+
+def compress_tiles(packer, source, destination, dimensions):
+    width, height = dimensions
+    if not (0 < width <= 8000 and width % 16 == 0 and 0 < height <= 5472 and height % TILE_ROWS == 0):
+        raise ValueError("不支持的无损 RAW 分块尺寸")
+    encode = ctypes.CDLL(str(packer)).ml_dng_lossless_tiles
+    encode.argtypes = ([ctypes.c_int] * 2 + [ctypes.c_uint] * 4 +
+                       [ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint])
+    encode.restype = ctypes.c_int
+    sizes = (ctypes.c_uint32 * (height // TILE_ROWS))()
+    rc = encode(source, destination, width, height, TILE_ROWS, HEADER_BYTES, sizes, len(sizes))
+    if rc:
+        raise OSError(-rc, os.strerror(-rc))
+    return tuple(sizes)
+
+
+def write_header(fd, dimensions, record, exif, calibration, gain, *, preview=None, thumbnail=None,
+                 tiles=None):
     width, height = dimensions
     r, g, b = record.get("awb", (0, 0, 0))
     predictive, adrc = record.get("predictive", 0), record.get("adrc", 0)
@@ -174,6 +194,22 @@ def write_header(fd, dimensions, record, exif, calibration, gain, *, preview=Non
         0xc62b: fractions(5, 1), 0xc62c: fractions(5, 1),
         0xc68d: integers(4, 0, 0, height, width), 0xc74e: (7, len(opcodes), opcodes),
     })
+    if tiles is not None:
+        # Keep JPEG thumbnail/preview strips separate from the tiled CFA SubIFD.
+        # Multiple JPEG strips in the CFA IFD only decode the first strip in LibRaw.
+        if (not tiles or len(tiles) * TILE_ROWS != height or min(tiles) <= 0 or
+                sum(tiles) >= payload or os.fstat(fd).st_size != HEADER_BYTES + sum(tiles)):
+            raise ValueError("无效的无损 RAW 数据范围")
+        offsets = []
+        payload = 0
+        for count in tiles:
+            offsets.append(HEADER_BYTES + payload)
+            payload += count
+        for tag in (273, 278, 279):
+            del tags[tag]
+        tags.update({258: integers(3, 14), 259: integers(3, 7),
+                     322: integers(4, width), 323: integers(4, TILE_ROWS),
+                     324: integers(4, *offsets), 325: integers(4, *tiles)})
     end = HEADER_BYTES + payload
     if preview is not None:
         # Never invalidate the completed Bayer strip for a failed preview.

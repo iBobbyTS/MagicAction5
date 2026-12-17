@@ -241,7 +241,9 @@ int ml_ui_prepare(int front_only) {
         ew.front_param_icon_class=dlsym(RTLD_DEFAULT,"__vmt_LiveviewImageSettingIcon");
     }
     prepare_parameter_options();
+    prepare_thermal_gauge();
     prepare_interval_settings();
+    if(!front_display)prepare_encoding_menu();
     prepare_video_color_list();
     prepare_photo_format();
     prepare_param_style();
@@ -299,10 +301,8 @@ static void find_three(void *group,void *ta,void *tb,void *tc,void **oa,void **o
     }
 }
 
-/* 设置页不再插「间隔拍摄」条目（用户定向 2026-11-14：只留参数面板入口）；
-   本函数仅保留快门接管 hook 与控制页探测 */
 static void inspect_menu(void *page,void *control) {
-    (void)page;
+    inspect_encoding_menu(page);
     atomic_store(&ml_status.control_found,control!=NULL);
     hook_shutter(control);   /* 快门接管：主控制页出现即 hook（配置开关在 daemon） */
 }
@@ -345,6 +345,7 @@ void ml_ui_tick(void *context,int32_t *changed) {
             update_video_color_option(NULL,changed);
             update_video_color_card(NULL,changed);
             update_capture_badge(NULL,changed);
+            update_thermal_gauge(NULL,changed);
             drop_param_cards(0);
             root_object=root;
             last_scan=0;
@@ -364,10 +365,15 @@ void ml_ui_tick(void *context,int32_t *changed) {
             if(atomic_load(&ml_status.param_config_ready) && !atomic_load(&ml_status.photo_mode))
                 liveview=find(ew.liveview_class);
             update_capture_badge(liveview,changed);
+            update_thermal_gauge(liveview,changed);
             last_scan=now;
         }
         refresh_param_toggle(changed);
         return; /* 前屏不挂快门、不使用后屏调试手势。 */
+    }
+    if(!root || (root_object && root!=root_object)) {
+        inspect_encoding_menu(NULL);
+        update_thermal_gauge(NULL,changed);
     }
     if(!root) {disarm_raw_format();unhook_format_button();update_video_color_option(NULL,changed);update_video_color_card(NULL,changed);return;}
     if(root_object && root!=root_object) {disarm_raw_format();unhook_format_button();update_video_color_card(NULL,changed);hide_panel();}
@@ -382,6 +388,7 @@ void ml_ui_tick(void *context,int32_t *changed) {
         atomic_store(&ml_status.root_height,r.y2-r.y1);
         inspect_menu(page,control);inspect_param(changed);last_scan=now;
         update_capture_badge(liveview,changed);
+        update_thermal_gauge(liveview,changed);
         update_video_color_option(root,changed);
     }
     if(gesture.active) {

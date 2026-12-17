@@ -123,6 +123,47 @@ class SingleHeicPreviewTest(unittest.TestCase):
         self.assertEqual((preview.tiff_offset, preview.tiff_size), (len(data) - len(tiff), len(tiff)))
         self.assertEqual(preview.offset + preview.size, preview.tiff_offset - 4)
 
+        # 64 Main10 tiles plus grid, Exif, gain, tmap and 8-bit thumbnail:
+        # all 69 item extents must be distinct and in bounds. Flat x265 fixtures.
+        main = bytes.fromhex(
+            '0000000140010c01ffff0408000003009da800000300001eba0240000000014201010408000003009da800000300001e'
+            'a0142079365ba924caf016808000000300800000030084000000014401c172b022400000012801af78eb0201fff8b5d4'
+            '3a2a308f724b9362410600000300e9000003024c2420')
+        gain = bytes.fromhex(
+            '0000000140010c01ffff0408000003009da800000300003cba0240000000014201010408000003009da800000300003c'
+            'a00a080f1365ba924caf0168080000030008000003000840000000014401c172b022400000012801af78eb0201fff8b5'
+            'd43a2a308f724b770074019c0a90d400000300000300000300000300000300043c')
+        grid = (Tile * 64)(*[Tile(main, len(main))] * 64)
+        hdr = self.lib.ml_heif_write_hdr_grid
+        hdr.argtypes = (*writer.argtypes, C.POINTER(Tile))
+        gain_tile = Tile(gain, len(gain))
+        hdr_path = self.root / 'gain-preview.HEIC'
+        handle = libc.fopen(os.fsencode(hdr_path), b'wb')
+        self.assertTrue(handle)
+        try:
+            self.assertEqual(hdr(handle, grid, 8, 8, 1280, 960, 0, tiff, len(tiff),
+                                 C.byref(gain_tile), C.byref(tile)), 0)
+        finally:
+            self.assertEqual(libc.fclose(handle), 0)
+        with hdr_path.open('rb') as f:
+            self.assertEqual(self.lib.ml_heif_find_preview(f.fileno(), C.byref(preview)), 0)
+        self.assertEqual((preview.width, preview.height, preview.primary_width, preview.primary_height),
+                         (320, 240, 1280, 960))
+        self.assertEqual(preview.offset + preview.size, preview.tiff_offset - 4)
+        data = hdr_path.read_bytes()
+        self.assertIn(b'tmap', data)
+        self.assertIn(b'altr', data)
+        self.assertEqual(data.count(b'pixi'), 2)
+        at = data.index(b'iloc') + 10
+        self.assertEqual(struct.unpack_from('>H', data, at)[0], 69)
+        cursor = data.index(b'mdat') + 4
+        for index in range(69):
+            item, _, extents, offset, size = struct.unpack_from('>HHHII', data, at+2+14*index)
+            self.assertEqual((item, extents, offset), (index+1, 1, cursor))
+            self.assertGreater(size, 0)
+            cursor += size
+        self.assertEqual(cursor, len(data))
+
     def test_invalid_or_missing_thumbnail_does_not_fall_back_to_primary(self):
         path = self.root / 'bad.HEIC'
         for options, code in (({'target': 3}, -errno.ENOENT), ({'duplicate': True}, -errno.EINVAL),

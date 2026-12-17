@@ -191,7 +191,7 @@ static void *report_worker(void *unused) {
     char target[320],control[320];
     snprintf(target,sizeof(target),"%s/status.json",state_dir);
     snprintf(control,sizeof(control),"%s/command",state_dir);
-    static char last_status[768];int last_len=-1;
+    static char last_status[1024];int last_len=-1;
     int status_fail=0;
     if(!front_display)mkdir(ML_DAEMON_DIR,0777);
     /* 自启兜底：/etc 是 automount overlay，开机 systemd 扫描 unit 时只看到
@@ -203,14 +203,15 @@ static void *report_worker(void *unused) {
     int video_color_boot_requested=0,video_color_restore_requested=0;
     for(;;) {
         if(front_display) {
-            char rear[768];
+            char rear[1024];
             int bracket_hook=0;
             if(read_small(ML_REAR_STATE "/status.json",rear,sizeof(rear))>0)
                 parse_status(rear,"bracket_hook",&bracket_hook);
             atomic_store(&ml_status.bracket_hooked,bracket_hook);
         }
         /* 1) GUI 侧状态报告（试跑/验证工具读） */
-        char buffer[768];
+        ml_sample_heat();
+        char buffer[sizeof(last_status)];
         int n=snprintf(buffer,sizeof(buffer),
             "{\"pid\":%ld,\"attached\":%d,\"ticks\":%lu,\"cycle\":%u,\"tid\":%ld,\"root_ready\":%d,"
             "\"panel\":%d,\"menu\":%d,\"clicks\":%d,\"entries\":%d,\"closes\":%d,\"menu_loads\":%d,"
@@ -219,7 +220,8 @@ static void *report_worker(void *unused) {
             "\"param\":%d,\"pclicks\":%d,\"shutter\":%d,\"enabled\":%d,\"nextus\":%ld,\"photo\":%d,"
             "\"video_log_ready\":%d,\"video_color_active\":%d,\"video_color_menu\":%d,\"clog2_ready\":%d,\"log_preview\":%d,"
             "\"bracket_hook\":%d,\"bracket\":%d,\"bracket_running\":%d,\"bracket_frames\":%d,\"bracket_result\":%d,\"burst_blocked\":%d,"
-            "\"live_ready\":%d,\"live_photo\":%d,\"live_blocked\":%d,\"native_heif_ready\":%d,\"native_heif\":%d,\"photo_hdr\":%d}\n",
+            "\"live_ready\":%d,\"live_photo\":%d,\"live_blocked\":%d,\"native_heif_ready\":%d,\"native_heif\":%d,\"photo_hdr\":%d,"
+            "\"thermal_load\":%d,\"thermal_sensor\":%d,\"thermal_warning\":%d,\"proxy_restore\":%d,\"proxy_record\":%d}\n",
             (long)getpid(),atomic_load(&attached),atomic_load(&ml_status.callback_ticks),
             atomic_load(&ml_status.ew_update_cycle),atomic_load(&ml_status.callback_tid),
             atomic_load(&ml_status.root_ready),atomic_load(&ml_status.panel_visible),
@@ -243,7 +245,9 @@ static void *report_worker(void *unused) {
             atomic_load(&ml_status.burst_blocked),
             atomic_load(&ml_status.native_heif_ready),
             atomic_load(&ml_status.native_heif),
-            atomic_load(&ml_status.photo_hdr));
+            atomic_load(&ml_status.photo_hdr),atomic_load(&ml_status.thermal_load),
+            atomic_load(&ml_status.thermal_sensor),atomic_load(&ml_status.thermal_warning),
+            atomic_load(&ml_status.proxy_restore),atomic_load(&ml_status.proxy_record));
         if(n>0 && (size_t)n<sizeof(buffer) && (n!=last_len || memcmp(buffer,last_status,(size_t)n))) {
             if(write_file_atomic(target,buffer,n)==0){memcpy(last_status,buffer,(size_t)n);last_len=n;}
         }
@@ -338,6 +342,21 @@ static void *report_worker(void *unused) {
             if(send_daemon(live?"live-enable 1":"live-enable 0",1))
                 atomic_compare_exchange_strong(&ml_status.live_enable_request,&live,-1);
         }
+        int quality=atomic_load(&ml_status.heic_quality_request);
+        int lossless=atomic_load(&ml_status.raw_lossless_request);
+        if(quality>0 && quality<=5) {
+            char command[24];
+            snprintf(command,sizeof(command),"heic-quality %d",quality-1);
+            (void)send_daemon(command,1);
+        }
+        if(lossless>0 && lossless<=2)
+            (void)send_daemon(lossless==2?"raw-lossless 1":"raw-lossless 0",1);
+        int proxy=atomic_load(&ml_status.proxy_restore_request);
+        if(proxy>0 && proxy<=2)
+            (void)send_daemon(proxy==2?"proxy-restore 1":"proxy-restore 0",1);
+        int record=atomic_load(&ml_status.proxy_record_request);
+        if(record>0 && record<=2)
+            (void)send_daemon(record==2?"proxy-record 1":"proxy-record 0",1);
         int photo_format=atomic_load(&ml_status.photo_format_request);
         int photo_format_sent=0;
         if(photo_format>=0 && atomic_load(&ml_status.param_config_ready)) {
@@ -440,6 +459,17 @@ static void *report_worker(void *unused) {
                 atomic_store(&ml_status.native_heif_busy,native_heif_busy);
                 atomic_store(&ml_status.photo_hdr,photo_hdr);
                 atomic_store(&ml_status.photo_format_target,photo_format_target);
+                int q=0,raw=0,proxy=0,record=0;
+                if(!parse_status(dbuf,"heic_quality",&q) && q>=0 && q<5 &&
+                   !parse_status(dbuf,"raw_lossless",&raw) && (raw==0 || raw==1) &&
+                   !parse_status(dbuf,"proxy_restore",&proxy) && (proxy==0 || proxy==1) &&
+                   !parse_status(dbuf,"proxy_record",&record) && (record==0 || record==1)) {
+                    atomic_store(&ml_status.heic_quality,q);
+                    atomic_store(&ml_status.raw_lossless,raw);
+                    atomic_store(&ml_status.proxy_restore,proxy);
+                    atomic_store(&ml_status.proxy_record,record);
+                    atomic_store(&ml_status.encoding_ready,1);
+                } else atomic_store(&ml_status.encoding_ready,0);
                 int fps_ready=0,integer_fps=0;
                 parse_status(dbuf,"fps_ready",&fps_ready);
                 parse_status(dbuf,"integer_fps",&integer_fps);
@@ -471,6 +501,7 @@ static void *report_worker(void *unused) {
                 atomic_store(&ml_status.photo_hdr,0);
                 atomic_store(&ml_status.photo_format_target,-1);
                 atomic_store(&ml_status.fps_ready,0);
+                atomic_store(&ml_status.encoding_ready,0);
                 if(front_display)atomic_store(&ml_status.param_config_ready,0);
             }
             if(!req)atomic_store(&ml_status.shoot_busy,0);
@@ -479,6 +510,10 @@ static void *report_worker(void *unused) {
            read back the authoritative state, including on a rejected request. */
         if(settings)
             atomic_compare_exchange_strong(&ml_status.interval_settings_request,&settings,0);
+        if(quality)atomic_compare_exchange_strong(&ml_status.heic_quality_request,&quality,0);
+        if(lossless)atomic_compare_exchange_strong(&ml_status.raw_lossless_request,&lossless,0);
+        if(proxy)atomic_compare_exchange_strong(&ml_status.proxy_restore_request,&proxy,0);
+        if(record)atomic_compare_exchange_strong(&ml_status.proxy_record_request,&record,0);
         if(photo_format_sent)
             atomic_compare_exchange_strong(&ml_status.photo_format_request,&photo_format,-1);
         struct pollfd wake={command_wake_fd,POLLIN,0};

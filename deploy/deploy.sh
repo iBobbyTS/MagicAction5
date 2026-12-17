@@ -72,11 +72,24 @@ install_capture_daemon() {
         photo/bracket/photo_bracket.py photo/bracket/burst_profiles.py photo/heic/heif_dng.py photo/heic/heif_service.py \
         photo/live_photo/live_photo_pair.py photo/live_photo/live_photo_service.py \
         photo/raw/preview_compactor.py photo/raw/selection.py \
-        video/color/video_color.py video/frame_rate/integer_fps_profiles.py; do
+        video/color/video_color.py video/color/preview_lut.py video/color/video_settings_markers.py \
+        video/frame_rate/integer_fps_profiles.py; do
         install_payload "../daemon/$relative" "$root/$relative"
     done
     install_payload ../daemon/photo/heic/heif_grid.py "$root/heif_grid.py"
     install_payload ../daemon/photo/raw/preview_compactor.py "$root/preview_compactor.py"
+    # Vendor cubes stay local. Without a verified pair use the existing assist.
+    # The optional *.plf tables are the full-resolution sources for the
+    # low-rate video; without them the proxy stays exactly as the camera
+    # recorded it.
+    if [ -n "${MAGICACTION5_LUT_DIR:-}" ]; then
+        for profile in dlog clog2; do
+            install_payload "$MAGICACTION5_LUT_DIR/$profile.vig" "$root/video/color/$profile.vig" 600
+            if [ -f "$MAGICACTION5_LUT_DIR/$profile.plf" ]; then
+                install_payload "$MAGICACTION5_LUT_DIR/$profile.plf" "$root/video/color/$profile.plf" 600
+            fi
+        done
+    fi
     install_payload ../daemon/magicaction5.py "$root/magicaction5.py"
 }
 

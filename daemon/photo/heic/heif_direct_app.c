@@ -1408,14 +1408,22 @@ _Static_assert(offsetof(struct catalog_photo_info, thm) == 0x20 &&
                offsetof(struct catalog_photo_info, exif) == 0x38 &&
                offsetof(struct catalog_photo_info, exif_size) == 0x40, "photo demux ABI");
 
+static bool burst_photo_path(char path[DCF_NAME_BYTES], const char *parent, unsigned frame);
+
 static bool internal_heic_still(const char *path)
 {
     static const char allowed[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-/";
     size_t size = path ? strnlen(path, DCF_NAME_BYTES) : 0;
     if (size < sizeof(INTERNAL_DCIM) + 12 || size >= DCF_NAME_BYTES ||
         strncmp(path, INTERNAL_DCIM "DJI_", sizeof(INTERNAL_DCIM "DJI_") - 1) ||
-        strcmp(path + size - 7, "_D.HEIC") || strspn(path, allowed) != size - 5)
+        strcmp(path + size - 5, ".HEIC") || strspn(path, allowed) != size - 5)
         return false;
+    if (strcmp(path + size - 7, "_D.HEIC")) {
+        const char *tail = path + size - 11;
+        if (strncmp(tail, "_D_0", 4) || strspn(tail + 4, "0123456789") != 2 ||
+            !memcmp(tail + 4, "00", 2) || memcmp(tail + 4, "30", 2) > 0)
+            return false;
+    }
     const char *name = strchr(path + sizeof(INTERNAL_DCIM) - 1, '/');
     return name && !strncmp(name, "/DJI_", 5) && strchr(name + 1, '/') == NULL;
 }
@@ -1430,10 +1438,18 @@ int DjiEntDCF_MediaTypeGet(const char *path, uint32_t *media)
     if (!stock || stock == DjiEntDCF_MediaTypeGet)
         return -ENOSYS;
     struct stat st;
-    if (media && known_symbol((const void *)stock, DCF, 0x2feb0) && internal_heic_still(path) &&
-        !lstat(path, &st) && S_ISREG(st.st_mode) && st.st_size > 0) {
-        *media = 0;
-        return 0;
+    if (media && known_symbol((const void *)stock, DCF, 0x2feb0) && internal_heic_still(path)) {
+        int result = lstat(path, &st);
+        /* Metadata lookup reclassifies a group even after registration.
+         * A virtual parent has no inode: require the real first frame. */
+        if (result && errno == ENOENT && !strcmp(path + strlen(path) - 7, "_D.HEIC")) {
+            char first[DCF_NAME_BYTES];
+            if (burst_photo_path(first, path, 1)) result = lstat(first, &st);
+        }
+        if (!result && S_ISREG(st.st_mode) && st.st_size > 0) {
+            *media = 0;
+            return 0;
+        }
     }
     return stock(path, media);
 }
@@ -1474,17 +1490,62 @@ struct dcf_subfile_request {
 };
 _Static_assert(offsetof(struct dcf_subfile_request, parent) == 0x31, "DCF subfile name ABI");
 
-static bool burst_dng_path(char path[DCF_NAME_BYTES], const char *parent, unsigned frame)
+static bool burst_photo_path(char path[DCF_NAME_BYTES], const char *parent, unsigned frame)
 {
     size_t size = strnlen(parent, DCF_NAME_BYTES);
-    if (size < 4 || size + 4 >= DCF_NAME_BYTES || strcmp(parent + size - 4, ".DNG"))
+    if (size < 7 || size + 4 >= DCF_NAME_BYTES || !frame || frame > 30)
         return false;
-    return snprintf(path, DCF_NAME_BYTES, "%.*s_%03u.DNG", (int)size - 4, parent, frame) == (int)size + 4;
+    const char *suffix = strrchr(parent, '.');
+    if (!suffix || (strcmp(suffix, ".DNG") && strcmp(suffix, ".HEIC") && strcmp(suffix, ".JPG")))
+        return false;
+    return snprintf(path, DCF_NAME_BYTES, "%.*s_%03u%s", (int)(suffix - parent), parent, frame, suffix) == (int)size + 4;
 }
 
-/* AC204's album asks for the JPEG representative even for a RAW-only
- * burst. Keep the native success path and only resolve a registered RAW
- * subframe in the three read-only album queries. */
+/* The group name returned by DCF is a virtual .JPG. Verify it by exact
+ * database identity and a real child, not a reverse lookup on a parent that
+ * has no inode. Never replace an existing JPG or an unrelated group. */
+static bool heic_subfile(void *names, char parent[DCF_NAME_BYTES], char path[DCF_NAME_BYTES], unsigned frame)
+{
+    size_t len = strnlen(parent, DCF_NAME_BYTES);
+    struct stat st;
+    if (len < sizeof(INTERNAL_DCIM) || len + 5 >= DCF_NAME_BYTES || strcmp(parent + len - 4, ".JPG") ||
+        strncmp(parent, INTERNAL_DCIM, sizeof(INTERNAL_DCIM) - 1) || !lstat(parent, &st) || errno != ENOENT ||
+        !burst_photo_path(path, parent, frame) || !lstat(path, &st) || errno != ENOENT)
+        return false;
+    memcpy(parent + len - 4, ".HEIC", 6);
+    if (!internal_heic_still(parent) || !burst_photo_path(path, parent, frame) || !internal_heic_still(path) ||
+        lstat(path, &st) || !S_ISREG(st.st_mode) || !st.st_size)
+        return false;
+    int (*basic)(void *, const char *, void *) = dlsym(RTLD_DEFAULT, "cam_file_name_manager_get_file_basic_info");
+    struct catalog_photo_info group = {0}, item = {0};
+    return known_symbol((const void *)basic, NAMES, 0xa8c0) &&
+           !basic(names, parent, &group) && group.kind == 3 && group.uuid &&
+           !basic(names, path, &item) && item.uuid == group.uuid && item.kind == 3;
+}
+
+__attribute__((visibility("default"), noinline))
+int cam_file_name_manager_get_group_name_by_idx(void *names, uint32_t type, uint32_t index, struct dcf_name *out)
+{
+    int (*stock)(void *, uint32_t, uint32_t, struct dcf_name *) =
+        dlsym(RTLD_NEXT, "cam_file_name_manager_get_group_name_by_idx");
+    if (!stock || stock == cam_file_name_manager_get_group_name_by_idx) return -ENOSYS;
+    int rc = stock(names, type, index, out);
+    const void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
+    if (rc || type != 5 || !names || !out || !out->name ||
+        !known_symbol((const void *)stock, NAMES, 0x6e60) || !known_symbol(caller, MEDIA_FILE_SERVICE, 0x27a78))
+        return rc;
+    size_t cap = out->capacity < DCF_NAME_BYTES ? out->capacity : DCF_NAME_BYTES;
+    size_t len = strnlen(out->name, cap);
+    if (len + 1 >= cap) return rc;
+    char parent[DCF_NAME_BYTES], first[DCF_NAME_BYTES];
+    memcpy(parent, out->name, len + 1);
+    if (heic_subfile(names, parent, first, 1))
+        memcpy(out->name, parent, len + 2);
+    return rc;
+}
+
+/* AC204's album asks for the JPEG representative even for non-JPEG
+ * bursts. Only resolve a registered subframe in read-only album queries. */
 __attribute__((visibility("default"), noinline))
 int cam_file_name_manager_get_subfile_by_no(void *names, uint32_t index, uint32_t frame,
                                            uint32_t extension, struct dcf_name *out)
@@ -1504,7 +1565,7 @@ int cam_file_name_manager_get_subfile_by_no(void *names, uint32_t index, uint32_
         return result;
 
     int (*group)(void *, uint32_t, uint32_t, struct dcf_name *) =
-        dlsym(RTLD_DEFAULT, "cam_file_name_manager_get_group_name_by_idx");
+        dlsym(RTLD_NEXT, "cam_file_name_manager_get_group_name_by_idx");
     int (*summary)(void *, uint32_t, void *) =
         dlsym(RTLD_DEFAULT, "cam_file_name_manager_get_subfile_summary");
     if (!known_symbol((const void *)group, NAMES, 0x6e60) ||
@@ -1518,7 +1579,7 @@ int cam_file_name_manager_get_subfile_by_no(void *names, uint32_t index, uint32_
     char parent[DCF_NAME_BYTES] = {0}, path[DCF_NAME_BYTES];
     struct dcf_name name = {.name = parent, .capacity = DCF_NAME_BYTES - 1};
     if (group(names, 5, index, &name) || strncmp(parent, INTERNAL_DCIM, sizeof(INTERNAL_DCIM) - 1) ||
-        !burst_dng_path(path, parent, frame))
+        !burst_photo_path(path, parent, frame) || !strcmp(parent + strlen(parent) - 5, ".HEIC"))
         return result;
     size_t size = strlen(path);
     if (size >= out->capacity)
@@ -1529,9 +1590,13 @@ int cam_file_name_manager_get_subfile_by_no(void *names, uint32_t index, uint32_
      * name before checking that it exists. Never override a real JPG. */
     if ((!result && strcmp(out->name, path)) || !lstat(path, &info) || errno != ENOENT)
         return result;
-    memcpy(path + size - 4, ".DNG", 5);
-    /* The stock reverse sub-number parser also rejects DNG. The verified
-     * DNG parent plus the native frame range determine the exact path. */
+    if (!strcmp(parent + strlen(parent) - 4, ".DNG")) {
+        memcpy(path + size - 4, ".DNG", 5);
+    } else {
+        if (size + 1 >= out->capacity || !heic_subfile(names, parent, path, frame))
+            return result;
+        size++;
+    }
     if (lstat(path, &info) || !S_ISREG(info.st_mode) || !info.st_size)
         return result;
     memcpy(out->name, path, size + 1);
@@ -1540,9 +1605,11 @@ int cam_file_name_manager_get_subfile_by_no(void *names, uint32_t index, uint32_
 
 /* AC204's native photo demuxer fills file metadata and its embedded image
  * record. Keep the image blob and EXIF storage alive until registration ends. */
-static int register_dng(void *storage, const char *path, const struct photo_publication *file,
-                        const char *parent, unsigned frame, uint32_t *index)
+static int register_photo(void *storage, const char *path, const struct photo_publication *file,
+                          const char *parent, unsigned frame, uint32_t *index)
 {
+    bool heic = internal_heic_still(path);
+    int (*read_exif)(const char *, int, void *) = dlsym(RTLD_DEFAULT, "read_exif_info");
     typedef int (*catalog_set)(void *, const char *, const void *);
     void *(*manager)(void *) = dlsym(RTLD_DEFAULT, "storage_dev_get_filename_manager");
     int (*ready)(void *) = dlsym(RTLD_DEFAULT, "is_storage_dev_normal_work");
@@ -1562,7 +1629,8 @@ static int register_dng(void *storage, const char *path, const struct photo_publ
         dlsym(RTLD_DEFAULT, "cam_fname_mgr_set_subfile_image_info");
     if (!known_symbol((const void *)manager, STORAGE, 0x3eca0) ||
         !known_symbol((const void *)ready, STORAGE, 0x2b780) ||
-        !known_symbol((const void *)parse, DEMUX, 0x1f70) ||
+        (heic ? !known_symbol((const void *)read_exif, MUXER, 0x2c8f0) :
+                !known_symbol((const void *)parse, DEMUX, 0x1f70)) ||
         !known_symbol((const void *)confirm, NAMES, 0x2c60) ||
         !known_symbol((const void *)find, NAMES, 0x7420) ||
         !known_symbol((const void *)basic, NAMES, 0xa330) ||
@@ -1586,16 +1654,32 @@ static int register_dng(void *storage, const char *path, const struct photo_publ
     if (fd < 0)
         return -errno;
     struct stat st;
-    unsigned char thm[2], scr[2];
     int rc = -EINVAL;
-    if (!fstat(fd, &st) && same_published_file(file, &st) && file->size <= UINT32_MAX &&
-        !parse(path, &info) && info.thm && info.thm_size > 4 && info.scr_size > 4 &&
-        (uint64_t)info.thm + info.thm_size <= info.scr &&
-        (uint64_t)info.scr + info.scr_size <= file->size && info.exif_size == sizeof(exif) &&
-        pread(fd, thm, sizeof(thm), info.thm) == sizeof(thm) && thm[0] == 0xff && thm[1] == 0xd8 &&
-        pread(fd, scr, sizeof(scr), info.scr) == sizeof(scr) && scr[0] == 0xff && scr[1] == 0xd8 &&
-        !lstat(path, &st) && same_published_file(file, &st) && ready(storage) && manager(storage) == names) {
-        struct dcf_request request = dng_name_request(file->wall);
+    bool valid = !fstat(fd, &st) && same_published_file(file, &st) && file->size <= INT_MAX;
+    if (valid && heic) {
+        struct ml_heif_preview thumb;
+        char fd_path[40];
+        snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
+        valid = !ml_heif_find_preview(fd, &thumb) && thumb.tiff_offset && thumb.tiff_size &&
+                !read_exif(fd_path, (int)thumb.tiff_offset, exif);
+        if (valid) {
+            memcpy(exif + 0x24, &thumb.primary_width, sizeof(thumb.primary_width));
+            memcpy(exif + 0x28, &thumb.primary_height, sizeof(thumb.primary_height));
+            info.thm = info.scr = (uint32_t)thumb.offset;
+            info.thm_size = info.scr_size = thumb.size;
+            info.exif_size = sizeof(exif);
+        }
+    } else if (valid) {
+        unsigned char thm[2], scr[2];
+        valid = !parse(path, &info) && info.thm && info.thm_size > 4 && info.scr_size > 4 &&
+                (uint64_t)info.thm + info.thm_size <= info.scr &&
+                (uint64_t)info.scr + info.scr_size <= file->size && info.exif_size == sizeof(exif) &&
+                pread(fd, thm, sizeof(thm), info.thm) == sizeof(thm) && thm[0] == 0xff && thm[1] == 0xd8 &&
+                pread(fd, scr, sizeof(scr), info.scr) == sizeof(scr) && scr[0] == 0xff && scr[1] == 0xd8;
+    }
+    if (valid && !lstat(path, &st) && same_published_file(file, &st) && ready(storage) && manager(storage) == names) {
+        struct dcf_request request = heic ? (struct dcf_request){.file = 1, .extension = 1,
+            .wall_seconds = file->wall / UINT64_C(1000000000)} : dng_name_request(file->wall);
         info.uuid = (uint32_t)(file->wall ^ (file->wall >> 32));
         if (!info.uuid)
             info.uuid = 1;
@@ -1624,8 +1708,13 @@ static int register_dng(void *storage, const char *path, const struct photo_publ
                 rc = subgen(names, &sub, &output);
             if (!rc && strcmp(generated, path))
                 rc = -EINVAL;
+            /* DjiEntDCF_SubFileSummaryUpdate understands only the factory
+             * photo enum. Only its counter receives a JPG designator; both
+             * persistent records below use the verified HEIC filename. */
+            if (!rc && heic)
+                memcpy(generated + strlen(generated) - 5, ".JPG", 5);
             if (!rc)
-                rc = subconfirm(names, &sub, path);
+                rc = subconfirm(names, &sub, generated);
             if (!rc)
                 rc = subbasic(names, parent, path, &info);
             if (!rc)
@@ -1695,7 +1784,8 @@ int cam_fname_mgr_fname_to_ext(void *names, const char *path, uint32_t *extensio
          known_symbol(caller, MEDIA_FILE_SERVICE, 0x29470))) {
         int (*basic)(void *, const char *, void *) = dlsym(RTLD_DEFAULT, "cam_file_name_manager_get_file_basic_info");
         struct catalog_photo_info info = {0};
-        if (known_symbol((const void *)basic, NAMES, 0xa8c0) && !basic(names, path, &info) && info.uuid && info.kind == 1) {
+        if (known_symbol((const void *)basic, NAMES, 0xa8c0) && !basic(names, path, &info) && info.uuid &&
+            (info.kind == 1 || info.kind == 3)) {
             *extension = 0;
             return 0;
         }
@@ -1703,63 +1793,27 @@ int cam_fname_mgr_fname_to_ext(void *names, const char *path, uint32_t *extensio
     return stock(names, path, extension);
 }
 
-static int register_heic(void *storage, const char *path, const struct photo_publication *file, uint32_t *index)
+/* Preflight every frame before confirming a virtual parent. A worker can
+ * preserve originals without thumbnails on resource exhaustion; such a
+ * partial group must not take over the stock album. */
+static bool complete_heic_group(void)
 {
-    void *(*manager)(void *) = dlsym(RTLD_DEFAULT, "storage_dev_get_filename_manager");
-    int (*ready)(void *) = dlsym(RTLD_DEFAULT, "is_storage_dev_normal_work");
-    int (*confirm)(void *, const struct dcf_request *, const char *) =
-        dlsym(RTLD_DEFAULT, "cam_file_name_manager_confirm_name_used");
-    int (*find)(void *, const char *, uint32_t *) = dlsym(RTLD_DEFAULT, "cam_file_name_manager_get_idx_by_name");
-    int (*basic)(void *, const char *, const void *) = dlsym(RTLD_DEFAULT, "cam_file_name_manager_set_file_basic_info");
-    int (*image)(void *, const char *, const void *) = dlsym(RTLD_DEFAULT, "cam_file_name_manager_set_image_info");
-    int (*read_exif)(const char *, int, void *) = dlsym(RTLD_DEFAULT, "read_exif_info");
-    if (!known_symbol((const void *)manager, STORAGE, 0x3eca0) ||
-        !known_symbol((const void *)ready, STORAGE, 0x2b780) ||
-        !known_symbol((const void *)confirm, NAMES, 0x2c60) ||
-        !known_symbol((const void *)find, NAMES, 0x7420) ||
-        !known_symbol((const void *)basic, NAMES, 0xa330) ||
-        !known_symbol((const void *)image, NAMES, 0xab80) ||
-        !known_symbol((const void *)read_exif, MUXER, 0x2c8f0) || !internal_heic_still(path))
-        return -ENOSYS;
-    void *names = ready(storage) ? manager(storage) : NULL, *method;
-    char volume[sizeof("/mnt/media_rw/emulated")];
-    if (!names || !read_stock(names, &method, sizeof(method)) || !known_symbol(method, DCF, 0x11300) ||
-        !read_stock((const char *)names + 0x270, volume, sizeof(volume)) ||
-        memcmp(volume, "/mnt/media_rw/emulated", sizeof(volume)))
-        return -ENODEV;
-
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return -errno;
+    char path[DCF_NAME_BYTES];
     struct stat st;
-    struct ml_heif_preview thumb;
-    int rc = !fstat(fd, &st) && same_published_file(file, &st) && file->size <= INT_MAX ?
-             ml_heif_find_preview(fd, &thumb) : -EINVAL;
-    if (!rc) {
-        char fd_path[40];
-        snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
-        _Alignas(8) unsigned char exif[64] = {0};
-        if (!thumb.tiff_offset || !thumb.tiff_size || read_exif(fd_path, (int)thumb.tiff_offset, exif) ||
-            lstat(path, &st) || !same_published_file(file, &st) || !ready(storage) || manager(storage) != names) {
-            rc = -EINVAL;
-        } else {
-            memcpy(exif + 0x24, &thumb.primary_width, sizeof(thumb.primary_width));
-            memcpy(exif + 0x28, &thumb.primary_height, sizeof(thumb.primary_height));
-            struct catalog_photo_info info = {
-                .uuid = (uint32_t)(file->wall ^ (file->wall >> 32)), .kind = 1,
-                .thm = (uint32_t)thumb.offset, .thm_size = thumb.size,
-                .scr = (uint32_t)thumb.offset, .scr_size = thumb.size, .exif = exif, .exif_size = sizeof(exif),
-            };
-            if (!info.uuid) info.uuid = 1;
-            struct dcf_request request = {.file = 1, .extension = 1,
-                                          .wall_seconds = file->wall / UINT64_C(1000000000)};
-            rc = confirm(names, &request, path);
-            if (!rc) rc = find(names, path, index);
-            if (!rc) rc = basic(names, path, &info);
-            if (!rc) rc = image(names, path, &info.thm);
-        }
+    if (!lstat(catalog.path, &st) || errno != ENOENT) return false;
+    for (unsigned i = 0; i < catalog.count; i++) {
+        if (!burst_photo_path(path, catalog.path, i + 1) || !internal_heic_still(path)) return false;
+        int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0) return false;
+        struct ml_heif_preview preview;
+        bool ok = !fstat(fd, &st) && same_published_file(&catalog.files[i], &st) &&
+                  !ml_heif_find_preview(fd, &preview) && preview.tiff_offset && preview.tiff_size;
+        close(fd);
+        if (!ok) return false;
+        memcpy(path + strlen(path) - 5, ".JPG", 5);
+        if (!lstat(path, &st) || errno != ENOENT) return false;
     }
-    close(fd);
-    return rc;
+    return true;
 }
 
 static int register_published_photo(void *handler, void *token, uint64_t delay)
@@ -1783,21 +1837,22 @@ static int register_published_photo(void *handler, void *token, uint64_t delay)
     void *current;
     uint32_t index = 0;
     int rc = -ENODEV;
-    if (read_stock((const char *)catalog.storage + 0x1d8, &current, sizeof(current)) && current == handler) {
+    bool heic = internal_heic_still(catalog.path);
+    bool group = heic && catalog.count > 1;
+    if (read_stock((const char *)catalog.storage + 0x1d8, &current, sizeof(current)) && current == handler &&
+        (!group || complete_heic_group())) {
         for (unsigned i = 0; i < catalog.count; ++i) {
             unsigned frame = catalog.count == 1 ? 0 : i + 1;
             char subpath[DCF_NAME_BYTES];
             const char *path = catalog.path;
             if (frame) {
-                if (!burst_dng_path(subpath, catalog.path, frame)) {
+                if (!burst_photo_path(subpath, catalog.path, frame)) {
                     rc = -EINVAL;
                     break;
                 }
                 path = subpath;
             }
-            bool heic = !frame && internal_heic_still(path);
-            rc = heic ? register_heic(catalog.storage, path, &catalog.files[i], &index) :
-                        register_dng(catalog.storage, path, &catalog.files[i], catalog.path, frame, &index);
+            rc = register_photo(catalog.storage, path, &catalog.files[i], catalog.path, frame, &index);
             fprintf(stderr, "MagicAction5: %s catalog result=%d index=%u %s\n", heic ? "HEIC" : "DNG", rc, index, path);
             if (rc)
                 break;
@@ -2166,9 +2221,10 @@ int cs_comm_still_topmode_start_capture(void *still, unsigned use, unsigned coun
     pending.generation = atomic_load(&graph_generation);
     pending.group = group;
     pending.burst_wall = burst.wall_ns;
-    pending.catalog_wall = dng ? shot_wall : 0;
-    pending.catalog_count = dng ? (burst.wall_ns ? burst.count : 1) : 0;
-    pending.catalog_device = dng ? photo_storage : NULL;
+    bool catalog_on_finish = dng || (burst.wall_ns && internal_heic_still(path));
+    pending.catalog_wall = catalog_on_finish ? shot_wall : 0;
+    pending.catalog_count = catalog_on_finish ? (burst.wall_ns ? burst.count : 1) : 0;
+    pending.catalog_device = catalog_on_finish ? photo_storage : NULL;
     pending.event = event;
     pending.publish = publish;
     pending.deadline = boot + (raw && burst.wall_ns ? UINT64_C(42000000000) : UINT64_C(22000000000));
@@ -2209,7 +2265,7 @@ int cs_comm_still_topmode_start_capture(void *still, unsigned use, unsigned coun
         cancel_shutter(wall);
         return -EIO;
     }
-    if (!raw && photo_storage && internal_heic_still(path) && access(ML_LIVE_ENABLE, F_OK)) {
+    if (!dng && photo_storage && internal_heic_still(path) && access(ML_LIVE_ENABLE, F_OK)) {
         waiting_heic = (struct heic_catalog_wait){
             .still = still, .tree = pending.tree, .mode = pending.mode, .storage = photo_storage,
             .wall = shot_wall, .expires = boot + UINT64_C(35000000000),

@@ -1,5 +1,7 @@
 /* Exercise the real parameter and shutter callbacks with EW rendering stubs. */
 #include "../gui/ui.c"
+#include "../gui/ui_encoding.c"
+#include "../gui/ui_thermal.c"
 #include "../gui/ui_interval_settings.c"
 static int stub_open_interval_settings(void *panel);
 #define open_interval_settings stub_open_interval_settings
@@ -1272,6 +1274,96 @@ static void test_interval_reopen(void) {
     assert(toggle[INTERVAL_SWITCH_SELECTED]==0 && initial_switch_layouts==2);
 }
 
+static void stub_gauge_visible(void *part,int visible) {
+    set_int(part,VIEW_FLAGS,visible?FLAG_VISIBLE:0);
+}
+static void stub_gauge_point(void *part,AcPoint point) {(void)part;assert(point.x>0 && point.y>0);}
+static float stub_sensor(void *hw) {(void)hw;return 45.0f;}
+static int stub_warning(void *hw) {(void)hw;return 0;}
+
+static void test_thermal_gauge(void) {
+    assert(channel_load("4200\n",10,630)==44);
+    assert(channel_load("60000",100,950)==50);
+    assert(channel_load("55000",100,850)==50);
+    assert(channel_load("500",1,750)==50);
+    assert(channel_load("6300",10,630)==100);
+    assert(channel_load("-1000",10,630)==0);
+    assert(channel_load("-40960",100,950)==-1);
+    assert(channel_load("junk",100,950)==-1 && channel_load("4100?",10,630)==-1);
+    uint64_t sample=(UINT64_C(100)<<32)|41;
+    assert(displayed_heat(sample,102,0,0)==40);
+    assert(displayed_heat(sample,102,510,0)==50);
+    assert(displayed_heat(sample,102,0,1)==100);
+    assert(displayed_heat(sample,102,0,2)==100);
+    assert(displayed_heat(sample,105,0,0)==-1);
+    assert(displayed_heat(UINT64_C(100)<<32,100,400,0)==-1);
+    assert(displayed_heat(UINT64_C(100)<<32,100,790,0)==100);
+    ew.group_class=&ew.group_class;ew.text_class=&ew.text_class;
+    ew.lock=ew.unlock=stub_lock;ew.bounds=stub_bounds;ew.new_object=stub_object;
+    ew.add=stub_add;ew.remove=stub_remove;ew.group_visible=stub_gauge_visible;
+    ew.text_alignment=stub_text_align;ew.text_color=stub_text_color;
+    ew.text_string=stub_text;ew.text_font=stub_text;ew.load_resource=stub_meta;
+    heat_ew.bounds=stub_bounds;heat_ew.radius=stub_round_radius;heat_ew.color=stub_round_color;
+    heat_ew.line=&heat_ew.line;heat_ew.point1=heat_ew.point2=stub_gauge_point;
+    heat_ew.line_width=stub_text_size;heat_ew.line_color=stub_text_color;
+    heat_ew.round=&heat_ew.round;heat_ew.sensor=stub_sensor;heat_ew.warning=stub_warning;
+    parameter_ew.auto_object=stub_meta;heat_ew.ready=1;
+    void *layer=stub_object(ew.group_class,NULL);
+    stub_bounds(layer,(AcRect){0,0,712,400});
+    set_int(layer,VIEW_FLAGS,FLAG_VISIBLE);
+    atomic_store(&heat_sample,((uint64_t)heat_seconds()<<32)|51);
+    int32_t changed=0;
+    update_thermal_gauge(layer,&changed);
+    assert(changed && gauge.host==layer && !strcmp(label,"50"));
+    AcRect r=bounds_of(gauge.fill);
+    assert(r.x2-r.x1==35);
+    void *first=gauge.group;
+    changed=0;
+    update_thermal_gauge(layer,&changed);
+    assert(!changed && gauge.group==first);
+    stub_bounds(layer,(AcRect){0,0,400,712});
+    update_thermal_gauge(layer,&changed);
+    assert(changed && bounds_of(first).x2==384);
+    set_int(layer,VIEW_FLAGS,0);
+    update_thermal_gauge(layer,&changed);
+    assert(!gauge.host && !pointer_at(first,VIEW_PARENT));
+    update_thermal_gauge(NULL,NULL);
+    assert(badge_removals==1);
+}
+
+static int received_index;
+static void encoding_stock_load(void *page,void *list) {
+    assert((char *)page+SETTINGS_LIST==list);
+    received_index=int_at(list,LIST_INDEX);
+}
+
+static void test_encoding_menu(void) {
+    _Alignas(8) unsigned char page[0x2900]={0};
+    void *list=page+SETTINGS_LIST;
+    ew.native_load=encoding_stock_load;
+    settings=page;
+    for(int count=29;count<=32;count+=3) {
+        int total=count+EXTRA_ROWS,next=0;
+        memcpy((char *)list+LIST_COUNT,&total,sizeof(total));
+        for(int i=0;i<total;i++) {
+            if(i>=QUALITY_ROW && i<QUALITY_ROW+EXTRA_ROWS) {assert(factory_index(i)==-1);continue;}
+            received_index=-1;
+            memcpy((char *)list+LIST_INDEX,&i,sizeof(i));
+            load_settings(page,list);
+            assert(received_index==next++);
+            assert(int_at(list,LIST_INDEX)==i);
+        }
+        assert(next==count);
+    }
+    assert(!strcmp(encoding_label(0,4),"Max"));
+    assert(!strcmp(encoding_label(0,3),"Extra High"));
+    assert(!strcmp(encoding_label(1,0),"关"));
+    assert(!strcmp(encoding_label(2,1),"开"));
+    assert(!strcmp(encoding_label(3,0),"关"));
+    assert(EXTRA_ROWS==4 && QUALITY_ROW+EXTRA_ROWS-1==RECORD+14);
+    assert(!strcmp(encoding_label(EXTRA_ROWS,0),""));
+}
+
 int main(int argc,char **argv) {
     assert(argc==2);
     param_ew.text_string=stub_text;
@@ -1284,7 +1376,9 @@ int main(int argc,char **argv) {
     atomic_store(&ml_status.enable_request,-1);
     atomic_store(&ml_status.photo_hdr_request,-1);
 
-    if(!strcmp(argv[1],"raw-format"))test_raw_format_cycle();
+    if(!strcmp(argv[1],"thermal-gauge"))test_thermal_gauge();
+    else if(!strcmp(argv[1],"encoding-menu"))test_encoding_menu();
+    else if(!strcmp(argv[1],"raw-format"))test_raw_format_cycle();
     else if(!strcmp(argv[1],"photo-format"))test_native_photo_format_cycle(0);
     else if(!strcmp(argv[1],"front-photo-format"))test_native_photo_format_cycle(1);
     else if(!strcmp(argv[1],"dlog-selection"))test_dlog_selection();

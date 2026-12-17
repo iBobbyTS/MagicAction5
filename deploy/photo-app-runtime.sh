@@ -63,6 +63,8 @@ RuntimeDirectory=magicaction5-photo
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=restart
 Environment="LD_PRELOAD=$lib:$original"
+# The video setting markers are read when the stock engine is created (LRV recording).
+ExecStartPre=-/usr/bin/python3 -I -B /data/magicaction5/video/color/video_settings_markers.py
 UNIT
 mv "$conf.tmp" "$conf"
 systemctl daemon-reload

@@ -1,6 +1,7 @@
 import concurrent.futures
 from itertools import chain, repeat
 import json
+import os
 from pathlib import Path
 import select
 import socket
@@ -432,7 +433,9 @@ class CaptureToggleTest(unittest.TestCase):
         camera.close.assert_called_once_with()
 
     def test_enable_socket_wakes_wait_and_acks_published_config(self):
-        scratch = Path(".agent-work/tmp")
+        # AF_UNIX socket paths are limited to 104 bytes: use the short TMPDIR
+        # supplied by the session, else the repository-local scratch directory.
+        scratch = Path(os.environ.get("TMPDIR") or ".agent-work/tmp")
         scratch.mkdir(parents=True, exist_ok=True)
         waiting = threading.Event()
         stop = threading.Event()
@@ -562,6 +565,117 @@ class CaptureToggleTest(unittest.TestCase):
             set_interval.assert_not_called()
             set_format.assert_not_called()
             camera.return_value.connect.assert_not_called()
+
+    def test_proxy_record_and_restore_markers_are_independent(self):
+        cases = ((None, None, "1", "1"), ({"proxy_record": 0}, None, "0", "1"),
+                 ({"proxy_record": 0}, "proxy-record 1", "1", "1"), ({"proxy_restore": 0}, "proxy-restore 1", "1", "1"),
+                 ({"proxy_record": 0, "proxy_restore": 0}, "proxy-restore 1", "0", "1"),
+                 ({"proxy_record": 0}, "proxy-record 7", "0", "1"), ({"proxy_record": 0}, "proxy-record 01", "0", "1"))
+        for stored, command, record, restore in cases:
+            with (self.subTest(stored=stored, command=command), tempfile.TemporaryDirectory() as root,
+                  patch.object(ml, "CFG_DIR", root), patch.object(ml, "PROXY_RESTORE", str(Path(root) / "run" / "proxy-restore")),
+                  patch.object(ml, "PROXY_RECORD", str(Path(root) / "run" / "proxy-record")),
+                  patch.object(ml, "Camera") as camera,
+                  patch.object(ml, "receive_command", side_effect=[(command, "rear"), EndOfInput] if command else [EndOfInput]),
+                  patch.object(ml, "write_status") as report, patch.object(ml, "log"),
+                  patch.object(ml.threading, "Thread"), patch.object(ml.select, "select"),
+                  patch.object(photo_session, "direct_app_geometry", return_value=None),
+                  patch.object(photo_session, "disable_native_heif")):
+                camera.return_value.device = None
+                if stored is not None:
+                    Path(root).mkdir(exist_ok=True)
+                    (Path(root) / "config.json").write_text(json.dumps({"heic_quality": 4, "raw_lossless": 1, **stored}))
+                with self.assertRaises(EndOfInput):
+                    ml.run(Mock())
+                run = Path(root) / "run"
+                self.assertEqual((run / "proxy-record").read_text(), record)
+                self.assertEqual((run / "proxy-restore").read_text(), restore)
+                cfg = Path(root) / "config.json"
+                if cfg.exists():
+                    saved = json.loads(cfg.read_text())
+                    if command in ("proxy-record 1", "proxy-restore 1"):
+                        self.assertEqual((saved["proxy_record"], saved["proxy_restore"]), (int(record), int(restore)))
+                    else:
+                        self.assertEqual(saved, {"heic_quality": 4, "raw_lossless": 1, **stored})   # nothing rewritten
+                status = report.call_args.kwargs["bracket"]
+                self.assertEqual((status["proxy_record"], status["proxy_restore"]), (int(record), int(restore)))
+
+    def test_markers_removed_while_running_are_published_again(self):
+        # /run/magicaction5-video-log is qmmf-server's runtime directory: every stop empties it.
+        with tempfile.TemporaryDirectory() as root, \
+                patch.object(ml, "CFG_DIR", root), patch.object(ml, "PROXY_RESTORE", str(Path(root) / "run" / "proxy-restore")), \
+                patch.object(ml, "PROXY_RECORD", str(Path(root) / "run" / "proxy-record")), patch.object(ml, "Camera"), \
+                patch.object(ml, "log"), patch.object(ml.threading, "Thread"), patch.object(ml.select, "select"), \
+                patch.object(photo_session, "direct_app_geometry", return_value=None), \
+                patch.object(photo_session, "disable_native_heif"), patch.object(ml, "write_status") as report:
+            (Path(root) / "config.json").write_text(json.dumps({"proxy_record": 0, "proxy_restore": 1}))
+            calls = []
+
+            def commands(sock):
+                calls.append(1)
+                if len(calls) == 1:
+                    os.remove(Path(root) / "run" / "proxy-record")
+                    os.remove(Path(root) / "run" / "proxy-restore")
+                    return "", "rear"
+                raise EndOfInput
+
+            with patch.object(ml, "receive_command", side_effect=commands):
+                with self.assertRaises(EndOfInput):
+                    ml.run(Mock())
+            self.assertGreater(len(calls), 1)
+            run = Path(root) / "run"
+            self.assertEqual(((run / "proxy-record").read_text(), (run / "proxy-restore").read_text()), ("0", "1"))
+
+    def test_proxy_restore_marker_follows_saved_config_and_command(self):
+        for stored, command, expected, saved in ((None, None, "1", None), (0, None, "0", 0),
+                                                 (1, "proxy-restore 0", "0", 0), (1, "proxy-restore 5", "1", 1)):
+            with (self.subTest(stored=stored, command=command), tempfile.TemporaryDirectory() as root,
+                  patch.object(ml, "CFG_DIR", root), patch.object(ml, "PROXY_RESTORE", str(Path(root) / "run" / "proxy-restore")),
+                  patch.object(ml, "Camera") as camera,
+                  patch.object(ml, "receive_command", side_effect=[(command, "rear"), EndOfInput] if command else [EndOfInput]),
+                  patch.object(ml, "write_status"), patch.object(ml, "log"),
+                  patch.object(ml.threading, "Thread"), patch.object(ml.select, "select"),
+                  patch.object(photo_session, "direct_app_geometry", return_value=None),
+                  patch.object(photo_session, "disable_native_heif")):
+                camera.return_value.device = None
+                if stored is not None:
+                    Path(root).mkdir(exist_ok=True)
+                    (Path(root) / "config.json").write_text(json.dumps({"proxy_restore": stored, "heic_quality": 4, "raw_lossless": 1}))
+                with self.assertRaises(EndOfInput):
+                    ml.run(Mock())
+                self.assertEqual((Path(root) / "run" / "proxy-restore").read_text(), expected)
+                cfg = Path(root) / "config.json"
+                self.assertEqual(json.loads(cfg.read_text())["proxy_restore"] if cfg.exists() else None, saved)
+
+    def test_encoding_selection_persists_before_ack_and_rejects_busy_or_invalid_changes(self):
+        from daemon.photo.heic import heif_service as encoder
+        for command, busy, expected in [("heic-quality 3", False, (3, 1)), ("heic-quality 5", False, (4, 1)),
+                                        ("raw-lossless 0", False, (4, 0)), ("raw-lossless 0", True, (4, 1)),
+                                        ("heic-quality 0", True, (4, 1))]:
+            with (self.subTest(command=command, busy=busy), tempfile.TemporaryDirectory() as root,
+                  patch.object(encoder, "PHOTO_ENCODING", (4, 1)), patch.object(ml, "CFG_DIR", root),
+                  patch.object(ml, "Camera") as camera, patch.object(ml, "native_heif_busy", return_value=busy),
+                  patch.object(ml, "receive_command", side_effect=[(command, "rear"), EndOfInput]),
+                  patch.object(ml, "write_status") as report, patch.object(ml, "log"),
+                  patch.object(ml.threading, "Thread"), patch.object(ml.select, "select"),
+                  patch.object(photo_session, "direct_app_geometry", return_value=None),
+                  patch.object(photo_session, "disable_native_heif")):
+                camera.return_value.device = None
+                sock = Mock()
+                def verify(*args):
+                    self.assertEqual(encoder.PHOTO_ENCODING, expected)
+                    status = report.call_args.kwargs["bracket"]
+                    self.assertEqual((status["heic_quality"], status["raw_lossless"]), expected)
+                    cfg = Path(root) / "config.json"
+                    if expected != (4, 1):
+                        saved = json.loads(cfg.read_text())
+                        self.assertEqual((saved["heic_quality"], saved["raw_lossless"]), expected)
+                    else:
+                        self.assertFalse(cfg.exists())
+                sock.sendto.side_effect = verify
+                with self.assertRaises(EndOfInput):
+                    ml.run(sock)
+                sock.sendto.assert_called_once_with(b"ack", "rear")
 
     def test_interval_settings_commit_publishes_all_values_and_preserves_them_on_rejection(self):
         for busy, expected in ((False, (20, True, 1)), (True, (10, False, 0))):

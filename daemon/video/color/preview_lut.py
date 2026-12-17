@@ -1,0 +1,307 @@
+"""AC204 viewfinder-only 17³ LUTs. Never change a CRTC, framebuffer or mode."""
+import ctypes as C
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import time
+
+
+RUNTIME = Path('/run/magicaction5-video-log')
+READY = RUNTIME / 'lut-ready'
+PLANES = (115, 118)
+SIZE = 39536
+# Output of tools/preview_lut.py for the two calibrated source files.
+TABLES = {
+    1: ('dlog', 'f700340c0956ebcbb810c693739d1bdc4f5a9262baa0b456e6f772156ddc079e'),
+    2: ('clog2', '58a6323fc2b268c1d8911806edc0599bb46f6cdac80eb2bdf61427f95f9c5c3b'),
+}
+FLAT = '5e8a31c3e0cb1f07a75449487b838a837c6badf5190a225a5591e8c27d2eab4c'
+ASSISTED = '78565857e44d970b6ad746610415e2821232a497b2133eb1c76da8ddb8194720'
+DRM = '/usr/lib/libdrm.so.2.4.0'
+WESTON = '/usr/bin/weston'
+
+P, U, I, Q = C.c_void_p, C.c_uint32, C.c_int, C.c_uint64
+
+
+class Properties(C.Structure):
+    _fields_ = [('count', U), ('ids', C.POINTER(U)), ('values', C.POINTER(Q))]
+
+
+class Property(C.Structure):
+    _fields_ = [('id', U), ('flags', U), ('name', C.c_char * 32)]
+
+
+class Blob(C.Structure):
+    _fields_ = [('id', U), ('size', U), ('data', P)]
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def load_tables(directory):
+    result = {}
+    for key, (profile, expected) in TABLES.items():
+        path = directory / (profile + '.vig')
+        if path.is_symlink() or path.stat().st_size != SIZE:
+            raise ValueError('invalid AC204 LUT size')
+        data = path.read_bytes()
+        if digest(data) != expected:
+            raise ValueError('wrong AC204 LUT profile or grid')
+        result[key] = data
+    return result
+
+
+def intent():
+    # The first two fields remain the existing QMMF protocol. The optional
+    # third requests a display LUT only with both ISP previews set to flat.
+    try:
+        modes = []
+        for side in ('rear', 'front'):
+            pid, mode, lut = map(int, (RUNTIME / ('preview-' + side)).read_text().split())
+            if pid <= 1 or mode != 1 or lut not in TABLES:
+                return 0
+            os.kill(pid, 0)
+            modes.append(lut)
+        if modes[0] != modes[1]:
+            return 0
+        if (RUNTIME / 'armed').read_text().startswith('["' + TABLES[modes[0]][0] + '",'):
+            return modes[0]
+    except (OSError, ValueError, OverflowError):
+        pass
+    return 0
+
+
+class VideoPlanes:
+    """Use the existing atomic display client without changing mastership.
+
+    Property blobs are created and destroyed on our own client. Only the
+    two VIG properties on the frozen build can enter an atomic request.
+    """
+    def __init__(self):
+        if digest(Path(DRM).read_bytes()) != 'fdb0de72154ac4dfa8d773f757304f825d406030bfa7f1af2cf2c0c2ecf923b1':
+            raise ValueError('unexpected DRM library')
+        lib = C.CDLL(DRM, use_errno=True)
+
+        def fn(name, result, *args):
+            func = getattr(lib, name)
+            func.restype, func.argtypes = result, args
+            return func
+
+        self.master = fn('drmIsMaster', I, I)
+        self.props = fn('drmModeObjectGetProperties', C.POINTER(Properties), I, U, U)
+        self.free_props = fn('drmModeFreeObjectProperties', None, P)
+        self.prop = fn('drmModeGetProperty', C.POINTER(Property), I, U)
+        self.free_prop = fn('drmModeFreeProperty', None, P)
+        self.blob = fn('drmModeGetPropertyBlob', C.POINTER(Blob), I, U)
+        self.free_blob = fn('drmModeFreePropertyBlob', None, P)
+        self.create = fn('drmModeCreatePropertyBlob', I, I, P, C.c_size_t, C.POINTER(U))
+        self.destroy = fn('drmModeDestroyPropertyBlob', I, I, U)
+        self.alloc = fn('drmModeAtomicAlloc', P)
+        self.add = fn('drmModeAtomicAddProperty', I, P, U, U, Q)
+        self.commit = fn('drmModeAtomicCommit', I, I, P, U, P)
+        self.release = fn('drmModeAtomicFree', None, P)
+        self.own = self.fd = -1
+        self.ids = {}
+        self.original = {}
+        self.keys = {}
+
+    def display_client(self):
+        pid = int(subprocess.check_output(['pidof', 'weston'], timeout=2))
+        proc = Path('/proc') / str(pid)
+        with os.fdopen(os.pidfd_open(pid), 'rb', buffering=0) as handle:
+            if (os.readlink(proc / 'exe') != WESTON or
+                    digest((proc / 'exe').read_bytes()) != '9d4963c09e4b483707a6ff113743697059543fd33a87599d66d9c677becc7eaf' or
+                    '/system.slice/init_display.service' not in (proc / 'cgroup').read_text()):
+                raise ValueError('unrecognized display service')
+            syscall = C.CDLL(None).syscall
+            for node in (proc / 'fd').iterdir():
+                if os.readlink(node) != '/dev/dri/card0':
+                    continue
+                fd = syscall(438, handle.fileno(), int(node.name), 0)  # arm64 pidfd_getfd
+                if fd < 0:
+                    continue
+                if os.fstat(fd).st_rdev == os.fstat(self.own).st_rdev and self.master(fd) == 1:
+                    return fd
+                os.close(fd)
+        raise OSError('no active compositor')
+
+    def properties(self, plane):
+        ps = self.props(self.fd, plane, 0xeeeeeeee)
+        if not ps:
+            raise OSError('display properties unavailable')
+        try:
+            keys = self.keys.get(plane)
+            if keys is None:
+                keys = {}
+                for n in range(ps.contents.count):
+                    prop = self.prop(self.fd, ps.contents.ids[n])
+                    if not prop:
+                        continue
+                    try:
+                        name = prop.contents.name
+                        if name == b'SDE_VIG_3D_LUT_GAMUT_V6' and prop.contents.flags & 16:
+                            keys['lut'] = prop.contents.id
+                        elif name in (b'FB_ID', b'CRTC_ID'):
+                            keys[name.decode()] = prop.contents.id
+                    finally:
+                        self.free_prop(prop)
+                if set(keys) != {'lut', 'FB_ID', 'CRTC_ID'}:
+                    raise ValueError('unexpected plane properties')
+                self.keys[plane] = keys
+            values = dict(zip(ps.contents.ids[:ps.contents.count], ps.contents.values[:ps.contents.count]))
+            # Weston can swap the two plane assignments after a pipeline rebuild.
+            active = bool(values[keys['FB_ID']]) and values[keys['CRTC_ID']] in (173, 234)
+            return values[keys['lut']], active
+        finally:
+            self.free_props(ps)
+
+    def read(self, number):
+        blob = self.blob(self.fd, number)
+        if not blob:
+            raise OSError('inactive LUT')
+        try:
+            if blob.contents.size != SIZE:
+                raise ValueError('unknown plane mode')
+            return C.string_at(blob.contents.data, SIZE)
+        finally:
+            self.free_blob(blob)
+
+    def make(self, profile, data):
+        number = U()
+        if self.create(self.own, data, len(data), C.byref(number)):
+            raise OSError('cannot allocate plane LUT')
+        self.ids[profile] = number.value
+
+    def apply(self, changes, test=False):
+        if not changes:
+            return
+        req = self.alloc()
+        if not req:
+            raise OSError('invalid atomic request')
+        try:
+            for plane, number in changes.items():
+                if plane not in PLANES or not number or self.add(req, plane, self.keys[plane]['lut'], number) < 0:
+                    raise ValueError('invalid LUT request')
+            if self.commit(self.fd, req, 0x100, None):  # TEST_ONLY, no modeset
+                raise OSError('display not ready for LUT')
+            if not test and self.commit(self.fd, req, 0, None):
+                raise OSError('display rejected LUT')
+        finally:
+            self.release(req)
+
+    def open(self, tables):
+        self.own = os.open('/dev/dri/card0', os.O_RDWR | os.O_CLOEXEC)
+        self.fd = self.display_client()
+        for key, data in tables.items():
+            self.make(key, data)
+        for plane in PLANES:
+            self.properties(plane)
+
+    def update(self, profile):
+        self.stock_assist = False
+        changes = {}
+        for plane in PLANES:
+            current, active = self.properties(plane)
+            owned = current in (self.ids[1], self.ids[2])
+            if not profile or not active:
+                if owned:
+                    # The compositor may have retired and recycled the old
+                    # blob number. Restore only a verified flat table.
+                    saved = self.original[plane]
+                    try:
+                        valid = digest(self.read(saved)) == FLAT
+                    except (ValueError, OSError):
+                        valid = False
+                    changes[plane] = saved if valid else self.ids[0]
+                continue
+            if current == self.ids[profile]:
+                continue
+            if not owned:
+                if not current:
+                    continue
+                data = self.read(current)
+                current_hash = digest(data)
+                if current_hash == ASSISTED:
+                    self.stock_assist = True
+                    continue
+                if current_hash != FLAT:
+                    continue  # never overwrite HLG or unknown color modes
+                self.original[plane] = current
+                if 0 not in self.ids:
+                    self.make(0, data)
+            changes[plane] = self.ids[profile]
+        if changes:
+            try:
+                self.apply(changes)
+            except OSError:
+                if profile or not self.ids.get(0):
+                    raise
+                self.apply({p: self.ids[0] for p in changes})
+        return bool(profile and all(self.properties(p)[0] == self.ids[profile] for p in PLANES))
+
+    def close(self):
+        try:
+            if self.original:
+                self.update(0)
+        finally:
+            for number in self.ids.values():
+                self.destroy(self.own, number)
+            for fd in (self.fd, self.own):
+                if fd >= 0:
+                    os.close(fd)
+
+
+def watch_preview_lut(stop, log):
+    directory = Path(__file__).parent
+    if not (directory / 'dlog.vig').exists():
+        return
+    try:
+        tables = load_tables(directory)
+    except (OSError, ValueError) as exc:
+        log(f'预览 LUT 未启用: {exc}')
+        return
+    while not stop.is_set():
+        device = None
+        try:
+            device = VideoPlanes()
+            device.open(tables)
+            previous = 0
+            heartbeat = 0
+            last_request = 0
+            attempts = 0
+            while not stop.is_set():
+                if time.monotonic() - heartbeat >= 1:
+                    heartbeat = time.monotonic()
+                    READY.touch(mode=0o600)
+                profile = intent()
+                if profile or previous or device.original:
+                    applied = profile if device.update(profile) else 0
+                    # The native GUI can confirm D-Log M later than our first
+                    # request. Ask it to exit again only when the measured
+                    # hardware state actually shows the stock assist.
+                    if profile and device.stock_assist and time.monotonic() - last_request > 0.7:
+                        if attempts >= 3:
+                            raise OSError('native display assist did not settle')
+                        last_request = time.monotonic()
+                        attempts += 1
+                        READY.write_text(str(time.monotonic_ns()))
+                    if applied or not profile:
+                        attempts = 0
+                    if applied != previous:
+                        log(f'预览 LUT: {applied}')
+                    previous = applied
+                    if not profile:
+                        device.original.clear()
+                stop.wait(0.08 if profile else 0.20)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            log(f'预览 LUT 暂停: {exc}')
+        finally:
+            READY.unlink(missing_ok=True)
+            if device is not None:
+                try:
+                    device.close()
+                except (OSError, ValueError, KeyError) as exc:
+                    log(f'预览 LUT 退出: {exc}')
+        stop.wait(4)

@@ -25,6 +25,7 @@
 ## 既有纪律（不重复展开）
 
 - 设备写入审批、原始备份、固件冻结：`docs/device/safety.md`
+- 真机录像、部署或重启相机服务前，先读[快拍会话操作纪律](docs/device/safety.md#快拍会话)；遇到自动开录、倒计时或 ADB 离线，查[快拍恢复与休眠](docs/device/snapshot-recovery.md)。
 - 目录职责与快速开始：`README.md`
 - 相机 ADB serial `123456789ABCDEF`（另一台 Android 设备是 Pocket 4P 轨道，勿混）
 - `.agent-work/` 是会话工作区，永不入库
