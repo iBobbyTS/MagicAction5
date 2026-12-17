@@ -79,6 +79,69 @@ class LosslessDng(unittest.TestCase):
         return service.prepare_dng(self.raw, stream.fileno(), self.folder, (32, 96), self.record,
                                    {}, {}, (1,) * 663, **opts)
 
+    @staticmethod
+    def directory(data, at):
+        entries = dng.entries(data, '<', at, len(data))
+        def numbers(tag):
+            kind, count, offset = entries[tag]
+            fmt = '<' + {3:'H', 4:'I'}[kind] * count
+            if struct.calcsize(fmt) > 4:
+                offset, = struct.unpack_from('<I', data, offset)
+            return struct.unpack_from(fmt, data, offset)
+        return numbers
+
+    def test_heic_pair_publishes_lossless_raw_or_intact_linear_fallback(self):
+        # Exercise both ways the Bayer frame reaches the HEIC publisher:
+        # immediately, or from the encoder callback after a deferred receipt.
+        for label, enabled, deferred in (("on", 1, False), ("late", 1, True),
+                                         ("off", 0, False), ("overflow", 1, True)):
+            with self.subTest(label=label):
+                folder = self.folder / label
+                folder.mkdir()
+                output = folder / "shot.HEIC"
+                source = folder / "capture.raw"
+                samples = self.samples.copy()
+                if label == "overflow":
+                    samples[-1] = 65535
+                pixels = struct.pack("<3072H", *samples)
+                source.write_bytes(bytes(dng.HEADER_BYTES) + pixels.ljust(8192, b"\0"))
+                info = source.stat()
+                result = ((info.st_dev, info.st_ino, 1), (1,) * 663)
+                preview = ((b"screen", 960, 720), (b"thumb", 160, 120))
+
+                def encode(frame, dest, *args, finish_raw, **kwargs):
+                    if finish_raw:
+                        finish_raw()
+                    dest.write_bytes(b"heic")
+                    return dest
+
+                service.set_photo_encoding(4, enabled)
+                with (patch.object(service, "DIRECT_RAW", source),
+                      patch.object(service, "disk_mount_id", return_value=1),
+                      patch.object(service, "direct_receipt", return_value=b"profile"),
+                      patch.object(dng, "parse_calibration", return_value={}),
+                      patch.object(service, "capture_exif_fields", return_value={}),
+                      patch.object(service, "encode_dng_preview", return_value=preview),
+                      patch.object(service, "wait_for_direct_raw", return_value=result),
+                      patch.object(service, "publish_native_still", side_effect=encode)):
+                    service.publish_direct_heic(folder / "frame", output, (32, 96), self.record, None,
+                                                raw_result=None if deferred else result,
+                                                raw_deadline=1 if deferred else None)
+                self.assertEqual(output.read_bytes(), b"heic")
+                data = output.with_suffix(".DNG").read_bytes()
+                self.assertTrue(data.endswith(b"thumbscreen"))
+                cfa = self.directory(data, self.directory(data, 8)(330)[0])
+                if label in ("on", "late"):
+                    self.assertEqual(cfa(259), (7,))
+                    decoded = []
+                    for offset, size in zip(cfa(324), cfa(325)):
+                        decoded.extend(decode_tile(data[offset:offset + size]))
+                    self.assertEqual(decoded, samples)
+                else:
+                    self.assertEqual(cfa(259), (1,))
+                    offset, = cfa(273)
+                    self.assertEqual(data[offset:offset + len(pixels)], pixels)
+
     def test_full_width_tiles_and_unchanged_two_jpegs(self):
         thumb, preview = b'thumbnail', b'screen-preview'
         with self.raw.open('x+b') as raw, self.prepare(raw, thumbnail=(thumb, 160, 120),
@@ -88,17 +151,8 @@ class LosslessDng(unittest.TestCase):
             self.assertEqual(self.raw.read_bytes()[8192:], self.pixels)
             data = path.read_bytes()
         self.assertFalse(path.exists())
-        def directory(at):
-            entries = dng.entries(data, '<', at, len(data))
-            def numbers(tag):
-                kind, count, offset = entries[tag]
-                fmt = '<' + {3:'H', 4:'I'}[kind] * count
-                if struct.calcsize(fmt) > 4:
-                    offset, = struct.unpack_from('<I', data, offset)
-                return struct.unpack_from(fmt, data, offset)
-            return numbers
-        root = directory(8)
-        cfa, view = map(directory, root(330))
+        root = self.directory(data, 8)
+        cfa, view = (self.directory(data, at) for at in root(330))
         self.assertEqual((cfa(258), cfa(259), cfa(322), cfa(323)), ((14,), (7,), (32,), (48,)))
         self.assertEqual(cfa(324), (8192, 8192 + cfa(325)[0]))
         samples = []
