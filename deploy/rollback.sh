@@ -12,6 +12,7 @@ adb -s "$SER" shell 'test ! -e /run/magicaction5-native-heif/shutter' || {
     echo 'Wait for the current HEIC photo to finish writing' >&2
     exit 1
 }
+adb -s "$SER" shell -T 'sh -s rollback' < camera-boot.sh
 adb -s "$SER" shell 'set -e;
     systemctl stop magicaction5-integer-fps-restore.timer 2>/dev/null || :;
     if [ -f /data/magicaction5/integer-fps-runtime.sh ]; then sh /data/magicaction5/integer-fps-runtime.sh rollback; fi;

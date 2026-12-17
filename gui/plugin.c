@@ -200,7 +200,7 @@ static void *report_worker(void *unused) {
     if(!front_display && system("systemctl start magicaction5.service >/dev/null 2>&1")){}
     if(!front_display && access("/data/magicaction5/preview-compaction.enabled",F_OK)==0)
         (void)system("systemctl --no-block start magicaction5-preview.service >/dev/null 2>&1");
-    int video_color_boot_requested=0,video_color_restore_requested=0;
+    int video_color_restore_requested=0;
     for(;;) {
         if(front_display) {
             char rear[1024];
@@ -295,19 +295,6 @@ static void *report_worker(void *unused) {
             }
         }
         int ready=access(ML_LOG_RUNTIME "ready",R_OK)==0;
-        if(!front_display) {
-            if(!video_color_boot_requested && !ready && atomic_load(&ml_status.root_ready) &&
-               access("/data/magicaction5/video-log.enabled",F_OK)==0 &&
-               access("/run/magicaction5-video-log-attempted",F_OK)!=0) {
-                char brightness[24];
-                if(read_small("/sys/class/backlight/panel0-backlight/brightness",brightness,sizeof(brightness))>0 &&
-                   atoi(brightness)>0) {
-                    video_color_boot_requested=1;
-                    (void)system("systemd-run --quiet --no-block --unit=magicaction5-video-log-boot "
-                                 "/bin/sh /data/magicaction5/video-log-runtime.sh boot");
-                }
-            }
-        }
         int active=ready?ml_active_video_color():ML_COLOR_STOCK;
         atomic_store(&ml_status.video_color_ready,ready);
         atomic_store(&ml_status.clog2_ready,ready && access(ML_CLOG2_READY,R_OK)==0);

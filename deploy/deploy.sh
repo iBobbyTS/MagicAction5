@@ -194,6 +194,13 @@ reload_rear_gui() {
 
 echo "== 1/5 build GUI and recording color profiles"
 ( cd ../gui && ./build.sh )
+if [ -n "$MODE" ]; then
+    adb -s "$SER" shell 'test -f /etc/systemd/system/qmmf-server.service.d/95-magic-action5-video-log.conf &&
+        test -f /etc/initscripts/data-init.ma5-original' || {
+        echo "Run a full deployment to migrate the camera startup first" >&2
+        exit 1
+    }
+fi
 if [ "$MODE" = --photo-runtime-only ]; then
     adb -s "$SER" shell 'test -S /run/magicaction5/command.sock &&
         test -f /data/magicaction5/libmagicaction5_photo_app.so &&
@@ -225,6 +232,7 @@ fi
 
 echo "== 2/5 check firmware, idle camera, and original GUI configurations"
 adb -s "$SER" shell -T 'sh -s preflight' < video-log-runtime.sh
+adb -s "$SER" shell -T 'sh -s check' < camera-boot.sh
 adb -s "$SER" shell 'test ! -e /run/magicaction5-native-heif/shutter' || {
     echo 'Wait for the current HEIC photo to finish writing' >&2
     exit 1
@@ -311,9 +319,8 @@ adb -s "$SER" shell 'set -e
     if [ "$created" = 1 ]; then rm -f "$p"; fi
     echo "Native HEIC did not become ready" >&2
     exit 1'
-adb -s "$SER" shell 'set -e;
-    umask 077; p=/data/magicaction5/video-log.enabled;
-    test ! -L "$p"; if [ -e "$p" ]; then test -f "$p"; else : > "$p"; fi'
+adb -s "$SER" shell -T 'sh -s install' < camera-boot.sh
+adb -s "$SER" shell 'rm -f /data/magicaction5/video-log.enabled'
 
 echo "== 5/5 reload both displays"
 reload_rear_gui
