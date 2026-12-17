@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bake the existing D-Log monitor look for the flat C-Log2 viewfinder."""
+"""Bake D-Log SDR or Zenmuse X9 HLG for the shared C-Log2 viewfinder."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -7,9 +7,12 @@ from pathlib import Path
 import numpy as np
 
 if __package__:
-    from .preview_hlg_lut import pack_vig, sample_tetrahedral, unpack_vig
+    from . import preview_hlg_lut as hlg
 else:
-    from preview_hlg_lut import pack_vig, sample_tetrahedral, unpack_vig
+    import preview_hlg_lut as hlg
+
+
+X9_HLG_SHA256 = "c5d105941334d87e5474fbedc42dc25c2aa73559c37d7ba470a7aa279544eb4f"
 
 
 def dlog_input(rgb):
@@ -37,17 +40,52 @@ def dlog_input(rgb):
     return np.clip(converted @ dji.T, 0, 1)
 
 
+def _monitor_input(rgb, cube, levels):
+    """Match the AC204 grey ramp without grading the three channels separately."""
+    # Only shared-input knots 1..14 are distinct after the ISP black/white
+    # clamps. Find the corresponding D-Log inputs on the DJI neutral axis.
+    weights = np.array([.2126, .7152, .0722])
+    i = np.arange(len(cube))
+    target = np.interp(np.array(levels) / 1023, cube[i, i, i] @ weights, i / (len(cube) - 1))
+    neutral = np.repeat(np.arange(1, 15)[:, None] / 16, 3, axis=1)
+    axis = dlog_input(neutral) @ weights
+    log = dlog_input(rgb)
+    y = log @ weights
+    return log + (np.interp(y, axis, target) - y)[..., None]
+
+
 def compose(vig):
-    rgb = np.indices((17,) * 3).transpose(1, 2, 3, 0)[..., ::-1] / 16
-    return pack_vig(sample_tetrahedral(unpack_vig(vig), dlog_input(rgb)).reshape(-1, 3))
+    # SDR scene match to the stock normal preview, with a soft shoulder.
+    levels = [0, 12, 26, 51, 92, 162, 263, 386, 520, 644, 752, 852, 938, 980]
+    cube = hlg.unpack_vig(vig)
+    rgb = np.indices((17,) * 3).transpose(1, 2, 3, 0) / 16
+    return hlg.encode_vig(hlg.sample_tetrahedral(cube, _monitor_input(rgb, cube, levels)))
+
+
+def compose_hdr(cube_source, native_source):
+    if hashlib.sha256(cube_source).hexdigest() != X9_HLG_SHA256:
+        raise ValueError("expected the DJI Zenmuse X9 D-Log to Rec.2020 HLG v1.0 cube")
+    if hashlib.sha256(native_source).hexdigest() != hlg.NATIVE_HLG_VIG_SHA256:
+        raise ValueError("unexpected stock HLG VIG")
+    cube = hlg.grid_from_nodes(hlg.load_cube(cube_source.decode("utf-8-sig").splitlines()))
+    # Undo the HLG display YCbCr matrix before reconstructing D-Log RGB.
+    # X9 already encodes HLG. Only the stock display transform follows it.
+    # 10-bit HLG before the native VIG. Follow stock Gamma151 with a small
+    # shadow/midtone lift and leave headroom above the last visible knot.
+    levels = [25, 34, 47, 84, 126, 182, 260, 368, 498, 658, 776, 872, 962, 993]
+    nodes = hlg.compose_nodes(cube, hlg.unpack_vig(native_source),
+                              input_transform=lambda rgb: _monitor_input(rgb, cube, levels))
+    return hlg.encode_vig(nodes)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("dlog_vig", type=Path)
+    parser.add_argument("source", type=Path, help="D-Log SDR VIG or X9 HLG cube")
+    parser.add_argument("--native-hlg", type=Path, help="stock HLG VIG for HDR output")
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    data = compose(args.dlog_vig.read_bytes())
+    source = args.source.read_bytes()
+    data = compose_hdr(source, args.native_hlg.read_bytes()) if args.native_hlg else compose(source)
     with args.output.open("xb") as f:
         f.write(data)
     print(hashlib.sha256(data).hexdigest(), args.output)

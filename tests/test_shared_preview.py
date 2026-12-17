@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from daemon.video.color import preview_lut as lut
-from tools.preview_dlog_lut import compose, dlog_input
+from tools.preview_dlog_lut import compose, compose_hdr, dlog_input
 from tools.preview_hlg_lut import pack_vig, unpack_vig
 
 
@@ -73,9 +73,34 @@ int mode(int color, int rear, int front, int common) {
         for i in range(3):
             rgb = np.array([7, 7, 7]); rgb[i] += 2
             self.assertEqual(result[tuple(rgb)].argmax(), i)
-        np.testing.assert_allclose(result[7, 9, 8], dlog_input(np.array([7, 9, 8])/16), atol=.002)
+        # Tone compensation must move all Log channels together.
+        delta = result[7, 9, 8] - dlog_input(np.array([7, 9, 8])/16)
+        self.assertLess(np.ptp(delta), .002)
 
     @unittest.skipUnless(os.getenv('MAGICACTION5_LUT_DIR'), 'requires original D-Log VIG')
     def test_calibrated_table_fingerprint(self):
         original = (Path(os.environ['MAGICACTION5_LUT_DIR']) / 'dlog.vig').read_bytes()
-        self.assertEqual(hashlib.sha256(compose(original)).hexdigest(), lut.COMMON_SHA256)
+        payload = compose(original)
+        grey = np.arange(1, 15)
+        ramp = unpack_vig(payload)[grey, grey, grey, 1] * 1023
+        # Stock SDR scene reference: dark desk, midtones, bright window.
+        np.testing.assert_allclose(ramp[[4, 7, 12]], [92, 386, 938], atol=3)
+        self.assertTrue(np.all(np.diff(ramp) > 0))
+        self.assertEqual(hashlib.sha256(payload).hexdigest(), lut.COMMON_SHA256)
+
+    @unittest.skipUnless(os.getenv("MAGICACTION5_X9_HLG_CUBE") and os.getenv("MAGICACTION5_NATIVE_HLG_VIG"),
+                         "requires X9 HLG cube and native HLG VIG")
+    def test_x9_hdr_compares_against_calibrated_sources(self):
+        cube = Path(os.environ["MAGICACTION5_X9_HLG_CUBE"]).read_bytes()
+        native = Path(os.environ["MAGICACTION5_NATIVE_HLG_VIG"]).read_bytes()
+        for inputs in ((cube[:-1], native), (cube, native[:-1])):
+            with self.assertRaises(ValueError):
+                compose_hdr(*inputs)
+        payload = compose_hdr(cube, native)
+        # Native HLG after the stock video transform is about 156 at
+        # mid-grid. Leave a small lift, not the unadapted X9 output (308).
+        ramp = unpack_vig(payload)[np.arange(17), np.arange(17), np.arange(17), 1] * 1023
+        np.testing.assert_allclose(ramp[[6, 8, 10, 13]], [89, 188, 379, 861], atol=5)
+        self.assertEqual(hashlib.sha256(payload).hexdigest(), lut.DLOG_HDR_SHA256)
+        grey = np.arange(2, 15)
+        self.assertTrue(np.all(np.diff(unpack_vig(payload)[grey, grey, grey], axis=0) > 0))

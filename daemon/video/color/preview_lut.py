@@ -14,8 +14,11 @@ RUNTIME = Path('/run/magicaction5-video-log')
 READY = RUNTIME / 'lut-ready'
 HDR_READY = RUNTIME / 'hdr-ready'
 COMMON = 'dlog-from-clog2'
-COMMON_SHA256 = 'f55918d645c8de824d272939ae42af8ddc4865927719818426e74e91579a0eb3'
+COMMON_SHA256 = '5adb707257fd49c23e8f5d365a23f431c9871a292aa4fca866bb8de3e6469596'
 HDR = 3
+DLOG_HDR = "dlog-hdr"
+DLOG_HDR_SHA256 = "46c377b4735f3206094860d6e7af5b136bb1d4d0dd57e24ed544839b002e592d"
+HDR_KEYS = (HDR, DLOG_HDR)
 LIVE_FLAT = object()  # valid live Log with restoration off, not a LUT id
 CMT_HLG = '6400fef27783ce385f8c8ee6a015bb9a7994d52672fe6bdc64ff72a4eaaa5a14'
 CMT_HLG_DETAIL = 'dc4f245bba5bc54c9dfd71f1d82e7f32722547a8b663cb511ee12281f310a15d'
@@ -126,16 +129,25 @@ def intent(*, transition=False):
         live = armed.startswith(('["dlog",', '["clog2",'))
         if 0 in modes:
             return LIVE_FLAT if transition and live else 0
-        profile = 'clog2' if modes[0] == HDR else TABLES[modes[0]][0]
+        # 3 selects HLG on both GUIs and keeps the shared ISP input. The
+        # armed profile picks the display transform, never the camera pool.
+        if HDR in modes:
+            if armed.startswith('["clog2",'):
+                sdr, hdr = 2, HDR
+            elif armed.startswith('["dlog",') and (RUNTIME / 'dlog-hdr-ready').exists():
+                sdr, hdr = 1, DLOG_HDR
+            else:
+                return 0
+            if modes == [HDR, HDR]:
+                return hdr
+            return None if transition and sdr in modes else 0
+        profile = TABLES[modes[0]][0]
         if modes[0] == modes[1] and armed.startswith('["' + profile + '",'):
             return modes[0]
         # A carrier change can precede both GUI acknowledgements. Hold the
         # old table only while both previews are still explicitly flat Log.
-        if transition:
-            if set(modes) == {2, HDR} and armed.startswith('["clog2",'):
-                return None
-            if HDR not in modes and live:
-                return None
+        if transition and live:
+            return None
     except (OSError, ValueError, OverflowError):
         pass
     return 0
@@ -288,17 +300,18 @@ class VideoPlanes:
         else:
             marker.unlink(missing_ok=True)
 
-    def enable_hdr(self, directory):
-        path = directory / 'clog2-hdr.vig'
+    def enable_hdr(self, directory, key, name, hashes):
+        path = directory / (name + '.vig')
         if not path.exists():
             return
         if path.is_symlink() or path.stat().st_size != SIZE:
-            raise ValueError('invalid CMT HLG preview table')
+            raise ValueError(f'invalid {name} preview table')
         data = path.read_bytes()
-        if digest(data) not in (CMT_HLG, CMT_HLG_DETAIL):
-            raise ValueError('invalid CMT HLG preview table')
-        self.hdr = ViewfinderHLG(self.weston, RUNTIME)
-        self.make(HDR, data)
+        if digest(data) not in hashes:
+            raise ValueError(f'invalid {name} preview table')
+        if self.hdr is None:
+            self.hdr = ViewfinderHLG(self.weston, RUNTIME)
+        self.make(key, data)
 
     def live_table(self, plane, current):
         # The compositor may retire the blob between GETPROPERTIES and
@@ -311,12 +324,14 @@ class VideoPlanes:
                 return None
             raise
 
-    def update_hdr(self):
+    def update_hdr(self, profile):
         # Weston switches outputs in separate commits. Never leave a ready
         # output showing stock HLG while its peer is still in verified SDR.
+        target = self.ids[profile]
+        bridge = self.ids[COMMON if profile == DLOG_HDR else 2]
         now = time.monotonic()
         if not self.hdr.maps or now >= self.next_pool_check:
-            if not self.hdr.enter(lambda: intent() == HDR):
+            if not self.hdr.enter(lambda: intent() == profile):
                 return False
             self.next_pool_check = now + 0.04
         changes = {}
@@ -326,35 +341,43 @@ class VideoPlanes:
             if not active or not current:
                 return False
             observed[plane] = current
-            if current in (self.ids[HDR], self.ids[2]):
+            if current in (target, bridge):
+                continue
+            if current in (self.ids.get(HDR), self.ids.get(DLOG_HDR)):
+                changes[plane] = target  # same HLG metadata, other Log look
+                continue
+            if current in (self.ids[2], self.ids.get(COMMON)):
+                changes[plane] = bridge
                 continue
             data = self.live_table(plane, current)
             if data is None:
                 return False
             signature = digest(data)
             if signature == NATIVE_HLG:
-                changes[plane] = self.ids[HDR]
+                changes[plane] = target
             elif signature in (FLAT, NATIVE_TRANSITION) and plane in self.original:
                 # Bridge only an SDR table we previously owned. Never use
                 # a transient native transform as the saved restore target.
-                changes[plane] = self.ids[2]
+                changes[plane] = bridge
             elif signature != FLAT:
                 return False
-        if changes and intent() == HDR:
+        if changes and intent() == profile:
             if any(self.properties(p) != (observed[p], True) for p in changes):
                 return False
             self.apply(changes)
-        return all(self.properties(p) == (self.ids[HDR], True) for p in PLANES)
+        return all(self.properties(p) == (target, True) for p in PLANES)
 
     def update(self, profile):
         self.stock_assist = False
-        if profile == HDR and self.hdr is not None:
+        if profile == DLOG_HDR and not self.common:
+            profile = 0
+        if profile in HDR_KEYS and profile in self.ids and self.hdr is not None:
             if self.hdr_pending is None:
                 # Keep SDR visible while collecting the pool. Weston will
                 # replace it when the first HLG frames arrive.
                 self.hdr_pending = time.monotonic()
                 self.next_pool_check = 0
-            if self.update_hdr():
+            if self.update_hdr(profile):
                 self.hdr_pending = time.monotonic()
                 return True
             if time.monotonic() - self.hdr_pending > 3:
@@ -366,7 +389,7 @@ class VideoPlanes:
             else:
                 self.hdr.restore()
             self.hdr_pending = None
-        if profile == HDR:
+        if profile in HDR_KEYS:
             profile = 0
         target = COMMON if profile == 1 and COMMON in self.ids and self.common else profile
         changes = {}
@@ -448,11 +471,12 @@ def watch_preview_lut(stop, log):
         try:
             device = VideoPlanes()
             device.open(tables)
-            try:
-                device.enable_hdr(directory)
-            except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                device.hdr = None
-                log(f'HDR 预览未启用: {exc}')
+            for key, name, hashes in ((HDR, 'clog2-hdr', (CMT_HLG, CMT_HLG_DETAIL)),
+                                      (DLOG_HDR, DLOG_HDR, (DLOG_HDR_SHA256,))):
+                try:
+                    device.enable_hdr(directory, key, name, hashes)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    log(f'{name} 预览未启用: {exc}')
             previous = 0
             heartbeat = 0
             last_request = 0
@@ -466,8 +490,13 @@ def watch_preview_lut(stop, log):
                     heartbeat = time.monotonic()
                     device.select_input()
                     READY.touch(mode=0o600)
-                    if device.hdr is not None:
+                    if HDR in device.ids:
                         HDR_READY.touch(mode=0o600)
+                    dlog_ready = RUNTIME / 'dlog-hdr-ready'
+                    if device.common and DLOG_HDR in device.ids:
+                        dlog_ready.touch(mode=0o600)
+                    else:
+                        dlog_ready.unlink(missing_ok=True)
                 profile = intent(transition=True)
                 live_flat = profile is LIVE_FLAT
                 if live_flat:
@@ -519,11 +548,9 @@ def watch_preview_lut(stop, log):
                         device.original.clear()
                 # Track the second output and any immediate Weston rewrite
                 # at handoff speed, not the steady-state watchdog cadence.
-                # Leaving HDR for D-Log may briefly report zero between
-                # the armed change and the two SDR acknowledgements.
                 if now < handoff_until:
                     stop.wait(0.002)
-                elif profile == HDR and not previous:
+                elif profile in HDR_KEYS and not previous:
                     stop.wait(0.015)
                 else:
                     stop.wait(0.08 if profile or live_flat else 0.20)
@@ -531,6 +558,7 @@ def watch_preview_lut(stop, log):
             log(f'预览 LUT 暂停: {exc}')
         finally:
             HDR_READY.unlink(missing_ok=True)
+            (RUNTIME / 'dlog-hdr-ready').unlink(missing_ok=True)
             READY.unlink(missing_ok=True)
             (RUNTIME / 'preview-clog2-input').unlink(missing_ok=True)
             if device is not None:

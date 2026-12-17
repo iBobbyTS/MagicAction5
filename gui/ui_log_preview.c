@@ -19,7 +19,7 @@ static struct {
     int bound;
 } preview;
 static _Atomic int view_mode, lut_available, lut_request, retry_assist;
-static _Atomic int hdr_available, hdr_offer, hdr_marker_seen;
+static _Atomic int hdr_available, dlog_hdr_available, hdr_offer, hdr_marker_seen;
 static _Atomic int live_carrier;
 
 /* Keep the stock switch, persistence and notifications. Suppress only the
@@ -116,9 +116,10 @@ void ml_sync_log_preview(int carrier)
     atomic_store(&live_carrier, carrier && !playing);
     int profile = atomic_load(&ml_status.video_color_active);
     int hdr = 0;
-    int offered = carrier && !playing && profile == ML_COLOR_CLOG2 &&
-                  preview.playing && preview.display_assist &&
-                  atomic_load(&lut_available) && atomic_load(&hdr_available);
+    int supported = (profile == ML_COLOR_CLOG2 && atomic_load(&hdr_available)) ||
+                    (profile == ML_COLOR_DLOG && atomic_load(&dlog_hdr_available));
+    int offered = carrier && !playing && supported &&
+                  preview.playing && preview.display_assist && atomic_load(&lut_available);
     atomic_store(&hdr_offer, offered);
     if (atomic_load(&hdr_marker_seen)) {
         if (offered)
@@ -186,6 +187,12 @@ int ml_log_preview_select_hdr(int enabled)
     return written;
 }
 
+static int fresh_marker(const char *path, time_t now, struct stat *st)
+{
+    return !lstat(path, st) && S_ISREG(st->st_mode) && st->st_uid == 0 &&
+           st->st_mtime <= now && now - st->st_mtime < 4;
+}
+
 void ml_refresh_log_preview(void)
 {
     if (!preview.bound)
@@ -194,17 +201,14 @@ void ml_refresh_log_preview(void)
     int ready = access(ML_PREVIEW_READY, R_OK) == 0;
     struct stat st;
     time_t now = time(NULL);
-    int lut_marker = !lstat(ML_LOG_RUNTIME "lut-ready", &st) &&
-                     S_ISREG(st.st_mode) && st.st_uid == 0;
-    atomic_store(&lut_available, ready && lut_marker && st.st_mtime <= now && now - st.st_mtime < 4);
+    int available = ready && fresh_marker(ML_LOG_RUNTIME "lut-ready", now, &st);
+    atomic_store(&lut_available, available);
     struct stat hdr_st;
-    int hdr_ready = lut_marker && !lstat(ML_LOG_RUNTIME "hdr-ready", &hdr_st) &&
-                    S_ISREG(hdr_st.st_mode) && hdr_st.st_uid == 0 &&
-                    hdr_st.st_mtime <= now && now - hdr_st.st_mtime < 4;
-    atomic_store(&hdr_available, ready && hdr_ready);
+    atomic_store(&hdr_available, available && fresh_marker(ML_LOG_RUNTIME "hdr-ready", now, &hdr_st));
+    atomic_store(&dlog_hdr_available, available && fresh_marker(ML_LOG_RUNTIME "dlog-hdr-ready", now, &hdr_st));
     atomic_store(&hdr_marker_seen, hdr_marker());
     static long long last_retry;
-    if (atomic_load(&lut_available) && st.st_size > 0 && st.st_size < 24) {
+    if (available && st.st_size > 0 && st.st_size < 24) {
         int marker = open(ML_LOG_RUNTIME "lut-ready", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
         if (marker >= 0) {
             char value[24] = {0};

@@ -10,13 +10,19 @@ from daemon.video.color import preview_hdr as meta, preview_lut as lut
 
 
 class PreviewHDR(unittest.TestCase):
-    def test_only_two_flat_clog2_requests(self):
+    def test_hdr_requires_two_flat_requests_and_dlog_capability(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(lut, 'RUNTIME', Path(folder)):
             root = Path(folder)
             for side in ('front', 'rear'):
                 (root / ('preview-' + side)).write_text(f'{os.getpid()} 1 3')
             (root / 'armed').write_text('["dlog",61,"1010000000"]')
             self.assertEqual(lut.intent(), 0)
+            (root / 'dlog-hdr-ready').touch()
+            self.assertEqual(lut.intent(), lut.DLOG_HDR)
+            (root / 'preview-front').write_text(f'{os.getpid()} 1 1')
+            self.assertIsNone(lut.intent(transition=True))
+            self.assertEqual(lut.intent(), 0)
+            (root / 'preview-front').write_text(f'{os.getpid()} 1 3')
             (root / 'armed').write_text('["clog2",0,"1010000000"]')
             self.assertEqual(lut.intent(), lut.HDR)
             for request in ('1 2', '2 3', '1 4', '1 0'):
@@ -147,9 +153,12 @@ class PreviewHDR(unittest.TestCase):
 
     def test_carrier_exit_releases_hdr_without_sleeping_through_sdr_ack(self):
         stop, device = Mock(), Mock()
+        device.ids = {lut.HDR: 903}
         stop.is_set.side_effect = [False, False, False, False, False, True, True]
         device.stock_assist = False
-        with patch.object(lut.Path, 'exists', return_value=True), patch.object(lut, 'load_tables'), \
+        with tempfile.TemporaryDirectory() as folder, patch.object(lut, 'RUNTIME', Path(folder)), \
+                patch.object(lut.Path, 'exists', return_value=True), \
+                patch.object(lut, 'load_tables'), \
                 patch.object(lut, 'VideoPlanes', return_value=device), patch.object(lut, 'READY', Mock()), \
                 patch.object(lut, 'HDR_READY', Mock()), patch.object(lut.time, 'monotonic', return_value=10), \
                 patch.object(lut, 'intent', side_effect=[3, None, 0, 1]):
@@ -181,6 +190,30 @@ class PreviewHDR(unittest.TestCase):
             planes.update({115: 18, 118: 18})
             self.assertTrue(device.update(3))
             self.assertEqual(planes, {115: 903, 118: 903})
+
+    def test_hdr_profile_switch_uses_shared_input_and_keeps_pool(self):
+        device = lut.VideoPlanes.__new__(lut.VideoPlanes)
+        device.hdr, device.hdr_pending, device.common = Mock(), None, True
+        device.ids = {0: 900, 1: 901, 2: 902, lut.HDR: 903, lut.COMMON: 904, lut.DLOG_HDR: 905}
+        device.original = {115: 11, 118: 12}
+        planes = {115: 904, 118: 17}
+        device.properties = lambda p: (planes[p], True)
+        device.read = lambda n: b"bridge" if n == 17 else b"native"
+        device.apply = Mock(side_effect=planes.update)
+        with patch.object(lut, "NATIVE_TRANSITION", lut.digest(b"bridge")), \
+                patch.object(lut, "NATIVE_HLG", lut.digest(b"native")), patch.object(lut, "intent") as intent:
+            intent.return_value = lut.DLOG_HDR
+            self.assertFalse(device.update(lut.DLOG_HDR))
+            self.assertEqual(planes, {115: 904, 118: 904})
+            planes.update({115: 18, 118: 18})
+            for profile, table in ((lut.DLOG_HDR, 905), (lut.HDR, 903), (lut.DLOG_HDR, 905)):
+                intent.return_value = profile
+                self.assertTrue(device.update(profile))
+                device.apply.assert_called_with({115: table, 118: table})
+                device.hdr.restore.assert_not_called()
+            device.common = False
+            self.assertFalse(device.update(lut.DLOG_HDR))
+            device.hdr.restore.assert_called_once()
 
     def test_claim_first_hlg_plane_without_waiting_for_peer_and_release_on_exit(self):
         device = lut.VideoPlanes.__new__(lut.VideoPlanes)

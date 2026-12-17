@@ -107,7 +107,7 @@ static void video_color_load_row(void *self,void *sender) {
     }
 }
 
-/* When the active carrier is C-Log2 with HDR available, the restoration
+/* When the active Log profile has HDR available, the restoration
    list gains one synthetic last row.  The two native rows keep their stock
    application path; the last row maps to the separate HDR live preview. */
 static void preview_choice_load_row(void *self,void *sender) {
@@ -420,8 +420,7 @@ void update_video_color_option(void *root,int32_t *changed) {
     int custom_count=atomic_load(&ml_status.clog2_ready)?2:1;
     int remount=page!=video_color_list.page || (page && (pointer_at(page,COLOR_MODEL)!=video_color_list.model
         || custom_count!=video_color_list.custom_count));
-    int hdr_offer=atomic_load(&ml_status.video_color_active)==ML_COLOR_CLOG2 &&
-                  ml_log_preview_hdr_available();
+    int hdr_offer=ml_log_preview_hdr_available();
     /* This list shares the page's existing lock, so restore it before the
        right list releases that lock. */
     if(preview_choice.page && (!hdr_offer || preview_choice.page!=page || remount

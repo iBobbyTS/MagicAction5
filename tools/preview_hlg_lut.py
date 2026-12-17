@@ -150,8 +150,8 @@ def _viewfinder_input(cube, rgb):
     return rgb - (y - np.interp(y, axis, shaped))[..., None]
 
 
-def compose_nodes(cube, native_hlg, *, highlight_detail=False):
-    """Evaluate prefix matrix -> 65^3 CMT HLG cube -> stock HLG VIG.
+def compose_nodes(cube, native_hlg, *, highlight_detail=False, input_transform=None):
+    """Evaluate prefix matrix -> Log input shaping -> HLG cube -> stock HLG VIG.
 
     Both inputs are table[R, G, B] arrays.  A node of the result is the
     display value for that uniform RGB input driven through the new HDR
@@ -164,7 +164,11 @@ def compose_nodes(cube, native_hlg, *, highlight_detail=False):
         raise ValueError('expected the stock 17^3 HLG VIG grid')
     grid = np.indices((EDGE, EDGE, EDGE)).transpose(1, 2, 3, 0) / (EDGE - 1)
     corrected = np.clip(grid @ INPUT_CORRECTION.T, 0.0, 1.0)
-    if highlight_detail:
+    if input_transform is not None:
+        if highlight_detail:
+            raise ValueError("highlight detail requires the unmodified CMT input")
+        corrected = input_transform(corrected)
+    elif highlight_detail:
         corrected = _viewfinder_input(cube, corrected)
     hlg = sample_tetrahedral(cube, corrected)
     result = sample_tetrahedral(native_hlg, hlg)
