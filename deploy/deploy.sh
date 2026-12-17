@@ -92,6 +92,9 @@ install_capture_daemon() {
         if [ -f "$MAGICACTION5_LUT_DIR/clog2-hdr.vig" ]; then
             install_payload "$MAGICACTION5_LUT_DIR/clog2-hdr.vig" "$root/video/color/clog2-hdr.vig" 600
         fi
+        if [ -f "$MAGICACTION5_LUT_DIR/dlog-from-clog2.vig" ]; then
+            install_payload "$MAGICACTION5_LUT_DIR/dlog-from-clog2.vig" "$root/video/color/dlog-from-clog2.vig" 600
+        fi
     fi
     install_payload ../daemon/magicaction5.py "$root/magicaction5.py"
 }

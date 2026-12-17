@@ -13,6 +13,8 @@ from .preview_hdr import ViewfinderHLG
 RUNTIME = Path('/run/magicaction5-video-log')
 READY = RUNTIME / 'lut-ready'
 HDR_READY = RUNTIME / 'hdr-ready'
+COMMON = 'dlog-from-clog2'
+COMMON_SHA256 = 'f55918d645c8de824d272939ae42af8ddc4865927719818426e74e91579a0eb3'
 HDR = 3
 LIVE_FLAT = object()  # valid live Log with restoration off, not a LUT id
 CMT_HLG = '6400fef27783ce385f8c8ee6a015bb9a7994d52672fe6bdc64ff72a4eaaa5a14'
@@ -175,6 +177,7 @@ class VideoPlanes:
         self.hdr = None
         self.hdr_pending = None
         self.next_pool_check = 0
+        self.common = False
 
     def display_client(self):
         pid = int(subprocess.check_output(['pidof', 'weston'], timeout=2))
@@ -269,6 +272,22 @@ class VideoPlanes:
         for plane in PLANES:
             self.properties(plane)
 
+    def select_input(self):
+        # QMMF can start after this worker, or recreate its runtime directory.
+        # Advertise the common source only after both ends can use it.
+        marker = RUNTIME / 'preview-clog2-input'
+        self.common = False
+        if COMMON in self.ids:
+            try:
+                self.common = (RUNTIME / 'preview-ready').read_bytes() == b'clog2\n'
+            except FileNotFoundError:
+                pass
+        if self.common:
+            if not marker.exists():
+                marker.touch(mode=0o600)
+        else:
+            marker.unlink(missing_ok=True)
+
     def enable_hdr(self, directory):
         path = directory / 'clog2-hdr.vig'
         if not path.exists():
@@ -349,10 +368,11 @@ class VideoPlanes:
             self.hdr_pending = None
         if profile == HDR:
             profile = 0
+        target = COMMON if profile == 1 and COMMON in self.ids and self.common else profile
         changes = {}
         for plane in PLANES:
             current, active = self.properties(plane)
-            owned = current in (self.ids[1], self.ids[2])
+            owned = current in (self.ids[1], self.ids[2], self.ids.get(COMMON))
             if not profile or not active:
                 if owned:
                     # The compositor may have retired and recycled the old
@@ -364,7 +384,7 @@ class VideoPlanes:
                         valid = False
                     changes[plane] = saved if valid else self.ids[0]
                 continue
-            if current == self.ids[profile]:
+            if current == self.ids[target]:
                 continue
             if not owned:
                 if not current:
@@ -381,7 +401,7 @@ class VideoPlanes:
                 self.original[plane] = current
                 if 0 not in self.ids:
                     self.make(0, data)
-            changes[plane] = self.ids[profile]
+            changes[plane] = self.ids[target]
         if changes:
             try:
                 self.apply(changes)
@@ -389,7 +409,7 @@ class VideoPlanes:
                 if profile or not self.ids.get(0):
                     raise
                 self.apply({p: self.ids[0] for p in changes})
-        return bool(profile and all(self.properties(p)[0] == self.ids[profile] for p in PLANES))
+        return bool(profile and all(self.properties(p)[0] == self.ids[target] for p in PLANES))
 
     def close(self):
         try:
@@ -412,6 +432,17 @@ def watch_preview_lut(stop, log):
     except (OSError, ValueError) as exc:
         log(f'预览 LUT 未启用: {exc}')
         return
+    common = directory / (COMMON + '.vig')
+    if common.exists():
+        try:
+            if common.is_symlink() or common.stat().st_size != SIZE:
+                raise ValueError('invalid D-Log monitor LUT')
+            data = common.read_bytes()
+            if digest(data) != COMMON_SHA256:
+                raise ValueError('wrong D-Log monitor LUT')
+            tables[COMMON] = data
+        except (OSError, ValueError) as exc:
+            log(f'共用取景输入未启用: {exc}')
     while not stop.is_set():
         device = None
         try:
@@ -433,6 +464,7 @@ def watch_preview_lut(stop, log):
             while not stop.is_set():
                 if time.monotonic() - heartbeat >= 1:
                     heartbeat = time.monotonic()
+                    device.select_input()
                     READY.touch(mode=0o600)
                     if device.hdr is not None:
                         HDR_READY.touch(mode=0o600)
@@ -500,6 +532,7 @@ def watch_preview_lut(stop, log):
         finally:
             HDR_READY.unlink(missing_ok=True)
             READY.unlink(missing_ok=True)
+            (RUNTIME / 'preview-clog2-input').unlink(missing_ok=True)
             if device is not None:
                 try:
                     device.close()

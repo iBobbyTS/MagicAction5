@@ -205,11 +205,12 @@ static void *report_worker(void *unused) {
     /* Both screens consume the same atomic armed/preview-hdr changes.
        Wake the other worker as well; retain periodic recovery on old state. */
     int color_fd=inotify_init1(IN_CLOEXEC|IN_NONBLOCK);
-    if(color_fd>=0 && inotify_add_watch(color_fd,ML_LOG_RUNTIME,IN_MOVED_TO|IN_DELETE)<0) {
-        close(color_fd);
-        color_fd=-1;
-    }
+    int color_watch=-1;
     for(;;) {
+        /* QMMF owns this directory. A service reload removes the watch
+           even though the GUI and its inotify descriptor both survive. */
+        if(color_fd>=0 && color_watch<0)
+            color_watch=inotify_add_watch(color_fd,ML_LOG_RUNTIME,IN_MOVED_TO|IN_DELETE);
         if(front_display) {
             char rear[1024];
             int bracket_hook=0;
@@ -514,8 +515,13 @@ static void *report_worker(void *unused) {
         struct pollfd wake[]={{command_wake_fd,POLLIN,0},{color_fd,POLLIN,0}};
         if(poll(wake,2,500)<=0)continue;
         if(wake[1].revents&POLLIN) {
-            char events[1024];
-            (void)read(color_fd,events,sizeof(events));
+            _Alignas(struct inotify_event) char events[1024];
+            ssize_t bytes=read(color_fd,events,sizeof(events));
+            for(ssize_t pos=0;pos<bytes;) {
+                const struct inotify_event *ev=(const void *)(events+pos);
+                if(ev->mask&(IN_IGNORED|IN_Q_OVERFLOW))color_watch=-1;
+                pos+=sizeof(*ev)+ev->len;
+            }
         }
         if(wake[0].revents&POLLIN) {
             uint64_t count;

@@ -35,6 +35,7 @@ static inline int ml_profile_confirmed(const uint64_t applied[2], unsigned profi
 
 #define ML_CLOG2_READY ML_LOG_RUNTIME "clog2-ready"
 #define ML_PREVIEW_READY ML_LOG_RUNTIME "preview-ready"
+#define ML_PREVIEW_COMMON ML_LOG_RUNTIME "preview-clog2-input"
 #define ML_PREVIEW_REAR ML_LOG_RUNTIME "preview-rear"
 #define ML_PREVIEW_FRONT ML_LOG_RUNTIME "preview-front"
 
@@ -49,6 +50,17 @@ enum {
     ML_PREVIEW_FLAT,
     ML_PREVIEW_SDR,
 };
+
+/* Only the viewfinder can share an input. The display choice may differ
+ * between screens while switching; neither screen may be off or stock. */
+static inline int ml_preview_tuning(int color, int rear, int front, int common)
+{
+    if (!color || !rear || !front)
+        return 0;
+    if (common && rear == ML_PREVIEW_FLAT && front == ML_PREVIEW_FLAT)
+        color = ML_COLOR_CLOG2;
+    return (color - 1) * 2 + rear;
+}
 
 /* video_color.py atomically writes [profile, stock color, stock format]. */
 static inline int ml_active_video_color(void)

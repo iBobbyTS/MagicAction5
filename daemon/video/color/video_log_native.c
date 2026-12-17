@@ -296,8 +296,9 @@ static int cc_commands(void *object, void *input, void *offsets)
     return result;
 }
 
-static int read_preview_request(const char *path)
+static int read_preview_request(const char *path, bool *restoring)
 {
+    *restoring = false;
     char text[32];
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0)
@@ -307,10 +308,11 @@ static int read_preview_request(const char *path)
     if (len <= 0)
         return ML_PREVIEW_STOCK;
     text[len] = '\0';
-    int pid, mode;
-    if (sscanf(text, "%d %d", &pid, &mode) != 2 || pid <= 1 ||
+    int pid, mode, lut = 0;
+    if (sscanf(text, "%d %d %d", &pid, &mode, &lut) < 2 || pid <= 1 ||
         (mode != ML_PREVIEW_FLAT && mode != ML_PREVIEW_SDR) || kill(pid, 0))
         return ML_PREVIEW_STOCK;
+    *restoring = lut >= 1 && lut <= 3;
     return mode;
 }
 
@@ -321,16 +323,20 @@ static void watch_preview_state(void)
         return;
     if (inotify_add_watch(fd, ML_LOG_RUNTIME, IN_MOVED_TO | IN_CLOSE_WRITE | IN_DELETE) < 0)
         goto done;
-    int ready = open(ML_PREVIEW_READY, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int ready = open(ML_PREVIEW_READY, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (ready < 0)
         goto done;
+    /* An empty marker still means legacy per-profile input. */
+    bool capable = write(ready, "clog2\n", 6) == 6;
     close(ready);
     struct pollfd changes = {fd, POLLIN, 0};
     for (;;) {
-        int rear = read_preview_request(ML_PREVIEW_REAR);
-        int front = read_preview_request(ML_PREVIEW_FRONT);
+        bool rear_lut, front_lut;
+        int rear = read_preview_request(ML_PREVIEW_REAR, &rear_lut);
+        int front = read_preview_request(ML_PREVIEW_FRONT, &front_lut);
         int color = rear && front ? ml_active_video_color() : ML_COLOR_STOCK;
-        atomic_store(&preview_color, color ? (color - 1) * 2 + rear : 0);
+        bool common = capable && rear_lut && front_lut && !access(ML_PREVIEW_COMMON, F_OK);
+        atomic_store(&preview_color, ml_preview_tuning(color, rear, front, common));
         int event = poll(&changes, 1, 1000);
         if (event < 0 && errno != EINTR)
             break;
