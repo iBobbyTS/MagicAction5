@@ -8,18 +8,18 @@
 - [ ] 热预算（过热）进度条
 
 ### 视频
-- [ ] 可开关的 LRV 录制
+- [x] 可开关的 LRV 录制 (没法彻底关闭，只能做到改为1fps录制以减少体积，录制功耗差约40-50mW)
 - [x] D-Log、C-Log2
-    - [ ] Dlog、C-Log2官方lut预览。
-    - [ ] Log回放
-    - [ ] Log正确的exif
+    - [x] Dlog、C-Log2官方lut预览。
+    - [x] Log回放 (通过lut烧入lrv实现)
+    - [x] Log正确的exif
 - [x] 24/30/48/60/120/240整数帧率
 
 ### 照片
 - [ ] 机内HDR合成
-- [ ] 压缩RAW
-- [ ] heic/dng预览
-- [ ] 可调压缩质量的JPEG和HEIC照片
+- [x] 压缩RAW
+- [x] heic/dng预览
+- [x] 可调压缩质量的JPEG和HEIC照片
     - [ ] （整活性质的）codex同款Light, Medium, High, Extra High, Max码率GUI
 - [x] HEIC照片
 - [x] 间隔拍摄
