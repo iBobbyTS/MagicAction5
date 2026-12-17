@@ -5,6 +5,7 @@
 #include "../daemon/video/color/video_color_state.h"
 #include <dlfcn.h>
 #include <stdio.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 
@@ -12,12 +13,49 @@ static struct {
     int (*get_switch)(void *), (*get_init_switch)(void *);
     void *control_auto, *control_class;
     int (*display_assist)(int,int);
+    int (*enter_assist)(int);
     uint8_t (*playing)(void *);
     int output;
     int bound;
 } preview;
 static _Atomic int view_mode, lut_available, lut_request, retry_assist;
 static _Atomic int hdr_available, hdr_offer, hdr_marker_seen;
+static _Atomic int live_carrier;
+
+/* Keep the stock switch, persistence and notifications. Suppress only the
+ * redundant Wayland enter request (including late confirmations) while
+ * a live custom preview owns restoration. Never filter exit requests. */
+static int enter_display_assist(int output)
+{
+    if (output == preview.output && atomic_load(&live_carrier) &&
+        atomic_load(&lut_available) && ml_active_video_color() != ML_COLOR_STOCK)
+        return 0;
+    return preview.enter_assist(output);
+}
+
+static void prepare_display_assist(int front)
+{
+    /* attach_extension has verified this GUI executable. Its only caller
+     * of the enter slot is gui_service_set_dlogm_control(output, true). */
+    Dl_info image;
+    long size = sysconf(_SC_PAGESIZE);
+    if (size <= 0 || !dladdr((void *)preview.display_assist, &image) ||
+        (uintptr_t)preview.display_assist - (uintptr_t)image.dli_fbase !=
+            (front ? 0x47d810 : 0x49db20))
+        return;
+    int (**slot)(int) = (void *)((uintptr_t)image.dli_fbase + (front ? 0x33c8e18 : 0x39369b8));
+    preview.enter_assist = dlsym(RTLD_DEFAULT, "display_controller_enter_dlogm_control");
+    if (!preview.enter_assist || *slot != preview.enter_assist)
+        return;
+    void *page = (void *)((uintptr_t)slot & ~((uintptr_t)size - 1));
+    if (mprotect(page, size, PROT_READ | PROT_WRITE))
+        return;
+    __atomic_store_n(slot, enter_display_assist, __ATOMIC_RELEASE);
+    if (mprotect(page, size, PROT_READ)) {
+        __atomic_store_n(slot, preview.enter_assist, __ATOMIC_RELEASE);
+        (void)mprotect(page, size, PROT_READ);
+    }
+}
 
 /* HDR is a live preview choice shared by both screens.  It lives in the
  * video runtime tmpfs, never in saved settings, and is removed as soon as
@@ -63,6 +101,8 @@ void ml_prepare_log_preview(int front)
     preview.output = front;
     preview.bound = preview.control_auto && preview.control_class && preview.get_switch &&
         preview.get_init_switch && parameter_ew.ready;
+    if (preview.bound && preview.display_assist && preview.playing)
+        prepare_display_assist(front);
 }
 
 void ml_sync_log_preview(int carrier)
@@ -73,6 +113,7 @@ void ml_sync_log_preview(int carrier)
     }
     int mode = ML_PREVIEW_STOCK;
     int playing = preview.playing && preview.playing(NULL);
+    atomic_store(&live_carrier, carrier && !playing);
     int profile = atomic_load(&ml_status.video_color_active);
     int hdr = 0;
     int offered = carrier && !playing && profile == ML_COLOR_CLOG2 &&

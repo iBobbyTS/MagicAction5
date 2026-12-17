@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -201,6 +202,13 @@ static void *report_worker(void *unused) {
     if(!front_display && access("/data/magicaction5/preview-compaction.enabled",F_OK)==0)
         (void)system("systemctl --no-block start magicaction5-preview.service >/dev/null 2>&1");
     int video_color_restore_requested=0;
+    /* Both screens consume the same atomic armed/preview-hdr changes.
+       Wake the other worker as well; retain periodic recovery on old state. */
+    int color_fd=inotify_init1(IN_CLOEXEC|IN_NONBLOCK);
+    if(color_fd>=0 && inotify_add_watch(color_fd,ML_LOG_RUNTIME,IN_MOVED_TO|IN_DELETE)<0) {
+        close(color_fd);
+        color_fd=-1;
+    }
     for(;;) {
         if(front_display) {
             char rear[1024];
@@ -503,8 +511,13 @@ static void *report_worker(void *unused) {
         if(record)atomic_compare_exchange_strong(&ml_status.proxy_record_request,&record,0);
         if(photo_format_sent)
             atomic_compare_exchange_strong(&ml_status.photo_format_request,&photo_format,-1);
-        struct pollfd wake={command_wake_fd,POLLIN,0};
-        if(poll(&wake,1,500)>0 && (wake.revents&POLLIN)) {
+        struct pollfd wake[]={{command_wake_fd,POLLIN,0},{color_fd,POLLIN,0}};
+        if(poll(wake,2,500)<=0)continue;
+        if(wake[1].revents&POLLIN) {
+            char events[1024];
+            (void)read(color_fd,events,sizeof(events));
+        }
+        if(wake[0].revents&POLLIN) {
             uint64_t count;
             (void)read(command_wake_fd,&count,sizeof(count));
         }

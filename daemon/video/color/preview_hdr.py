@@ -101,22 +101,22 @@ class ViewfinderHLG:
         finally:
             os.close(fd)
 
-    def enter(self, requested):
-        """Discover the live pool from actual camera → Weston handoffs."""
+    def observe(self):
+        """Learn actual handoffs during SDR too, without mapping or tagging."""
         fds = _metadata(self.camera)
+        self.seen.intersection_update(fds)
+        if self.seen != fds.keys():
+            arrived = (fds.keys() & _metadata(self.weston).keys()) - self.seen
+            if arrived:
+                self.seen.update(arrived)
+                self.last_arrival = time.monotonic()
+        return fds
+
+    def enter(self, requested):
+        fds = self.observe()
         if self.maps and (not self.maps.keys() <= fds.keys() or
                           any(C.string_at(a, SIZE) != HLG for a in self.maps.values())):
-            self.restore()
-
-        # A preview can start with ten slots and grow while running. Once
-        # active, keep looking for new displayed slots, never just count FDs.
-        self.seen.intersection_update(fds)
-        if self.maps and self.maps.keys() == fds.keys():
-            return True
-        arrived = (fds.keys() & _metadata(self.weston).keys()) - self.seen
-        if arrived:
-            self.seen.update(arrived)
-            self.last_arrival = time.monotonic()
+            self.restore(keep_seen=True)
         if not self.maps:
             if len(self.seen) < MIN_POOL:
                 return False
@@ -152,8 +152,9 @@ class ViewfinderHLG:
             if addr:
                 self.lib.munmap(C.c_void_p(addr), SIZE)
 
-    def restore(self):
-        self.seen.clear()
+    def restore(self, keep_seen=False):
+        if not keep_seen:
+            self.seen.clear()
         if self.owned:
             for addr in self.maps.values():
                 _replace(addr, HLG, LOG)

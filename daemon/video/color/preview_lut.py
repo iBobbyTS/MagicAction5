@@ -14,9 +14,12 @@ RUNTIME = Path('/run/magicaction5-video-log')
 READY = RUNTIME / 'lut-ready'
 HDR_READY = RUNTIME / 'hdr-ready'
 HDR = 3
+LIVE_FLAT = object()  # valid live Log with restoration off, not a LUT id
 CMT_HLG = '6400fef27783ce385f8c8ee6a015bb9a7994d52672fe6bdc64ff72a4eaaa5a14'
 CMT_HLG_DETAIL = 'dc4f245bba5bc54c9dfd71f1d82e7f32722547a8b663cb511ee12281f310a15d'
 NATIVE_HLG = '4f4ed2aea9286b0ca47643fad7d4f1616548a3914f820293f41bbc935209e778'
+# Weston can install this video transform while the panel is still SDR.
+NATIVE_TRANSITION = '7d85e20db296f3b53e637a63f1b71950f808250fd12d49c769e104d83a730e3c'
 PLANES = (115, 118)
 SIZE = 39536
 # Output of tools/preview_lut.py for the two calibrated source files.
@@ -106,22 +109,31 @@ def load_tables(directory):
     return result
 
 
-def intent():
+def intent(*, transition=False):
     # The first two fields remain the existing QMMF protocol. The optional
     # third requests a display LUT only with both ISP previews set to flat.
     try:
         modes = []
         for side in ('rear', 'front'):
             pid, mode, lut = map(int, (RUNTIME / ('preview-' + side)).read_text().split())
-            if pid <= 1 or mode != 1 or (lut not in TABLES and lut != HDR):
+            if pid <= 1 or mode != 1 or (lut not in TABLES and lut not in (0, HDR)):
                 return 0
             os.kill(pid, 0)
             modes.append(lut)
-        if modes[0] != modes[1]:
-            return 0
+        armed = (RUNTIME / 'armed').read_text()
+        live = armed.startswith(('["dlog",', '["clog2",'))
+        if 0 in modes:
+            return LIVE_FLAT if transition and live else 0
         profile = 'clog2' if modes[0] == HDR else TABLES[modes[0]][0]
-        if (RUNTIME / 'armed').read_text().startswith('["' + profile + '",'):
+        if modes[0] == modes[1] and armed.startswith('["' + profile + '",'):
             return modes[0]
+        # A carrier change can precede both GUI acknowledgements. Hold the
+        # old table only while both previews are still explicitly flat Log.
+        if transition:
+            if set(modes) == {2, HDR} and armed.startswith('["clog2",'):
+                return None
+            if HDR not in modes and live:
+                return None
     except (OSError, ValueError, OverflowError):
         pass
     return 0
@@ -162,6 +174,7 @@ class VideoPlanes:
         self.keys = {}
         self.hdr = None
         self.hdr_pending = None
+        self.next_pool_check = 0
 
     def display_client(self):
         pid = int(subprocess.check_output(['pidof', 'weston'], timeout=2))
@@ -268,21 +281,49 @@ class VideoPlanes:
         self.hdr = ViewfinderHLG(self.weston, RUNTIME)
         self.make(HDR, data)
 
+    def live_table(self, plane, current):
+        # The compositor may retire the blob between GETPROPERTIES and
+        # GETBLOB. A new commit is not a driver failure or a reason to tear
+        # down both screens and their ready markers.
+        try:
+            return self.read(current)
+        except (OSError, ValueError):
+            if self.properties(plane) != (current, True):
+                return None
+            raise
+
     def update_hdr(self):
-        # Weston owns both panel transforms and high brightness. Replace
-        # only the stock HLG video LUTs, and only as a pair.
-        if not self.hdr.enter(lambda: intent() == HDR):
-            return False
+        # Weston switches outputs in separate commits. Never leave a ready
+        # output showing stock HLG while its peer is still in verified SDR.
+        now = time.monotonic()
+        if not self.hdr.maps or now >= self.next_pool_check:
+            if not self.hdr.enter(lambda: intent() == HDR):
+                return False
+            self.next_pool_check = now + 0.04
         changes = {}
+        observed = {}
         for plane in PLANES:
             current, active = self.properties(plane)
             if not active or not current:
                 return False
-            if current != self.ids[HDR]:
-                if digest(self.read(current)) != NATIVE_HLG:
-                    return False
+            observed[plane] = current
+            if current in (self.ids[HDR], self.ids[2]):
+                continue
+            data = self.live_table(plane, current)
+            if data is None:
+                return False
+            signature = digest(data)
+            if signature == NATIVE_HLG:
                 changes[plane] = self.ids[HDR]
+            elif signature in (FLAT, NATIVE_TRANSITION) and plane in self.original:
+                # Bridge only an SDR table we previously owned. Never use
+                # a transient native transform as the saved restore target.
+                changes[plane] = self.ids[2]
+            elif signature != FLAT:
+                return False
         if changes and intent() == HDR:
+            if any(self.properties(p) != (observed[p], True) for p in changes):
+                return False
             self.apply(changes)
         return all(self.properties(p) == (self.ids[HDR], True) for p in PLANES)
 
@@ -293,6 +334,7 @@ class VideoPlanes:
                 # Keep SDR visible while collecting the pool. Weston will
                 # replace it when the first HLG frames arrive.
                 self.hdr_pending = time.monotonic()
+                self.next_pool_check = 0
             if self.update_hdr():
                 self.hdr_pending = time.monotonic()
                 return True
@@ -300,7 +342,10 @@ class VideoPlanes:
                 raise OSError('HLG display handoff timed out')
             return False
         if self.hdr_pending is not None:
-            self.hdr.restore()  # returning to SDR also resets the two VIGs
+            if profile in TABLES:
+                self.hdr.restore(keep_seen=True)
+            else:
+                self.hdr.restore()
             self.hdr_pending = None
         if profile == HDR:
             profile = 0
@@ -324,7 +369,9 @@ class VideoPlanes:
             if not owned:
                 if not current:
                     continue
-                data = self.read(current)
+                data = self.live_table(plane, current)
+                if data is None:
+                    return False
                 current_hash = digest(data)
                 if current_hash == ASSISTED:
                     self.stock_assist = True
@@ -379,13 +426,47 @@ def watch_preview_lut(stop, log):
             heartbeat = 0
             last_request = 0
             attempts = 0
+            mismatch = None
+            next_observation = 0
+            handoff_until = 0
+            last_profile = 0
             while not stop.is_set():
                 if time.monotonic() - heartbeat >= 1:
                     heartbeat = time.monotonic()
                     READY.touch(mode=0o600)
                     if device.hdr is not None:
                         HDR_READY.touch(mode=0o600)
-                profile = intent()
+                profile = intent(transition=True)
+                live_flat = profile is LIVE_FLAT
+                if live_flat:
+                    profile = 0
+                now = time.monotonic()
+                if profile is None:
+                    if mismatch is None:
+                        mismatch = now
+                    # One GUI worker can trail the other by a 500 ms poll.
+                    # A stuck peer must still fail closed.
+                    if now - mismatch < 0.75:
+                        stop.wait(0.01)
+                        continue
+                    profile = 0
+                else:
+                    mismatch = None
+                if profile != last_profile:
+                    handoff_until = now + 0.35
+                    last_profile = profile
+                if device.hdr is not None:
+                    # Turning restoration off does not change the camera pool.
+                    # Keep learning only while both live Log markers exist.
+                    if (profile in TABLES or live_flat) and now >= next_observation and device.hdr_pending is None:
+                        try:
+                            device.hdr.observe()
+                        except OSError:
+                            # Optional warmup must not tear down a working SDR LUT.
+                            device.hdr.seen.clear()
+                        next_observation = now + 0.12
+                    elif not profile and not live_flat:
+                        device.hdr.seen.clear()
                 if profile or previous or device.original or device.hdr_pending is not None:
                     applied = profile if device.update(profile) else 0
                     # The native GUI can confirm D-Log M later than our first
@@ -404,9 +485,16 @@ def watch_preview_lut(stop, log):
                     previous = applied
                     if not profile:
                         device.original.clear()
-                settling = profile == HDR and not previous
-                interval = 0.08 if profile else 0.20
-                stop.wait(0.015 if settling else interval)
+                # Track the second output and any immediate Weston rewrite
+                # at handoff speed, not the steady-state watchdog cadence.
+                # Leaving HDR for D-Log may briefly report zero between
+                # the armed change and the two SDR acknowledgements.
+                if now < handoff_until:
+                    stop.wait(0.002)
+                elif profile == HDR and not previous:
+                    stop.wait(0.015)
+                else:
+                    stop.wait(0.08 if profile or live_flat else 0.20)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
             log(f'预览 LUT 暂停: {exc}')
         finally:
