@@ -69,4 +69,4 @@ bash deploy/deploy.sh 123456789ABCDEF
 - Alliot 的博客文章记录了 Action 5 Pro 的早期开发工作。 [给 Action 5 Pro 解锁 BL 并开启 adbd](https://blog.alliot.tech/post/osmo-action5pro-unlock-bootloader-adbd)
 - 本项目参考了 Action Control 的原生相机控制和 GUI 插件实现，沿用了其中的 SHA‑256 实现及部分 GUI 代码。 [AlliotTech/action-control](https://github.com/AlliotTech/action-control)
 
-本项目采用 [MIT 许可证](LICENSE)，并保留 AlliotTech 的原版权声明。
+除 [AlliotTech/action-control](https://github.com/AlliotTech/action-control) 的上游代码及由其改写的部分继续采用 MIT 许可证外，本项目的原创代码与文档采用 [MITNC-1.0 许可证](LICENSE)。AlliotTech 的原版权声明与完整 MIT 许可文本见 [第三方声明](THIRD_PARTY_NOTICES.md)。
